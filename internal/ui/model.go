@@ -61,8 +61,9 @@ type Actions struct {
 }
 
 type entry struct {
-	toolName, input string
-	cacheExpanded   bool
+	reviewStatus, reviewText, reviewInput string
+	toolName, input                       string
+	cacheExpanded                         bool
 	Message
 	id, status string
 	cacheWidth int
@@ -73,6 +74,7 @@ type savedDraft struct {
 	pics   []images.Image
 }
 type thread struct {
+	mode          string
 	work          turnActivity
 	openState     string
 	question      *questionPage
@@ -177,7 +179,7 @@ func (m *Model) apply(s State) {
 		for _, c := range w.Chats {
 			t := m.threads[c.ID]
 			if t == nil {
-				t = &thread{}
+				t = &thread{mode: "auto"}
 				for _, item := range c.Messages {
 					t.entries = append(t.entries, entry{Message: item})
 				}
@@ -420,6 +422,8 @@ func (m *Model) record(ev Event) {
 		t.scroll = max(0, t.scroll+rowCount(e)-before)
 	}
 	switch ev.Kind {
+	case "mode":
+		t.mode = ev.Text
 	case "model":
 		if ev.Text != "" {
 			t.model = line(ev.Text)
@@ -507,6 +511,28 @@ func (m *Model) record(ev Event) {
 		t.finish(ev.Status)
 	case "error":
 		appendEntry(entry{Message: Message{"error", ev.Text}})
+	case "review":
+		for i := len(t.entries) - 1; i >= 0; i-- {
+			e := &t.entries[i]
+			if e.Role != "tool" || e.id != ev.ToolID {
+				continue
+			}
+			before := rowCount(e)
+			e.reviewStatus, e.reviewText = ev.Status, ev.Text
+			if ev.Input != "" {
+				e.reviewInput = ev.Input
+			}
+			if t.busy && !t.loading {
+				heading, _, _ := strings.Cut(e.Text, "\n")
+				if ev.Status == "checking" {
+					t.work.phase = "Reviewing " + heading
+				} else {
+					t.work.phase = heading
+				}
+			}
+			refresh(e, before)
+			break
+		}
 	case "tool":
 		if t.busy && !t.loading && (ev.Status == "running" || ev.Status == "in_progress") {
 			t.work.phase = ev.Text

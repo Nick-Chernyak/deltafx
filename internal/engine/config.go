@@ -105,8 +105,8 @@ func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOpti
 			return []ConfigOption{{ID: "mode", Name: "Parent permission mode", CurrentValue: mode, Options: []ConfigValue{{Value: mode, Name: mode + " · inherited"}}}}, nil
 		}
 		if value != "" {
-			if value != "ask" && value != "read-only" {
-				return nil, errors.New("choose ask or read-only")
+			if value != "auto" && value != "ask" && value != "read-only" {
+				return nil, errors.New("choose auto, ask or read-only")
 			}
 			next.Mode = value
 			if err := saveJournal(&next); err != nil {
@@ -118,7 +118,11 @@ func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOpti
 				c.stopMonitors()
 			}
 		}
-		return []ConfigOption{{ID: "mode", Name: "Tool permissions", CurrentValue: next.Mode, Options: []ConfigValue{{Value: "ask", Name: "Ask before changes and MCP calls"}, {Value: "read-only", Name: "Read only"}}}}, nil
+		return []ConfigOption{{ID: "mode", Name: "Tool permissions", CurrentValue: next.Mode, Options: []ConfigValue{
+			{Value: "auto", Name: "Auto review", Description: "Let the harness and risk reviewer decide which calls can run."},
+			{Value: "ask", Name: "Ask me", Description: "Ask before changes and external tool calls, subject to your saved approvals."},
+			{Value: "read-only", Name: "Read only", Description: "Limit the agent to read-only tools."},
+		}}}, nil
 	}
 	queryModel := next.Model
 	if key == "model" && value != "" && strings.HasPrefix(next.Provider, "mod/") {

@@ -60,7 +60,16 @@ func (e *entry) rows(width int, expanded bool) []string {
 		if title == "" {
 			title = "Tool"
 		}
-		rows = []string{crop("   "+style.Render(mark)+" "+low.Render(title), width)}
+		row := "   " + style.Render(mark) + " " + low.Render(title)
+		switch e.reviewStatus {
+		case "checking":
+			row += iris.Render(" · reviewing")
+		case "held", "cached":
+			row += alert.Render(" · held by review")
+		case "unavailable":
+			row += alert.Render(" · reviewer unavailable")
+		}
+		rows = []string{crop(row, width)}
 		if expanded && details != "" {
 			for _, s := range strings.Split(ansi.Wrap(plain(details), max(1, width-8), ""), "\n") {
 				rows = append(rows, "     "+rule.Render("│ ")+s)
@@ -395,6 +404,20 @@ func (m *Model) paneRows(compact bool) []string {
 		statusStyle = mint
 	}
 	trailer := statusStyle.Render(status + "  ")
+	if t != nil && m.width >= 48 {
+		var mode string
+		switch t.mode {
+		case "auto":
+			mode = "Auto review"
+		case "ask":
+			mode = "Ask me"
+		case "read-only":
+			mode = "Read only"
+		}
+		if mode != "" {
+			trailer = low.Render(mode+" · ") + trailer
+		}
+	}
 	lead := "  "
 	if compact {
 		lead = mint.Bold(true).Render(" ☰  ")

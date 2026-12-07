@@ -24,7 +24,7 @@ model {
       description 'Builds context, streams model steps, admits calls and continues with their results.'
     }
     admission = runtime 'Permissions and hooks' {
-      description 'Evaluates tool admission, requests interactive decisions where needed and runs hooks under the configured trust policy.'
+      description 'Applies deterministic rules and hooks. In auto mode, it sends remaining actions to a separate risk reviewer and tracks holds and unavailable reviews for the turn.'
     }
     hosts = tools 'Tool execution' {
       description 'Built-in tools, file mutations, shell, subagents and MCP through the MCP host.'
@@ -42,6 +42,7 @@ model {
   fx.worker -> fxProvider 'Stream a model step'
   fx.worker -> fx.admission 'Check tool and lifecycle events'
   fx.admission -> fx.terminal 'Request a decision'
+  fx.admission -> fxProvider 'Request a separate safety review'
   fx.admission -> hookProgram 'Run trusted hooks'
   fx.worker -> fx.hosts 'Execute admitted tool calls'
   fx.worker -> fx.journal 'Read history and record progress'

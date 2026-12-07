@@ -31,6 +31,7 @@ type session struct {
 	inputMu sync.Mutex
 	mu      sync.Mutex
 	label   string
+	cwd     string
 	screen  *cvt.Emulator
 	changed bool
 	pending []byte
@@ -91,7 +92,7 @@ func (s *Set) Run(ctx context.Context, dir, command string, tty, profile bool, y
 	if label == "" {
 		label = "PowerShell"
 	}
-	entry := &session{label: label, done: make(chan struct{})}
+	entry := &session{label: label, cwd: dir, done: make(chan struct{})}
 	s.mu.Lock()
 	if s.sessions == nil {
 		s.sessions = make(map[string]*session)
@@ -236,6 +237,26 @@ func (s *Set) read(ctx context.Context, id string, e *session, yield time.Durati
 	}
 	return r, nil
 }
+
+// ReviewReceiver snapshots a live interactive terminal without consuming its output.
+func (s *Set) ReviewReceiver(id string) (string, string, string, error) {
+	e, err := s.get(id)
+	if err != nil {
+		return "", "", "", err
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	select {
+	case <-e.done:
+		return "", "", "", errors.New("shell session already ended")
+	default:
+	}
+	if e.screen == nil {
+		return "", "", "", errors.New("input requires a tty session")
+	}
+	return e.label, e.cwd, strings.TrimSpace(ansi.Strip(e.screen.String())), nil
+}
+
 func (s *Set) Interact(ctx context.Context, id, chars string, yield time.Duration) (Result, error) {
 	e, err := s.get(id)
 	if err != nil {

@@ -22,6 +22,8 @@ func ViewSnapshot(id, workspace, provider string, emit func(Event)) error {
 	if err != nil {
 		return err
 	}
+	view := Client{ID: j.ID, j: j}
+	emit(Event{Kind: "mode", Text: view.workerAccess()})
 	j.replay(emit)
 	return nil
 }
@@ -72,6 +74,9 @@ func (j *journal) replay(emit func(Event)) {
 				emit(toolStarted(call))
 			}
 		case "tool":
+			if m.Review != nil {
+				emit(Event{Kind: "review", ToolID: m.CallID, ToolName: m.Name, Status: m.Review.Status, Text: m.Review.Text, Input: string(m.Review.Input)})
+			}
 			status := m.Outcome
 			if status == "" {
 				status = "finished"

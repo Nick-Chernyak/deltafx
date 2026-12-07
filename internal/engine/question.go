@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"deltafx/internal/conversation"
+	"deltafx/internal/riskreview"
 )
 
 type Question struct {
@@ -105,6 +106,15 @@ func (c *Client) askQuestions(ctx context.Context, call conversation.Call) (stri
 	defer c.emit(Event{Kind: "request-ended", RequestID: q.id})
 	select {
 	case result := <-q.result:
+		// Keep the host's actual answer. Post-tool hooks may rewrite the model's copy.
+		if turn, ok := ctx.Value(reviewKey{}).(*turnReviews); ok {
+			var pairs []struct{ Question, Answer string }
+			if json.Unmarshal([]byte(result), &pairs) == nil {
+				for _, pair := range pairs {
+					turn.answers = append(turn.answers, riskreview.Answer{Question: pair.Question, Answer: pair.Answer})
+				}
+			}
+		}
 		return result, nil
 	case <-ctx.Done():
 		return "", ctx.Err()

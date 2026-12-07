@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"deltafx/internal/conversation"
 	"deltafx/internal/images"
 	"encoding/json"
 	"errors"
@@ -46,6 +47,7 @@ func imageFile(workspace string, args json.RawMessage) (*Image, error) {
 }
 
 type toolOutput struct {
+	review *conversation.ToolReview
 	stop   string
 	text   string
 	images []Image

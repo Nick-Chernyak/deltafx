@@ -274,6 +274,9 @@ func TestLiveSubagentEditsProject(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	if _, err = c.Configure(ctx, "mode", "ask"); err != nil {
+		t.Fatal(err)
+	}
 	go func() {
 		for {
 			select {

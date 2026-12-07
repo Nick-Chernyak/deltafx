@@ -122,8 +122,17 @@ func (c *Client) performTool(ctx context.Context, outer conversation.Call, known
 	}
 	if needsReview(call.Name) || outside || pre.Decision == hooks.Ask {
 		mandatory := outside || call.Name == "web_search" || strings.HasPrefix(call.Name, "mcp__")
-		if err := c.approveTool(ctx, call, pre.Decision, mandatory); err != nil {
+		admission := callAdmission{outside: outside, schema: c.lookupTool(tools, call.Name), rewritten: pre.Input}
+		initialMode := c.workerAccess()
+		defer func() { output.review = admission.review }()
+		if err := c.approveTool(ctx, call, pre.Decision, mandatory, &admission); err != nil {
 			return toolOutput{}, err
+		}
+		if initialMode == "auto" && c.workerAccess() != "auto" {
+			return toolOutput{}, errors.New("worker permission changed to " + c.workerAccess() + " during admission; request again")
+		}
+		if admission.file != nil {
+			ctx = context.WithValue(ctx, fileGrantKey{}, admission.file)
 		}
 	}
 	if ctx.Err() != nil {

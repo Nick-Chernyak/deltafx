@@ -46,6 +46,7 @@ type Client struct {
 	j            journal
 	emit         func(Event)
 	complete     completion
+	review       reviewFunc
 	cancel       context.CancelFunc
 	done         chan struct{}
 	askID        string
@@ -79,7 +80,7 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 	}
 	c := &Client{workerSlots: make(chan struct{}, maxChildren), questionGate: make(chan struct{}, 1), interactive: interactive, ID: id, lock: lock, emit: emit, complete: providers.Complete}
 	if fresh {
-		c.j = journal{Summary: Summary{ID: id, Workspace: abs, Provider: provider, Title: "New chat"}, Version: 1, Mode: "ask"}
+		c.j = journal{Summary: Summary{ID: id, Workspace: abs, Provider: provider, Title: "New chat"}, Version: 1, Mode: "auto"}
 		err = saveJournal(&c.j)
 	} else {
 		c.j, err = readJournal(id)
@@ -115,6 +116,7 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 		}
 	}
 	c.restoreChildren()
+	emit(Event{Kind: "mode", Text: c.workerAccess()})
 	c.j.replay(emit)
 	c.hookState.source = "resume"
 	if fresh {
@@ -177,11 +179,16 @@ func (c *Client) Answer(id, option string) error {
 	return nil
 }
 func (c *Client) approve(ctx context.Context, call conversation.Call) error {
-	return c.approveTool(ctx, call, hooks.Proceed, false)
+	return c.approveTool(ctx, call, hooks.Proceed, false, &callAdmission{})
 }
-func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint hooks.Decision, mandatory bool) error {
+func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint hooks.Decision, mandatory bool, a *callAdmission) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	turn := c.reviewTurn(ctx)
+	if held, ok := turn.holds[reviewID(call)]; ok {
+		a.report(c, call, "cached", held.Text)
+		return errors.New(held.Text)
 	}
 	if hint == hooks.Allow && !mandatory {
 		return nil
@@ -211,22 +218,23 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 		return err
 	}
 	if blocked := decision.Blocked(); blocked != nil {
-		hookInput["reason"] = blocked.Error()
-		// An automated denial can invite a fresh proposal but never re-executes a call.
-		if c.hookState.deniedRetries < 3 {
-			retry, _ := c.dispatchHook(ctx, "PermissionDenied", hookInput)
-			if retry.Retry {
-				c.hookState.deniedRetries++
-				return fmt.Errorf("%w\n%s", blocked, hookNote("PermissionDenied", call.Name, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe."))
-			}
-		}
-		return blocked
+		_, blockErr := c.permissionDenied(ctx, call, hookInput, blocked)
+		return blockErr
 	}
-	if decision.Decision == hooks.Allow && !mandatory {
+	if decision.Decision == hooks.Allow && hint != hooks.Ask && !mandatory {
 		return nil
 	}
-	if c.j.ParentID != "" && !c.interactive {
-		return errors.New("worker needs an interactive chat to request permission")
+	if c.workerAccess() == "auto" && hint != hooks.Ask && decision.Decision != hooks.Ask && !a.outside {
+		prompt, err := c.reviewAction(ctx, call, a, turn)
+		if err != nil || !prompt {
+			return err
+		}
+	}
+	if !c.interactive && a.review != nil {
+		return errors.New(a.review.Text)
+	}
+	if !c.interactive {
+		return errors.New("this action requires permission in an interactive chat")
 	}
 	reply := make(chan string, 1)
 	id := makeID()
@@ -245,7 +253,11 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 		options = append(options, Option{"allow-workspace", "Always - exact in workspace", "allow_always"})
 	}
 	c.observeHook(ctx, "Notification", map[string]any{"notification_type": "permission_prompt", "message": actionLabel(call)})
-	c.emit(Event{Kind: "permission", ToolID: call.ID, RequestID: id, Text: actionLabel(call) + "\n" + call.Name + " " + string(call.Arguments), Options: options})
+	label := actionLabel(call) + "\n" + call.Name + " " + string(call.Arguments)
+	if a.review != nil && a.review.Status == "unavailable" {
+		label = a.review.Text + "\n" + label
+	}
+	c.emit(Event{Kind: "permission", ToolID: call.ID, RequestID: id, Text: label, Options: options})
 	defer c.emit(Event{Kind: "request-ended", RequestID: id})
 	select {
 	case decision := <-reply:
@@ -254,10 +266,25 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 		}
 		switch decision {
 		case "allow":
+			if a.review != nil {
+				a.report(c, call, "manual", "Safety reviewer unavailable · user allowed this action once")
+			}
 			return nil
 		case "allow-workspace":
-			return remember(rule)
+			if err := remember(rule); err != nil {
+				return err
+			}
+			if a.review != nil {
+				a.report(c, call, "manual", "Safety reviewer unavailable · user allowed this exact action in this workspace")
+			}
+			return nil
 		default:
+			if a.outside || a.review != nil {
+				turn.humanDenied(call)
+			}
+			if a.review != nil {
+				a.report(c, call, "held", "Safety reviewer unavailable · user denied this action")
+			}
 			return errors.New("user denied tool call")
 		}
 	case <-ctx.Done():
@@ -265,6 +292,22 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 	}
 }
 
+// A trusted PermissionDenied hook may invite a new proposal. It cannot grant
+// the rejected call or consume more than the turn's retry allowance.
+func (c *Client) permissionDenied(ctx context.Context, call conversation.Call, input map[string]any, blocked error) (bool, error) {
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if c.hookState.deniedRetries < 3 {
+		input["reason"] = blocked.Error()
+		retry, _ := c.dispatchHook(ctx, "PermissionDenied", input)
+		if retry.Retry {
+			c.hookState.deniedRetries++
+			return true, fmt.Errorf("%w\n%s", blocked, hookNote("PermissionDenied", call.Name, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe."))
+		}
+	}
+	return false, blocked
+}
 func (c *Client) add(m conversation.Message) error {
 	c.j.Messages = append(c.j.Messages, m)
 	if err := saveJournal(&c.j); err != nil {
@@ -322,6 +365,7 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 		return err
 	}
 	defer finish()
+	ctx = c.startReviewTurn(ctx, text)
 	c.hookState.turnID = len(c.j.Messages) + 1
 	defer func() { c.hookState.turnID = 0 }()
 	if c.j.ParentID != "" {
@@ -554,7 +598,7 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 				saved = clampText(result, 256<<10)
 				result = clampText(result, 48<<10) + fmt.Sprintf("\n[read_tool_result handle T%d]", len(c.j.Messages)+1)
 			}
-			if err := c.add(conversation.Message{Role: "tool", Name: call.Name, CallID: call.ID, Outcome: status, Text: result, SavedOutput: saved, Images: output.images}); err != nil {
+			if err := c.add(conversation.Message{Role: "tool", Name: call.Name, CallID: call.ID, Outcome: status, Review: output.review, Text: result, SavedOutput: saved, Images: output.images}); err != nil {
 				return err
 			}
 			c.emit(Event{Kind: "tool", ToolID: call.ID, Text: result, Status: status})

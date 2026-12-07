@@ -179,6 +179,7 @@ func (c *Client) compactContext(ctx context.Context, focus, trigger string) (str
 			images := m.Images
 			m.Images = nil
 			m.SavedOutput = ""
+			m.Review = nil
 			m.Text = summaryExcerpt(m.Text)
 			record, err := json.Marshal(m)
 			if err != nil {

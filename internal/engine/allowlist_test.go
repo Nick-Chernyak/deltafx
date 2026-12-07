@@ -65,7 +65,7 @@ func TestAllowlistApprovalBindsEveryArgument(t *testing.T) {
 	asks := 0
 	choice := "allow-workspace"
 	rememberable := true
-	client = &Client{j: journal{Summary: Summary{Workspace: dir}}, emit: func(ev Event) {
+	client = &Client{interactive: true, j: journal{Summary: Summary{Workspace: dir}}, emit: func(ev Event) {
 		if ev.Kind != "permission" {
 			return
 		}

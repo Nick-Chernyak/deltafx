@@ -176,6 +176,10 @@ func configuredComplete(ctx context.Context, req conversation.Request, chunk fun
 	if err != nil {
 		return conversation.Reply{}, err
 	}
+	return r.complete(ctx, req, chunk, false)
+}
+
+func (r modRoute) complete(ctx context.Context, req conversation.Request, chunk func(string), decisionOnly bool) (conversation.Reply, error) {
 	model := req.Model
 	if model == "" || model == "default" {
 		s, err := r.selection(ctx, "")
@@ -212,6 +216,20 @@ func configuredComplete(ctx context.Context, req conversation.Request, chunk fun
 			body["tool_choice"] = object{"type": "auto"}
 		} else {
 			body["tool_choice"] = "auto"
+		}
+	}
+	if decisionOnly {
+		if len(req.Tools) != 1 {
+			return conversation.Reply{}, errors.New("configured reviewer does not accept a decision tool")
+		}
+		// Routes with omit mode can still supply a tool call. Some compatible
+		// endpoints reject the tool_choice parameter entirely.
+		if r.ChoiceMode == "send" {
+			if r.Protocol == "anthropic-messages" {
+				body["tool_choice"] = object{"type": "tool", "name": req.Tools[0].Name}
+			} else {
+				body["tool_choice"] = "required"
+			}
 		}
 	}
 	if req.Effort != "" {

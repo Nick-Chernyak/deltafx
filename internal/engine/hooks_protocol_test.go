@@ -85,9 +85,19 @@ func TestTrustedHookProtocolThroughModelLoop(t *testing.T) {
 	if _, err = hooks.Manage(ws, "trust "+token); err != nil {
 		t.Fatal(err)
 	}
-	c := openTestChat(t, ws, "", func(e Event) {
+	var c *Client
+	asks := 0
+	c = openTestChat(t, ws, "", func(e Event) {
 		if e.Kind == "permission" {
-			t.Fatal("user prompt after a trusted allow")
+			asks++
+			if err := c.Answer(e.RequestID, "allow"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	t.Cleanup(func() {
+		if asks != 1 {
+			t.Errorf("explicit pre-tool ask prompted %d times", asks)
 		}
 	})
 	steps := 0

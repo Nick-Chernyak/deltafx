@@ -17,17 +17,25 @@ type Tool struct {
 	Description string
 	InputSchema json.RawMessage
 }
+
+// ToolReview is the admission decision kept locally with the tool result.
+type ToolReview struct {
+	Input  json.RawMessage `json:"input,omitempty"`
+	Status string          `json:"status"`
+	Text   string          `json:"text,omitempty"`
+}
 type Message struct {
-	ModelText   *string `json:"modelText,omitempty"`
-	SavedOutput string  `json:"savedOutput,omitempty"`
-	Recovery    bool    `json:"recovery,omitempty"`
-	Outcome     string  `json:"outcome,omitempty"`
-	Role        string  `json:"role"`
-	Text        string  `json:"text,omitempty"`
-	Images      []Image `json:"images,omitempty"`
-	Calls       []Call  `json:"calls,omitempty"`
-	CallID      string  `json:"callId,omitempty"`
-	Name        string  `json:"name,omitempty"`
+	Review      *ToolReview `json:"review,omitempty"`
+	ModelText   *string     `json:"modelText,omitempty"`
+	SavedOutput string      `json:"savedOutput,omitempty"`
+	Recovery    bool        `json:"recovery,omitempty"`
+	Outcome     string      `json:"outcome,omitempty"`
+	Role        string      `json:"role"`
+	Text        string      `json:"text,omitempty"`
+	Images      []Image     `json:"images,omitempty"`
+	Calls       []Call      `json:"calls,omitempty"`
+	CallID      string      `json:"callId,omitempty"`
+	Name        string      `json:"name,omitempty"`
 }
 type Request struct {
 	Provider, Model, Effort, System string

@@ -272,7 +272,7 @@ func (c *Client) workerAccess() string {
 		var mode, agent string
 		var children map[string]string
 		s, err := readSessionHeader(dir, parent, map[string]any{"mode": &mode, "children": &children, "agentName": &agent})
-		if err != nil || !strings.EqualFold(s.Workspace, c.j.Workspace) || s.Provider != c.j.Provider || children[name] != id || mode != "ask" {
+		if err != nil || !strings.EqualFold(s.Workspace, c.j.Workspace) || s.Provider != c.j.Provider || children[name] != id || (mode != "ask" && mode != "auto") {
 			return "read-only"
 		}
 		if s.ParentID == "" {

@@ -438,6 +438,7 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		return "", err
 	}
 	client.complete = c.complete
+	client.review = c.review
 	client.owner = c
 	client.interactive = c.interactive
 	client.questionGate = c.questionGate
@@ -458,7 +459,7 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 			c.emit(e)
 			return
 		}
-		if e.Kind != "tool" {
+		if e.Kind != "tool" && e.Kind != "review" {
 			return
 		}
 		e.ToolID = eventID + "/" + e.ToolID

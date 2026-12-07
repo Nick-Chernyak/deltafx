@@ -29,7 +29,7 @@ var commands = []commandSpec{
 	{"model", "Choose a model for this chat"},
 	{"effort", "Choose the reasoning effort"},
 	{"allowlist", "Review, add or revoke exact tool approvals"},
-	{"permissions", "Choose the session permission mode"},
+	{"permissions", "Choose auto review, ask me or read-only"},
 	{"login", "Sign in to Claude Code or Codex"},
 	{"provider", "Start a chat with a different provider"},
 	{"workspace", "List or open workspace tabs"},

@@ -139,7 +139,17 @@ func (m *Model) toolLogPanel() []string {
 			lines = append(lines, "  "+row)
 		}
 	}
-	if e.input != "" {
+	if e.reviewStatus != "" {
+		review := e.reviewStatus
+		if e.reviewText != "" {
+			review += " · " + e.reviewText
+		}
+		addSection("Auto review", review)
+	}
+	if e.reviewInput != "" && e.reviewInput != e.input {
+		addSection("Reviewed arguments (after hook)", e.reviewInput)
+		addSection("Proposed arguments", e.input)
+	} else if e.input != "" {
 		addSection("Arguments", e.input)
 	}
 	if output == "" {

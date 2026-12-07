@@ -19,7 +19,7 @@ model {
       description 'Builds the model context, runs tool admission, coordinates named workers and compacts history into checkpoints.'
     }
     admission = runtime 'Permissions and hooks' {
-      description 'Checks read-only mode and exact workspace or global rules. Reviewed lifecycle hooks can rewrite the prompt, tool input and result, add context, or request a fresh decision.'
+      description 'Applies the session mode, worker restrictions, scoped rules and hooks. Auto mode clears ordinary undoable project edits locally and sends other eligible actions to a risk reviewer.'
     }
     workers = runtime 'Named workers' {
       description 'Child Go clients inherit the parent permission mode, use a selected profile and own their transcript and undo records.'
@@ -41,7 +41,8 @@ model {
   dfx.terminal -> dfx.engine 'Send, cancel, configure or approve'
   dfx.engine -> dfx.adapters 'Request model completions'
   dfx.engine -> dfx.admission 'Check effective operation and lifecycle'
-  dfx.admission -> dfx.terminal 'Request a decision'
+  dfx.admission -> dfx.terminal 'Show review status or ask the user'
+  dfx.admission -> dfx.adapters 'Request an independent risk decision'
   dfx.admission -> hookProgram 'Run reviewed commands'
   dfx.engine -> dfx.workers 'Delegate tasks and collect reports'
   dfx.workers -> dfx.admission 'Review child actions in the owning chat'
@@ -67,7 +68,7 @@ views {
   }
   dynamic view deltaEdit {
     title '04 · Δf / an approved edit'
-    description 'A named worker proposes an edit via Claude Code. The parent chat handles the decision.'
+    description 'A named worker proposes an edit that requires review in auto mode. The reviewer clears this specific call. Ordinary reversible project edits can take a shorter local path.'
     variant sequence
     developer -> dfx.terminal 'Submit task'
     dfx.terminal -> dfx.engine 'Send text and attached images'
@@ -79,10 +80,11 @@ views {
     dfx.adapters -> dfx.workers 'Return typed call'
     dfx.workers -> dfx.journal 'Save proposed call in worker journal'
     dfx.workers -> dfx.admission 'Check parent mode, rules and hooks'
-    dfx.admission -> dfx.terminal 'Show edit and request approval'
-    developer -> dfx.terminal 'Allow this edit'
-    dfx.terminal -> dfx.admission 'Answer pending request'
-    dfx.admission -> dfx.workers 'Allow reviewed call'
+    dfx.admission -> dfx.adapters 'Send the proposed edit and authorization evidence'
+    dfx.adapters -> claudeCLI 'Run a separate reviewer request'
+    claudeCLI -> dfx.adapters 'Return a structured risk decision'
+    dfx.adapters -> dfx.admission 'Return clear verdict and rationale'
+    dfx.admission -> dfx.workers 'Allow this reviewed call once'
     dfx.workers -> dfx.hosts 'Recheck permissions and execute edit_file'
     dfx.hosts -> dfx.journal 'Save worker undo record'
     dfx.hosts -> projectFiles 'Replace one matching fragment'

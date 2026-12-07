@@ -92,6 +92,8 @@ func (t *thread) applySettings(options []ConfigOption) {
 			t.model = value
 		case "effort":
 			t.effort = value
+		case "mode":
+			t.mode = o.CurrentValue
 		}
 	}
 }

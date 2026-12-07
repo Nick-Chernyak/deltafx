@@ -99,7 +99,7 @@ func codexInfo(parent context.Context, token, refresh bool) (credentials, error)
 		return errors.New("Codex CLI disconnected during sign-in lookup")
 	}
 	var init json.RawMessage
-	if err = call(1, "initialize", object{"clientInfo": object{"name": "deltafx", "version": "0.3"}, "capabilities": object{}}, &init); err != nil {
+	if err = call(1, "initialize", object{"clientInfo": object{"name": "deltafx", "version": "0.4"}, "capabilities": object{}}, &init); err != nil {
 		return credentials{}, err
 	}
 	if err = json.NewEncoder(in).Encode(object{"method": "initialized"}); err != nil {

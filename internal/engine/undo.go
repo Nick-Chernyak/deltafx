@@ -207,6 +207,9 @@ func applyWrite(ctx context.Context, workspace string, call conversation.Call, c
 			return "", err
 		}
 	}
+	if err := checkAutoFile(ctx, dir, base, current, previous); err != nil {
+		return "", err
+	}
 	content, err := mutationContent(call.Name, call.Arguments, previous, existed)
 	if err != nil {
 		return "", err

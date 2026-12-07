@@ -1,2 +1,3 @@
 # The generated offline viewer embeds JavaScript string literals with significant whitespace.
 docs/architecture/viewer.html binary
+internal/riskreview/permission_review.txt text eol=lf

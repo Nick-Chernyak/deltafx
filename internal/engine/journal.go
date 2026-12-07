@@ -123,6 +123,14 @@ func readJournal(id string) (journal, error) {
 	if j.Version != 1 || j.ID != id {
 		return j, errors.New("unsupported session file")
 	}
+	switch j.Mode {
+	case "":
+		// Old journals used manual approval before recording the mode.
+		j.Mode = "ask"
+	case "ask", "auto", "read-only":
+	default:
+		return j, errors.New("unsupported saved permission mode")
+	}
 	return j, nil
 }
 func saveJournal(j *journal) error {

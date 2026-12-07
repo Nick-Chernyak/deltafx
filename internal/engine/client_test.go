@@ -32,6 +32,11 @@ func openTestChat(t *testing.T, workspace, id string, emit func(Event)) *Client 
 		t.Fatal(err)
 	}
 	t.Cleanup(c.Close)
+	if id == "" {
+		if _, err = c.Configure(context.Background(), "mode", "ask"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return c
 }
 
@@ -193,7 +198,11 @@ func TestResumeAndForkKeepIndependentHistories(t *testing.T) {
 		t.Fatalf("read-only write: %v", err)
 	}
 	replay = nil
-	resumed := openTestChat(t, dir, start.ID, func(e Event) { replay = append(replay, e.Text) })
+	resumed := openTestChat(t, dir, start.ID, func(e Event) {
+		if e.Kind == "user" || e.Kind == "text" {
+			replay = append(replay, e.Text)
+		}
+	})
 	if strings.Join(replay, "/") != "first turn/first answer" {
 		t.Fatalf("parent replay: %v", replay)
 	}
