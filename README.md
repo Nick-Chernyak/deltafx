@@ -16,6 +16,8 @@ go build -trimpath -o dfx.exe .
 ```
 
 Put `dfx.exe` on your `PATH` to run `dfx .` from any project.
+Run `dfx update` from any folder to build the latest `main` with Git and Go
+and replace the executable on your PATH. Restart open DFX sessions to use it.
 `Ctrl+L` signs you in. `Ctrl+T` starts a chat. `F7` shows what the agent actually ran.
 
 Want it to sound more like a person you’d work with? Edit `%APPDATA%\deltafx\PERSONA.md`. The next message picks it up.

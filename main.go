@@ -26,6 +26,9 @@ func main() {
 func run() error {
 	defer mods.Close()
 	defer mcp.Close()
+	if len(os.Args) > 1 && os.Args[1] == "update" {
+		return updateCLI(os.Args[2:])
+	}
 	if len(os.Args) > 1 && (os.Args[1] == "mod" || os.Args[1] == "mods") {
 		return modCLI(os.Args[2:])
 	}
@@ -41,7 +44,7 @@ func run() error {
 	}
 	flags := flag.NewFlagSet("dfx", flag.ContinueOnError)
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: dfx [project-directory]\n       dfx mcp <command>\n       dfx mod <command>\n\nOpen a workspace, or resume your previous tabs. Type /help in a chat.")
+		fmt.Fprintln(flags.Output(), "Usage: dfx [project-directory]\n       dfx update\n       dfx mcp <command>\n       dfx mod <command>\n\nOpen a workspace, or resume your previous tabs. Type /help in a chat.")
 	}
 	version := flags.Bool("version", false, "Show version")
 	if err := flags.Parse(os.Args[1:]); err != nil {
