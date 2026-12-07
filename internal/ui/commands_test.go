@@ -52,7 +52,7 @@ func TestCommandCompletionAndPaletteKeepAttachments(t *testing.T) {
 	if string(th.draft.text) != "/rename " || len(th.pics) != 1 {
 		t.Fatal(th.draft, th.pics)
 	}
-	if len(filterCommands("undo", true)) != 0 {
+	if len(filterCommands("credits", true)) != 0 {
 		t.Fatal("unported feature was offered")
 	}
 }
@@ -90,7 +90,7 @@ func TestLocalReportAndApprovalPrecedence(t *testing.T) {
 		return "\x1b]0;title\x07ok", nil
 	}})
 	th := m.threads["one"]
-	setDraft(th, "/delete foreign")
+	setDraft(th, "/status example")
 	th.pending = []Event{{Kind: "permission", RequestID: "p"}}
 	if handled, _ := m.commandKey(tea.KeyMsg{Type: tea.KeyEnter}, th, activeChat(m.workspace())); handled {
 		t.Fatal("captured a permission dialog")
@@ -98,7 +98,7 @@ func TestLocalReportAndApprovalPrecedence(t *testing.T) {
 	th.pending = nil
 	cmd := m.key(tea.KeyMsg{Type: tea.KeyEnter})
 	m.Update(cmd())
-	if command != "delete" || argument != "foreign" {
+	if command != "status" || argument != "example" {
 		t.Fatal(command, argument)
 	}
 	if got := strings.Join(m.commandPanel(), "\n"); strings.Contains(got, "\x1b]0;title") || !strings.Contains(got, "ok") {

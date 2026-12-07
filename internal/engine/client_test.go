@@ -100,7 +100,7 @@ func TestTurnReviewsEachMutationAndStreamsAnswer(t *testing.T) {
 			if result := req.Messages[2]; result.CallID != "w1" || !strings.Contains(result.Text, "denied") {
 				t.Fatalf("denied tool result: %#v", result)
 			}
-			if result := req.Messages[4]; result.CallID != "r" || result.Text != "allowed" {
+			if result := req.Messages[4]; result.CallID != "r" || result.Text != "1: allowed\n" {
 				t.Fatalf("read tool result: %#v", result)
 			}
 			chunk("finished")

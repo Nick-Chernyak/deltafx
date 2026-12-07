@@ -13,20 +13,10 @@ var (
 	iris   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#6A4490", Dark: "#C0A2EF"})
 	low    = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#536271", Dark: "#98A5B5"})
 	alert  = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9B4B0E", Dark: "#F8BD82"})
-	on     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#122D26")).Background(lipgloss.Color("#98DFCA"))
 	chatOn = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#251F38")).Background(lipgloss.Color("#C9B6F5"))
 	rule   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#B0B9BE", Dark: "#45545D"})
 	bold   = lipgloss.NewStyle().Bold(true)
 )
-
-type hit struct {
-	row, x, end, workspace, chat int
-	action                       string
-}
-type tab struct {
-	name            string
-	workspace, chat int
-}
 
 func crop(s string, n int) string {
 	if n <= 0 {
@@ -42,105 +32,10 @@ func padBetween(a, b string, width int) string {
 	return a + strings.Repeat(" ", space) + b
 }
 
-func (m *Model) strip(row int, label string, items []tab, selected int, style lipgloss.Style, add string) (string, []hit) {
-	left := low.Render(label) + " "
-	end := low.Render(" + ")
-	budget := m.width - lipgloss.Width(left) - lipgloss.Width(end)
-	if budget < 3 {
-		return crop(left+end, m.width), nil
-	}
-	// Fit neighbours around the active tab first, then fill leftover space.
-	tabs := make([]string, len(items))
-	for i, it := range items {
-		tabs[i] = " " + crop(line(it.name), max(1, min(20, budget-2))) + " "
-	}
-	lo, hi := max(0, selected), max(0, selected)
-	if len(items) > 0 {
-		used := lipgloss.Width(tabs[lo])
-		for {
-			grew := false
-			if hi+1 < len(items) && used+lipgloss.Width(tabs[hi+1])+1 <= budget {
-				hi++
-				used += lipgloss.Width(tabs[hi]) + 1
-				grew = true
-			}
-			if lo > 0 && used+lipgloss.Width(tabs[lo-1])+1 <= budget {
-				lo--
-				used += lipgloss.Width(tabs[lo]) + 1
-				grew = true
-			}
-			if !grew {
-				break
-			}
-		}
-	}
-	out := left
-	var hits []hit
-	for i := lo; i <= hi && i < len(items); i++ {
-		if i > lo {
-			out += " "
-		}
-		x := lipgloss.Width(out)
-		text := tabs[i]
-		if i == selected {
-			// A marker keeps active tabs readable with NO_COLOR or plain output.
-			text = style.Render("›" + strings.TrimPrefix(text, " "))
-		} else {
-			text = low.Render(text)
-		}
-		out += text
-		hits = append(hits, hit{row, x, lipgloss.Width(out), items[i].workspace, items[i].chat, ""})
-	}
-	x := lipgloss.Width(out)
-	out += end
-	hits = append(hits, hit{row, x, lipgloss.Width(out), -1, -1, add})
-	return out, hits
-}
-
-func (m *Model) header() (string, string, []hit) {
-	var ws, cs []tab
-	wi, ci := 0, 0
-	for i, w := range m.state.Workspaces {
-		ws = append(ws, tab{workName(w.Path), i, -1})
-		if w.ID != m.state.ActiveWorkspace {
-			continue
-		}
-		wi = i
-		for j, c := range w.Chats {
-			name := c.Title
-			if strings.TrimSpace(name) == "" || name == "New chat" {
-				name = "New chat · " + c.Provider
-			}
-			t := m.threads[c.ID]
-			if t != nil && len(t.pending) > 0 {
-				name = "! " + name
-			} else if t != nil && t.busy {
-				name = "* " + name
-			}
-			cs = append(cs, tab{name, i, j})
-			if c.ID == w.ActiveChat {
-				ci = j
-			}
-		}
-	}
-	workspaceLabel, chatLabel := " SPACE", "  CHAT"
-	if m.width < 48 {
-		workspaceLabel, chatLabel = " WS", " CH"
-	}
-	wbar, wh := m.strip(1, workspaceLabel, ws, wi, on, "workspace")
-	action := "provider"
-	if len(ws) == 0 {
-		action = "workspace"
-	}
-	cbar, ch := m.strip(2, chatLabel, cs, ci, chatOn, action)
-	return wbar, cbar, append(wh, ch...)
-}
-
-func (e *entry) rows(width int, provider string, expanded bool) []string {
-	if e.cacheLines != nil && e.cacheWidth == width && e.cacheExpanded == expanded && e.cacheProvider == provider {
+func (e *entry) rows(width int, expanded bool) []string {
+	if e.cacheLines != nil && e.cacheWidth == width && e.cacheExpanded == expanded {
 		return e.cacheLines
 	}
-	e.cacheProvider = provider
 	var rows []string
 	if e.Role == "tool" || e.Role == "thought" {
 		title, details, _ := strings.Cut(e.Text, "\n")
@@ -174,35 +69,26 @@ func (e *entry) rows(width int, provider string, expanded bool) []string {
 		e.cacheWidth, e.cacheExpanded, e.cacheLines = width, expanded, rows
 		return rows
 	}
-	var name string
-	var style lipgloss.Style
-	switch e.Role {
-	case "user":
-		name = "you"
-		style = mint
-	case "assistant", "text":
-		name = line(provider)
-		style = iris
-	case "error":
-		name = "error"
-		style = alert
-	default:
-		name = "Δf"
-		style = low
-	}
-	rows = []string{style.Bold(true).Render(" " + name)}
-	contentWidth := max(1, width-3)
-	var content []string
+	// Prompts keep their left edge after sending. Assistant prose gets the
+	// same width and alignment as the code blocks it contains.
 	if e.Role == "assistant" || e.Role == "text" {
-		content = markdownRows(e.Text, contentWidth)
-	} else {
-		content = strings.Split(ansi.Wrap(plain(e.Text), contentWidth, ""), "\n")
-	}
-	for _, s := range content {
-		if e.Role == "notice" {
-			s = low.Render(s)
+		for _, s := range markdownRows(e.Text, max(1, width-4)) {
+			rows = append(rows, "  "+s)
 		}
-		rows = append(rows, "   "+s)
+	} else {
+		prefix := "  "
+		style := low
+		switch e.Role {
+		case "user":
+			prefix = "  " + iris.Render("┃ ")
+			style = bold
+		case "error":
+			prefix = "  " + alert.Render("! ")
+			style = alert
+		}
+		for _, s := range strings.Split(ansi.Wrap(plain(e.Text), max(1, width-ansi.StringWidth(prefix)-1), ""), "\n") {
+			rows = append(rows, prefix+style.Render(s))
+		}
 	}
 	rows = append(rows, "")
 	e.cacheWidth, e.cacheExpanded, e.cacheLines = width, expanded, rows
@@ -210,7 +96,7 @@ func (e *entry) rows(width int, provider string, expanded bool) []string {
 }
 
 // Only traverse the visible end of the transcript unless the user scrolls.
-func history(t *thread, width, height int, provider string) []string {
+func history(t *thread, width, height int) []string {
 	if height <= 0 {
 		return nil
 	}
@@ -218,7 +104,7 @@ func history(t *thread, width, height int, provider string) []string {
 	blocks := make([]block, 0, 8)
 	count := 0
 	for i := len(t.entries) - 1; i >= 0 && count < t.scroll+height; i-- {
-		r := t.entries[i].rows(width, provider, t.expanded)
+		r := t.entries[i].rows(width, t.expanded)
 		blocks = append(blocks, block{r})
 		count += len(r)
 	}
@@ -253,6 +139,9 @@ func (m *Model) footer(c *Chat, t *thread) []string {
 	if t == nil {
 		return []string{low.Render(" Ctrl+O workspace   Ctrl+T chat   Ctrl+G keys")}
 	}
+	if t.question != nil {
+		return m.questionRows(t.question)
+	}
 	if len(t.pending) > 0 {
 		req := t.pending[0]
 		rows := []string{alert.Bold(true).Render(" Permission requested")}
@@ -277,29 +166,12 @@ func (m *Model) footer(c *Chat, t *thread) []string {
 		}
 		return append(rows, low.Render(" ↑↓ choose   Enter confirm   Esc stop turn"))
 	}
-	state := "ready"
-	if t.loading {
-		state = "opening saved chat…"
-	}
-	if t.busy {
-		state = "working · Esc to stop"
-	}
-	if t.reading > 0 {
-		state = "reading clipboard or file…"
-	}
-	if t.scroll > 0 {
-		state = fmt.Sprintf("↑ %d lines · Ctrl+End for latest", t.scroll)
-	}
 	rows := []string{}
-	if len(t.entries) > 0 {
-		rows = append(rows, "")
-	}
-	for _, s := range editLines(t.draft, m.width, min(4, max(1, m.height/6))) {
-		mark := " │ "
-		if len(rows) == 0 || len(rows) == 1 && rows[0] == "" {
-			mark = " › "
+	for _, s := range editLines(t.draft, m.width-2, min(4, max(1, m.height/6))) {
+		if len(t.draft.text) == 0 && len(t.pics) == 0 {
+			s += " Message Δf…"
 		}
-		rows = append(rows, mint.Bold(true).Render(mark)+s)
+		rows = append(rows, "  "+mint.Bold(true).Render("┃")+promptFill.Render(fill(" "+s, max(1, m.width-5))))
 	}
 	if len(t.pics) > 0 {
 		names := make([]string, 0, len(t.pics))
@@ -316,21 +188,6 @@ func (m *Model) footer(c *Chat, t *thread) []string {
 	}
 	hints := m.commandHints(t, min(5, max(0, m.height-10)))
 	rows = append(rows, hints...)
-	status := iris.Render(" "+line(c.Provider)) + low.Render(" · "+state)
-	keys := "/ commands  ·  Ctrl+P paste  ·  Ctrl+G keys "
-	if len(t.entries) > 0 {
-		keys = "/ commands  ·  Ctrl+D details  ·  Ctrl+G keys "
-		if t.expanded {
-			keys = "/ commands  ·  Ctrl+D collapse  ·  Ctrl+G keys "
-		}
-	}
-	if len(hints) > 0 {
-		keys = "↑↓ select  ·  Tab complete  ·  Enter run "
-	}
-	if m.width < 62 {
-		keys = "^G keys "
-	}
-	rows = append(rows, padBetween(status, low.Render(keys), m.width))
 	return rows
 }
 
@@ -351,6 +208,10 @@ func (m *Model) panel() []string {
 		return []string{
 			mint.Bold(true).Render(" Keyboard"),
 			"",
+			" F3 / Ctrl+N      Focus or leave the workspace list",
+			" ↑↓ / Enter       Browse the list / open a chat",
+			" ← / →            Collapse or expand a workspace",
+			" Delete           Delete the highlighted chat",
 			" Ctrl+O           Open workspace folder",
 			" Ctrl+B / Alt+←→  Switch workspace",
 			" Ctrl+T           New chat and provider",
@@ -362,6 +223,8 @@ func (m *Model) panel() []string {
 			"",
 			" Enter            Send message and attachments",
 			" Ctrl+J           Add a line to the message",
+			" Mouse drag       Select text, then Ctrl+C to copy",
+			" F8               Choose text to copy from chat",
 			" Ctrl+P / Ctrl+V  Paste screenshot, files or text",
 			" Ctrl+F           Attach an image by path",
 			" Ctrl+X           Remove the last attachment",
@@ -435,59 +298,182 @@ func (m *Model) panel() []string {
 	}
 }
 
-func (m *Model) View() string {
-	if m.width < 22 || m.height < 8 {
-		return crop("Δf · resize terminal", m.width)
+var promptFill = lipgloss.NewStyle().Background(lipgloss.AdaptiveColor{Light: "#E8F0EC", Dark: "#202A2A"})
+
+func (m *Model) settingLine(c *Chat, width int) (string, int, int) {
+	model, effort := m.modelLabels(c)
+	// Reserve room for effort even when the model ID is long.
+	modelPrefix, effortPrefix := "Model ", "Effort "
+	if width < 46 {
+		modelPrefix = ""
+		effortPrefix = ""
 	}
+	effort = crop(line(effort), max(3, min(15, width/3)))
+	right := low.Render(effortPrefix) + iris.Render(effort)
+	model = crop(line(model), max(1, width-ansi.StringWidth(right)-len(modelPrefix)-7))
+	left := "  " + low.Render(modelPrefix) + mint.Render(model)
+	split := ansi.StringWidth(left) + 3
+	row := left + rule.Render("  ·  ") + right
+	return row, split, ansi.StringWidth(row)
+}
+
+func activeStatus(t *thread) string {
+	if t == nil {
+		return ""
+	}
+	switch {
+	case t.question != nil:
+		return "◇ question"
+	case len(t.pending) > 0:
+		return "◈ approval"
+	case t.loading:
+		return "◌ opening"
+	case t.reading > 0:
+		return "◌ attaching"
+	case t.busy:
+		return "● working"
+	case t.scroll > 0:
+		return fmt.Sprintf("↑ %d lines", t.scroll)
+	default:
+		return "○ ready"
+	}
+}
+
+func (m *Model) composer(c *Chat, t *thread) []string {
+	footer := m.footer(c, t)
+	if m.status != "" {
+		footer = append([]string{alert.Render(" ! " + line(m.status))}, footer...)
+	}
+	return footer
+}
+
+func (m *Model) paneRows(compact bool) []string {
 	w := m.workspace()
 	c := activeChat(w)
-	head := mint.Bold(true).Render(" Δf")
-	if w != nil && m.width >= 36 {
-		maxPath := m.width - 18
-		p := line(w.Path)
-		if ansi.StringWidth(p) > maxPath {
-			p = ansi.TruncateLeft(p, ansi.StringWidth(p)-maxPath+1, "…")
-		}
-		head += rule.Render("  /  ") + low.Render(p)
+	var t *thread
+	name := "Workspace"
+	if w != nil {
+		name = workName(w.Path)
 	}
-	rows := []string{padBetween(head, low.Render("=^.^= "), m.width)}
-	wbar, cbar, _ := m.header()
-	rows = append(rows, wbar, cbar)
-	rows = append(rows, rule.Render(strings.Repeat("─", m.width)))
+	if c != nil {
+		t = m.threads[c.ID]
+		name = c.Title
+		if strings.TrimSpace(name) == "" {
+			name = "New chat"
+		}
+	}
+	status := activeStatus(t)
+	statusStyle := low
+	if t != nil && len(t.pending) > 0 {
+		statusStyle = alert
+	} else if t != nil && t.busy {
+		statusStyle = mint
+	}
+	trailer := statusStyle.Render(status + "  ")
+	lead := "  "
+	if compact {
+		lead = mint.Bold(true).Render(" ☰  ")
+	}
+	header := lead + bold.Render(crop(line(name), max(1, m.width-ansi.StringWidth(trailer)-ansi.StringWidth(lead)-1)))
+	rows := []string{padBetween(header, trailer, m.width)}
+	if c != nil {
+		settings, _, _ := m.settingLine(c, m.width)
+		rows = append(rows, settings)
+	} else {
+		rows = append(rows, "")
+	}
+	rows = append(rows, "  "+mint.Render("━━")+rule.Render(strings.Repeat("─", max(0, m.width-6))))
+	available := m.height - len(rows) - 1
 	if m.dialog.kind != "" {
 		panel := m.panel()
-		available := m.height - len(rows)
+		if len(panel) > 0 {
+			last := len(panel) - 1
+			if ansi.StringWidth(panel[last]) > m.width {
+				panel = append(panel[:last], strings.Split(ansi.Wrap(panel[last], m.width, ""), "\n")...)
+			}
+		}
 		if len(panel) > available && m.dialog.kind == "keys" {
-			// Keep the panel title and navigation visible on short terminals.
 			n := max(1, available-2)
 			content := panel[1 : len(panel)-1]
 			m.dialog.scroll = min(m.dialog.scroll, max(0, len(content)-n))
 			part := append([]string{panel[0]}, content[m.dialog.scroll:m.dialog.scroll+n]...)
 			panel = append(part, low.Render(" Esc back   PgUp/PgDn scroll"))
 		} else if len(panel) > available {
-			// Preserve the exit key even in a short terminal.
-			panel = append(panel[:max(0, m.height-len(rows)-1)], panel[len(panel)-1])
+			panel = append(panel[:max(0, available-1)], panel[len(panel)-1])
 		}
 		rows = append(rows, panel...)
 	} else {
-		var t *thread
-		if c != nil {
-			t = m.threads[c.ID]
+		footer := m.composer(c, t)
+		if t != nil {
+			height := max(0, available-len(footer))
+			if m.selection != nil && m.selection.id == c.ID {
+				rows = append(rows, m.selection.visible(height)...)
+			} else {
+				rows = append(rows, history(t, m.width, height)...)
+			}
 		}
-		footer := m.footer(c, t)
-		if m.status != "" {
-			footer = append([]string{alert.Render(" ! " + line(m.status))}, footer...)
-		}
-		bodyHeight := max(0, m.height-len(rows)-len(footer))
-		var body []string
-		if t != nil && len(t.entries) > 0 {
-			body = history(t, m.width, bodyHeight, c.Provider)
-		}
-		rows = append(rows, body...)
 		rows = append(rows, footer...)
 	}
-	for i := range rows {
-		rows[i] = crop(rows[i], m.width)
+	for len(rows) < m.height-1 {
+		rows = append(rows, "")
 	}
-	return strings.Join(rows[:min(len(rows), m.height)], "\n")
+	hints := "  F3 navigator   / commands   ^P attach   ^G keys"
+	if t != nil && len(t.entries) > 0 {
+		hints = "  F3 navigator   / commands   ^D details   ^G keys"
+	}
+	if t != nil && t.busy {
+		hints = "  Esc stop   ^D details   F3 navigator"
+	}
+	if t != nil && t.scroll > 0 {
+		hints = "  PgUp/PgDn scroll   Ctrl+End latest"
+	}
+	if m.selection != nil {
+		hints = "  Ctrl+C copy selection   Esc clear"
+	} else if m.dialog.kind != "" {
+		hints = ""
+		if len(rows) > 0 {
+			found := false
+			for _, r := range rows {
+				if strings.Contains(ansi.Strip(crop(r, m.width)), "Esc ") {
+					found = true
+					break
+				}
+			}
+			if !found && m.dialog.kind != "working" {
+				hints = "  Esc back"
+			}
+		}
+	} else if m.nav.focus {
+		hints = "  ↑↓ browse   Enter open   Del delete   Esc write"
+	}
+	rows = append(rows[:min(len(rows), m.height-1)], low.Render(crop(hints, m.width)))
+	return rows
+}
+
+func (m *Model) View() string {
+	if m.width < 22 || m.height < 8 {
+		return crop("Δf · resize terminal", m.width)
+	}
+	railWidth := m.railWidth()
+	if railWidth == m.width {
+		return strings.Join(m.sidebarRows(railWidth), "\n")
+	}
+	// Every panel wraps to the transcript column; the physical viewport is
+	// kept intact for hit testing, window resizing and scroll anchoring.
+	pane := *m
+
+	pane.width = m.chatWidth()
+	rows := pane.paneRows(m.width < splitAt)
+	m.dialog.scroll = pane.dialog.scroll
+	var rail []string
+	if railWidth > 0 {
+		rail = m.sidebarRows(railWidth)
+	}
+	for i, row := range rows {
+		rows[i] = crop(row, pane.width)
+		if railWidth > 0 {
+			rows[i] = rail[i] + rule.Render("│") + rows[i]
+		}
+	}
+	return strings.Join(rows, "\n")
 }

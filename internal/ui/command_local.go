@@ -8,12 +8,11 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"deltafx/internal/engine"
-	"deltafx/internal/images"
 )
 
 func mutatesChat(name string) bool {
 	switch name {
-	case "fork", "reset", "delete", "rename", "clear", "compact":
+	case "fork", "reset", "delete", "rename", "clear", "compact", "undo":
 		return true
 	}
 	return false
@@ -21,6 +20,8 @@ func mutatesChat(name string) bool {
 
 func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 	switch name {
+	case "undo":
+		return m.startUndo(c.ID, t, arg)
 	case "clear":
 		t.entries = nil
 		t.scroll = 0
@@ -31,19 +32,9 @@ func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 			{Value: "new", Name: "Open a fresh chat", Description: "This saved chat stays in its own tab."},
 		}})
 	case "copy":
-		for i := len(t.entries) - 1; i >= 0; i-- {
-			e := t.entries[i]
-			if e.Role == "assistant" || e.Role == "text" {
-				text := plain(e.Text)
-				return m.runLocal(c.ID, "Copy", func() (string, error) {
-					if err := images.CopyText(text); err != nil {
-						return "", err
-					}
-					return "Copied the latest assistant reply.", nil
-				})
-			}
-		}
-		t.status = "No assistant reply to copy."
+		return m.copyPicker(c.ID)
+	case "delete":
+		return m.confirmDelete(c.ID)
 	case "settings":
 		if arg != "" {
 			t.status = "Use /settings to choose a chat setting."
@@ -52,7 +43,7 @@ func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 		m.chooseSetting(c.ID, ConfigOption{ID: "settings", Name: "Chat settings", Options: []engine.ConfigValue{
 			{Value: "model", Name: "Model"}, {Value: "effort", Name: "Reasoning effort"}, {Value: "mode", Name: "Permission mode"},
 		}})
-	case "agents":
+	case "chats":
 		choices := ConfigOption{ID: "tabs", Name: "Open chats", CurrentValue: c.ID}
 		for _, w := range m.state.Workspaces {
 			for _, chat := range w.Chats {
@@ -64,7 +55,7 @@ func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 			}
 		}
 		m.chooseSetting(c.ID, choices)
-	case "session", "status", "stats", "doctor", "version", "fork", "delete", "rename", "compact":
+	case "hooks", "allowlist", "agents", "session", "status", "stats", "doctor", "version", "fork", "shell", "rename", "compact":
 		if m.act.Direct == nil {
 			t.status = "Harness unavailable."
 			return nil
@@ -120,6 +111,21 @@ func (m *Model) chooseSetting(id string, o ConfigOption) {
 
 func (m *Model) applyChoice(id, key, value string) tea.Cmd {
 	switch key {
+	case "confirm-undo":
+		m.dialog = dialog{}
+		if value == "keep" || m.act.Direct == nil {
+			return nil
+		}
+		return m.runLocal(id, "/undo", func() (string, error) { return m.act.Direct(id, "undo", value) })
+	case "copy-choice":
+		return m.copyChosen(id, value)
+	case "confirm-delete":
+		m.dialog = dialog{}
+		if value != "delete" || m.act.DeleteChat == nil {
+			return nil
+		}
+		m.dialog = dialog{kind: "working"}
+		return func() tea.Msg { state, err := m.act.DeleteChat(id); return changed{state, err} }
 	case "settings":
 		return m.configure(id, value, "")
 	case "tabs":

@@ -3,6 +3,7 @@ package catalog
 
 import (
 	"crypto/rand"
+	"deltafx/internal/profile"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -159,7 +160,7 @@ func (s *Store) edit(change func(*State) error) (State, error) {
 	if closeErr != nil {
 		return State{}, closeErr
 	}
-	if err = os.Rename(f.Name(), filepath.Join(s.dir, "tabs.json")); err != nil {
+	if err = profile.Replace(f.Name(), filepath.Join(s.dir, "tabs.json")); err != nil {
 		return State{}, err
 	}
 	return state, nil

@@ -17,6 +17,7 @@ type commandSpec struct{ name, summary string }
 
 var commands = []commandSpec{
 	{"help", "Search commands"},
+	{"shell", "Run PowerShell or manage a live terminal"},
 	{"skills", "Browse, use or manage skills"},
 	{"mcp", "Manage MCP servers and permissions"},
 	{"history", "Browse saved conversations"},
@@ -26,6 +27,7 @@ var commands = []commandSpec{
 	{"images", "List attachments, or clear them"},
 	{"model", "Choose a model for this chat"},
 	{"effort", "Choose the reasoning effort"},
+	{"allowlist", "Review, add or revoke exact tool approvals"},
 	{"permissions", "Choose the session permission mode"},
 	{"login", "Sign in to Claude Code or Codex"},
 	{"provider", "Start a chat with a different provider"},
@@ -36,11 +38,14 @@ var commands = []commandSpec{
 	{"keys", "Show keyboard shortcuts"},
 	{"doctor", "Check this workspace and installed providers"},
 	{"session", "Inspect this session"},
-	{"agents", "Switch to another open chat"},
+	{"agents", "Inspect or stop this chat's read-only workers"},
+	{"hooks", "Review, trust or revoke local lifecycle commands"},
+	{"chats", "Switch to another open chat"},
 	{"clear", "Clear the transcript on screen"},
 	{"compact", "Summarize older turns, optionally with a focus"},
-	{"copy", "Copy the latest assistant reply"},
-	{"delete", "Delete this saved chat with ID confirmation"},
+	{"undo", "Review and undo this chat's latest file change"},
+	{"copy", "Copy a message or the whole conversation"},
+	{"delete", "Delete this chat"},
 	{"fork", "Fork the current saved conversation"},
 	{"rename", "Rename this conversation"},
 	{"reset", "Start a fresh context in a new tab"},
@@ -52,16 +57,13 @@ var commands = []commandSpec{
 }
 
 var unavailableCommands = map[string]string{
-	"allowlist":  "Use /permissions to choose this chat's tool permission mode. Persistent allow rules are unavailable.",
 	"credits":    "This build has no gateway credit-balance integration.",
 	"feedback":   "There is no feedback form in this build.",
 	"launch":     "This build uses workspace and chat tabs. Use /workspace or /new.",
 	"logout":     "Sign-out is handled by the provider CLI.",
-	"shell":      "This build does not manage a persistent interactive shell.",
 	"sound":      "Notification sounds are not available in this build.",
 	"statusline": "The terminal status line has no configurable segments yet.",
 	"trace":      "Native terminal trace export has not been ported.",
-	"undo":       "This build does not keep an undo journal for file edits.",
 	"usage":      "Provider usage reports are not available in this build.",
 	"fast":       "This provider control is not available in this build.",
 	"ultrafast":  "This provider control is not available in this build.",
@@ -143,8 +145,13 @@ func (m *Model) commandKey(k tea.KeyMsg, t *thread, c *Chat) (bool, tea.Cmd) {
 		case "enter":
 			// A partial search selects a spelling first; a second Enter runs it.
 			if _, ok := lookupCommand(head); (!ok || t.commandIndex != 0) && len(found) > 0 {
-				setDraft(t, "/"+found[min(t.commandIndex, len(found)-1)].name+" ")
-				return true, nil
+				match := found[min(t.commandIndex, len(found)-1)].name
+				if match == "model" || match == "effort" {
+					head = match
+				} else {
+					setDraft(t, "/"+match+" ")
+					return true, nil
+				}
 			}
 		default:
 			t.commandIndex = 0
@@ -326,6 +333,9 @@ func (m *Model) commandDialog(k tea.KeyMsg) tea.Cmd {
 		}
 		s := items[min(d.pick, len(items)-1)]
 		m.dialog = dialog{}
+		if s.name == "model" || s.name == "effort" {
+			return m.configure(c.ID, s.name, "")
+		}
 		setDraft(m.threads[c.ID], "/"+s.name+" ")
 	default:
 		d.input.key(k)

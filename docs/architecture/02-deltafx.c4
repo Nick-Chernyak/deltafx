@@ -1,0 +1,84 @@
+model {
+  claudeCLI = external 'Claude Code CLI' {
+    description 'Completes model turns in an isolated working directory with its own tools disabled. A separately approved search starts a dedicated WebSearch-only process.'
+  }
+  codexCLI = external 'Codex CLI' {
+    description 'The native app server supplies model choices and ChatGPT authentication over local stdio.'
+  }
+  codexService = external 'Codex Responses service' {
+    description 'The Go adapter sends turns to the ChatGPT subscription endpoint.'
+  }
+  publicSites = external 'Public websites' {
+    description 'The web_fetch tool requests public HTTP(S) pages after approval.'
+  }
+  dfx = system 'Δf for Windows' {
+    terminal = surface 'Bubble Tea workspace' {
+      description 'Chat navigation, image attachments, streaming output, model settings and interactive decisions.'
+    }
+    engine = runtime 'Go harness' {
+      description 'Builds the model context, runs tool admission, coordinates read-only workers and compacts history into checkpoints.'
+    }
+    admission = runtime 'Permissions and hooks' {
+      description 'Checks read-only mode and exact workspace or global rules. Local command hooks require a workspace grant for the digest of the reviewed configuration.'
+    }
+    adapters = runtime 'Provider adapters' {
+      description 'Translate the same conversation contract into Claude Code structured output or Codex Responses events.'
+    }
+    hosts = tools 'Go tool execution' {
+      description 'Dispatches file and image reads, undoable edits, PowerShell jobs, web requests and MCP calls. Monitors publish activity while the chat is open.'
+    }
+    journal = store 'Chat journals' {
+      description 'Persists messages, attachments, tool results, undo records, worker references and context checkpoints. Tab order lives in a separate catalog.'
+    }
+  }
+  developer -> dfx.terminal 'Messages and decisions'
+  dfx.terminal -> dfx.engine 'Send, cancel, configure or approve'
+  dfx.engine -> dfx.adapters 'Request model completions'
+  dfx.engine -> dfx.admission 'Check effective operation and lifecycle'
+  dfx.admission -> dfx.terminal 'Request a decision'
+  dfx.admission -> hookProgram 'Run reviewed commands'
+  dfx.engine -> dfx.hosts 'Execute admitted calls'
+  dfx.engine -> dfx.journal 'Save and replay messages'
+  dfx.adapters -> claudeCLI 'Completions and hosted search over stdio'
+  dfx.adapters -> codexCLI 'Model discovery and sign-in state'
+  dfx.adapters -> codexService 'Authenticated Responses stream'
+  dfx.hosts -> projectFiles 'Inspect and change workspace files'
+  dfx.hosts -> mcpPeer 'stdio or Streamable HTTP'
+  dfx.hosts -> dfx.adapters 'Run an approved provider search'
+  dfx.hosts -> publicSites 'Fetch an approved URL'
+}
+
+views {
+  view deltaSystem {
+    title '03 · Δf / system'
+    description 'The Go process owns tool execution. External CLIs supply model and account capabilities.'
+    include developer, dfx.*, claudeCLI, codexCLI, codexService, projectFiles, mcpPeer, publicSites, hookProgram
+    autoLayout LeftRight
+  }
+  dynamic view deltaEdit {
+    title '04 · Δf / an approved edit'
+    description 'Example with Claude Code. The Codex adapter feeds typed proposals into the same Go loop.'
+    variant sequence
+    developer -> dfx.terminal 'Submit task'
+    dfx.terminal -> dfx.engine 'Send text and attached images'
+    dfx.engine -> dfx.journal 'Save user message'
+    dfx.engine -> dfx.adapters 'Send context and tool schemas'
+    dfx.adapters -> claudeCLI 'Request a structured completion'
+    claudeCLI -> dfx.adapters 'Return edit_file proposal'
+    dfx.adapters -> dfx.engine 'Return typed call'
+    dfx.engine -> dfx.journal 'Save proposed call'
+    dfx.engine -> dfx.admission 'Check mode, rules and hook decision'
+    dfx.admission -> dfx.terminal 'Show edit and request approval'
+    developer -> dfx.terminal 'Allow this edit'
+    dfx.terminal -> dfx.admission 'Answer pending request'
+    dfx.admission -> dfx.engine 'Allow proposed call'
+    dfx.engine -> dfx.hosts 'Execute edit_file'
+    dfx.hosts -> dfx.journal 'Save recovery record'
+    dfx.hosts -> projectFiles 'Replace one matching fragment'
+    dfx.hosts -> dfx.engine 'Return execution result'
+    dfx.engine -> dfx.journal 'Save tool result'
+    dfx.engine -> dfx.adapters 'Continue with result'
+    dfx.adapters -> dfx.engine 'Return final answer'
+    dfx.engine -> dfx.terminal 'Deliver answer'
+  }
+}

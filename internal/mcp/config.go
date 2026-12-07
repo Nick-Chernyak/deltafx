@@ -167,7 +167,7 @@ func mutate(path string, fn func() (any, error)) error {
 	if closed != nil {
 		return closed
 	}
-	return os.Rename(f.Name(), path)
+	return profile.Replace(f.Name(), path)
 }
 func (s scope) entries() ([]entry, error) {
 	trust := map[string]choice{}

@@ -21,6 +21,71 @@ type configResult struct {
 	err            error
 }
 
+type settingsLoaded struct {
+	id       string
+	revision uint64
+	options  []ConfigOption
+	err      error
+}
+
+func (m *Model) inspectSettings(id string) tea.Cmd {
+	t := m.threads[id]
+	if t == nil || m.act.InspectSettings == nil {
+		return nil
+	}
+	t.settingsRev++
+	revision := t.settingsRev
+	return func() tea.Msg { o, err := m.act.InspectSettings(id); return settingsLoaded{id, revision, o, err} }
+}
+
+func (m *Model) settingsLoaded(v settingsLoaded) {
+	t := m.threads[v.id]
+	if t == nil || t.settingsRev != v.revision {
+		return
+	}
+	if v.err != nil && t.model != "" {
+		return
+	}
+	t.applySettings(v.options)
+	if v.err != nil && t.model == "" {
+		t.model = "Model unavailable"
+	}
+}
+
+func (t *thread) applySettings(options []ConfigOption) {
+	for _, o := range options {
+		value := o.EffectiveValue
+		if value == "" && o.CurrentValue != "default" {
+			value = o.CurrentValue
+			if o.ID == "model" && value != "" {
+				value += " (selected)"
+			}
+		}
+		switch o.ID {
+		case "model":
+			t.model = value
+		case "effort":
+			t.effort = value
+		}
+	}
+}
+
+func (m *Model) modelLabels(c *Chat) (model, effort string) {
+	if c == nil {
+		return "", ""
+	}
+	if t := m.threads[c.ID]; t != nil {
+		model, effort = t.model, t.effort
+	}
+	if model == "" {
+		model = "CLI default"
+	}
+	if effort == "" {
+		effort = "auto"
+	}
+	return model, effort
+}
+
 func (m *Model) configure(id, key, value string) tea.Cmd {
 	if m.act.Configure == nil {
 		m.status = "Chat settings unavailable."
@@ -55,6 +120,8 @@ func (m *Model) configReceived(v configResult) tea.Cmd {
 		t.status = v.err.Error()
 		return nil
 	}
+	t.settingsRev++
+	t.applySettings(v.options)
 	for _, o := range v.options {
 		if o.ID != v.key {
 			continue
@@ -88,6 +155,18 @@ func (m *Model) optionKey(k tea.KeyMsg) tea.Cmd {
 	v := m.configView
 	if v == nil {
 		m.dialog = dialog{}
+		return nil
+	}
+	if v.option.ID == "confirm-delete" {
+		switch k.String() {
+		case "y", "Y":
+			m.configView = nil
+			return m.applyChoice(v.id, v.option.ID, "delete")
+		case "n", "N":
+			m.dialog = dialog{}
+			m.configView = nil
+			return nil
+		}
 		return nil
 	}
 	d := &m.dialog
@@ -126,9 +205,16 @@ func (m *Model) optionPanel() []string {
 	}
 	q := string(m.dialog.input.text)
 	o := v.option
+	if o.ID == "confirm-delete" {
+		return []string{alert.Bold(true).Render(" " + line(o.Name)), "", " Its saved conversation and attachments will be removed.", "", low.Render(" Y delete    N or Esc keep")}
+	}
 	rows := []string{mint.Bold(true).Render(" " + line(o.Name))}
 	if o.CurrentValue != "" && o.ID != "tabs" {
-		rows = append(rows, low.Render("  Current · "+line(o.CurrentValue)))
+		current := o.CurrentValue
+		if o.EffectiveValue != "" && o.EffectiveValue != current {
+			current += " · " + o.EffectiveValue
+		}
+		rows = append(rows, low.Render("  Current · "+line(current)))
 	}
 	rows = append(rows, "  "+line(q)+"▏")
 	items := v.filtered(q)
@@ -144,6 +230,9 @@ func (m *Model) optionPanel() []string {
 			if i == pick {
 				label = mint.Render(" › " + line(item.Name))
 			}
+			if item.Value == o.CurrentValue {
+				label += "  ✓"
+			}
 			rows = append(rows, label)
 		}
 		if desc := items[pick].Description; desc != "" {
@@ -151,4 +240,40 @@ func (m *Model) optionPanel() []string {
 		}
 	}
 	return append(rows, low.Render(" Type to filter   ↑↓ choose   Enter apply   Esc back"))
+}
+
+// Coordinates are relative to the first row of the picker. Confirmation
+// dialogs keep their own explicit keyboard confirmation.
+func (m *Model) optionMouse(v tea.MouseMsg) tea.Cmd {
+	view := m.configView
+	if view == nil || (view.option.ID != "model" && view.option.ID != "effort") {
+		return nil
+	}
+	items := view.filtered(string(m.dialog.input.text))
+	if len(items) == 0 {
+		return nil
+	}
+	switch v.Button {
+	case tea.MouseButtonWheelUp:
+		m.dialog.pick = max(0, m.dialog.pick-1)
+	case tea.MouseButtonWheelDown:
+		m.dialog.pick = min(len(items)-1, m.dialog.pick+1)
+	case tea.MouseButtonLeft:
+		if v.Action != tea.MouseActionPress {
+			return nil
+		}
+		first := 2
+		if view.option.CurrentValue != "" {
+			first++
+		}
+		capacity := max(1, m.height-11)
+		start := max(0, m.dialog.pick-capacity+1)
+		row := v.Y - first
+		if row < 0 || row >= capacity || start+row >= len(items) {
+			return nil
+		}
+		m.dialog.pick = start + row
+		return m.optionKey(tea.KeyMsg{Type: tea.KeyEnter})
+	}
+	return nil
 }

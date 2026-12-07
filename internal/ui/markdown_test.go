@@ -21,7 +21,7 @@ func TestAssistantMarkdownPreservesCodeAndRemovesMarkup(t *testing.T) {
 		}
 	}
 	user := entry{Message: Message{Role: "user", Text: "literal **word**"}}
-	if !strings.Contains(ansi.Strip(strings.Join(user.rows(70, "claude", false), "\n")), "**word**") {
+	if !strings.Contains(ansi.Strip(strings.Join(user.rows(70, false), "\n")), "**word**") {
 		t.Fatal("user input was reformatted")
 	}
 	if got := ansi.Strip(renderInline("src/main_test_file.go and \\*literal\\*")); got != "src/main_test_file.go and *literal*" {

@@ -38,7 +38,7 @@ func TestWorkspaceFileToolsAndUTF8Paging(t *testing.T) {
 		t.Fatal("edited ambiguous fragment")
 	}
 	run("edit_file", map[string]any{"path": path, "old_string": "finite", "new_string": "unique"})
-	if s := run("read_file", map[string]any{"path": path}); s != "repeat\nrepeat\nunique\n" {
+	if s := run("read_file", map[string]any{"path": path}); s != "1: repeat\n2: repeat\n3: unique\n" {
 		t.Fatalf("edited text: %q", s)
 	}
 	if s := run("glob_files", map[string]any{"pattern": "**/*.txt"}); !strings.Contains(s, "notes/plan.txt") {
@@ -49,7 +49,7 @@ func TestWorkspaceFileToolsAndUTF8Paging(t *testing.T) {
 	}
 	prefix := strings.Repeat("x", (32<<10)-1)
 	run("write_file", map[string]any{"path": path, "content": prefix + "猫🐈"})
-	first := run("read_file", map[string]any{"path": path})
+	first := run("read_file", map[string]any{"path": path, "offset": 0})
 	if first != prefix+"\n[more at byte offset "+strconv.Itoa(len(prefix))+"]" {
 		t.Fatal("UTF-8 split broke continuation offset")
 	}

@@ -1,0 +1,77 @@
+specification {
+  element person { style { shape person; color gray } }
+  element system { style { color indigo } }
+  element surface { style { color blue } }
+  element runtime { style { color indigo } }
+  element tools { style { color green } }
+  element store { style { shape storage; color amber } }
+  element external { style { color gray } }
+}
+
+model {
+  developer = person 'Developer'
+  projectFiles = external 'Project files'
+  mcpPeer = external 'MCP servers'
+  fxProvider = external 'Configured model service' {
+    description 'The provider set can select Vercel Gateway, Codex, Grok, experimental Google or a configured transport.'
+  }
+  hookProgram = external 'Local hook commands'
+  fx = system 'FX' {
+    terminal = surface 'Terminal application' {
+      description 'Accepts input, renders worker events and answers tool approval requests.'
+    }
+    worker = runtime 'Agent runtime' {
+      description 'Builds context, streams model steps, admits calls and continues with their results.'
+    }
+    admission = runtime 'Permissions and hooks' {
+      description 'Evaluates tool admission, requests interactive decisions where needed and runs hooks under the configured trust policy.'
+    }
+    hosts = tools 'Tool execution' {
+      description 'Built-in tools, file mutations, shell, subagents and MCP through the MCP host.'
+    }
+    journal = store 'Session store' {
+      description 'The v2 session adapter persists turn pieces, commits, interruptions and referenced blobs.'
+    }
+  }
+  developer -> fx.terminal 'Messages and decisions'
+  fx.terminal -> fx.worker 'Submit a turn or answer a request'
+  fx.worker -> fxProvider 'Stream a model step'
+  fx.worker -> fx.admission 'Check tool and lifecycle events'
+  fx.admission -> fx.terminal 'Request a decision'
+  fx.admission -> hookProgram 'Run trusted hooks'
+  fx.worker -> fx.hosts 'Execute admitted tool calls'
+  fx.worker -> fx.journal 'Read history and record progress'
+  fx.hosts -> projectFiles 'Read and edit workspace files'
+  fx.hosts -> mcpPeer 'Call configured server tools'
+}
+
+views {
+  view fxSystem {
+    title '01 · FX / system'
+    description 'The upstream terminal path at ee0b345. The ACP, WASM and SDK entry points use other hosts.'
+    include developer, fx.*, fxProvider, projectFiles, mcpPeer, hookProgram
+    autoLayout LeftRight
+  }
+  dynamic view fxEdit {
+    title '02 · FX / an approved edit'
+    description 'One turn that needs a file edit and an interactive approval. Other modes and tool batches can take different paths.'
+    variant sequence
+    developer -> fx.terminal 'Submit task'
+    fx.terminal -> fx.worker 'Deliver prompt and attachments'
+    fx.worker -> fx.journal 'Record input'
+    fx.worker -> fxProvider 'Request a completion'
+    fxProvider -> fx.worker 'Propose edit_file'
+    fx.worker -> fx.admission 'Admit proposed tool call'
+    fx.admission -> fx.terminal 'Request a permission decision'
+    developer -> fx.terminal 'Allow the proposed edit'
+    fx.terminal -> fx.admission 'Return decision'
+    fx.admission -> fx.worker 'Allow proposed call'
+    fx.worker -> fx.hosts 'Dispatch admitted edit'
+    fx.hosts -> projectFiles 'Update file'
+    fx.hosts -> fx.worker 'Return tool result'
+    fx.worker -> fx.journal 'Persist completed step'
+    fx.worker -> fxProvider 'Continue with tool result'
+    fxProvider -> fx.worker 'Return final answer'
+    fx.worker -> fx.terminal 'Publish answer and turn completion'
+  }
+}

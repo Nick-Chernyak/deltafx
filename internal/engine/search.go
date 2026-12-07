@@ -141,7 +141,7 @@ func searchFiles(ctx context.Context, root *os.Root, name string, a toolArgs) (s
 	if a.Mode != "" && a.Mode != "matches" && a.Mode != "count" && !(isGrep && a.Mode == "files_with_matches") {
 		return "", errors.New("unsupported search mode")
 	}
-	if a.Offset < 0 || a.ContextLines < 0 || a.HeadLimit != nil && *a.HeadLimit < 1 {
+	if offsetValue(a.Offset) < 0 || a.ContextLines < 0 || a.HeadLimit != nil && *a.HeadLimit < 1 {
 		return "", errors.New("invalid search paging values")
 	}
 	glob, err := compileFileGlob(filter)
@@ -156,7 +156,7 @@ func searchFiles(ctx context.Context, root *os.Root, name string, a toolArgs) (s
 		return "", errors.New("search path must be workspace-relative")
 	}
 	base = filepath.ToSlash(filepath.Clean(base))
-	results := searchResult{count: a.Mode == "count", offset: a.Offset, limit: 100}
+	results := searchResult{count: a.Mode == "count", offset: offsetValue(a.Offset), limit: 100}
 	if a.HeadLimit != nil {
 		results.limit = min(*a.HeadLimit, 100)
 	}

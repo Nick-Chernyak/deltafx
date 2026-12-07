@@ -52,13 +52,15 @@ func screenState(st catalog.State) ui.State {
 
 func (a *app) actions() ui.Actions {
 	return ui.Actions{
+		UndoPreview: a.previewUndo,
+		DeleteChat:  a.deleteChat,
 		AddWorkspace: func(path string) (ui.State, error) {
 			s, err := a.store.Workspace(path, "claude")
 			return screenState(s), err
 		},
 		NewChat: func(w, p string) (ui.State, error) { s, err := a.store.NewChat(w, p); return screenState(s), err },
 		Select:  a.store.Select, Activate: a.activate, Send: a.send, Cancel: a.cancelTurn, Answer: a.answer, CloseTab: a.closeTab,
-		Direct: a.direct, Configure: a.configure, MCPCommand: a.mcpCommand,
+		Direct: a.direct, Configure: a.configure, InspectSettings: a.inspectSettings, MCPCommand: a.mcpCommand,
 		MCPChanged: func(id string, global bool) {
 			if global {
 				go mcp.Invalidate("")
@@ -105,7 +107,7 @@ func (a *app) open(w catalog.Workspace, c catalog.Chat) (*engine.Client, error) 
 		c.Session = session
 	}
 	client, err := engine.Open(a.ctx, c.Provider, w.Path, c.Session, func(raw engine.Event) {
-		ev := ui.Event{ChatID: c.ID, Kind: raw.Kind, Text: raw.Text, RequestID: raw.RequestID,
+		ev := ui.Event{Questions: raw.Questions, ChatID: c.ID, Kind: raw.Kind, Text: raw.Text, RequestID: raw.RequestID,
 			MessageID: raw.MessageID, ToolID: raw.ToolID, Status: raw.Status}
 		for _, o := range raw.Options {
 			ev.Options = append(ev.Options, ui.Option{ID: o.ID, Name: o.Name, Kind: o.Kind})

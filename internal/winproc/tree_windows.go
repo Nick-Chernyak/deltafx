@@ -11,19 +11,27 @@ import (
 
 // Start suspended so the launched program cannot create a child outside the job.
 // Closing the job (including an unexpected exit of the TUI) ends the whole tree.
-func StartTree(cmd *exec.Cmd) (func(), error) {
+func NewJob() (windows.Handle, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	release := func() { windows.CloseHandle(job) }
 	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
 	_, err = windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
 	if err != nil {
-		release()
+		windows.CloseHandle(job)
+		return 0, err
+	}
+	return job, nil
+}
+
+func StartTree(cmd *exec.Cmd) (func(), error) {
+	job, err := NewJob()
+	if err != nil {
 		return nil, err
 	}
+	release := func() { windows.CloseHandle(job) }
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW}
 	if err = cmd.Start(); err != nil {
 		release()

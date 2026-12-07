@@ -40,7 +40,15 @@ func codexPayload(req conversation.Request, defaultModel string) ([]byte, error)
 				input = append(input, object{"type": "function_call", "call_id": c.ID, "name": c.Name, "arguments": string(c.Arguments)})
 			}
 		case "tool":
-			input = append(input, object{"type": "function_call_output", "call_id": m.CallID, "output": m.Text})
+			var result any = m.Text
+			if len(m.Images) > 0 {
+				parts := []object{{"type": "input_text", "text": m.Text}}
+				for _, im := range m.Images {
+					parts = append(parts, object{"type": "input_image", "image_url": "data:" + im.MIME + ";base64," + im.Data})
+				}
+				result = parts
+			}
+			input = append(input, object{"type": "function_call_output", "call_id": m.CallID, "output": result})
 		default:
 			return nil, fmt.Errorf("unknown conversation role %q", m.Role)
 		}
@@ -61,18 +69,47 @@ func codexPayload(req conversation.Request, defaultModel string) ([]byte, error)
 }
 
 func codexComplete(ctx context.Context, req conversation.Request, chunk func(string)) (conversation.Reply, error) {
+	body, s, err := openCodexResponse(ctx, req.Model, req.Effort, func(selected Selection) ([]byte, error) {
+		req.Effort = selected.Effort
+		return codexPayload(req, selected.Model)
+	})
+	if err != nil {
+		return conversation.Reply{}, err
+	}
+	defer body.Close()
+	reply, err := readCodex(body, chunk)
+	if reply.Model == "" {
+		reply.Model = s.Model
+	}
+	if reply.Effort == "" {
+		reply.Effort = s.Effort
+	}
+	return reply, err
+}
+
+func openCodexResponse(ctx context.Context, model, effort string, encode func(Selection) ([]byte, error)) (io.ReadCloser, Selection, error) {
 	for attempt := 0; attempt < 2; attempt++ {
-		auth, err := codexAuth(ctx, attempt == 1)
+		auth, err := codexInfo(ctx, true, attempt == 1)
 		if err != nil {
-			return conversation.Reply{}, err
+			return nil, Selection{}, err
 		}
-		body, err := codexPayload(req, auth.DefaultModel)
+		selected, err := codexSelection(auth.Models, model)
 		if err != nil {
-			return conversation.Reply{}, err
+			return nil, Selection{}, err
+		}
+		if err = selected.Validate(model, effort); err != nil {
+			return nil, Selection{}, err
+		}
+		if effort != "" && effort != "default" {
+			selected.Effort = effort
+		}
+		body, err := encode(selected)
+		if err != nil {
+			return nil, Selection{}, err
 		}
 		httpReq, err := http.NewRequestWithContext(ctx, "POST", codexEndpoint, bytes.NewReader(body))
 		if err != nil {
-			return conversation.Reply{}, err
+			return nil, Selection{}, err
 		}
 		h := httpReq.Header
 		h.Set("Authorization", "Bearer "+auth.Token)
@@ -85,22 +122,21 @@ func codexComplete(ctx context.Context, req conversation.Request, chunk func(str
 		}
 		r, err := codexHTTP.Do(httpReq)
 		if err != nil {
-			return conversation.Reply{}, err
+			return nil, Selection{}, err
 		}
 		if r.StatusCode == http.StatusOK {
-			defer r.Body.Close()
-			return readCodex(r.Body, chunk)
+			return r.Body, selected, nil
 		}
 		r.Body.Close()
 		if r.StatusCode == http.StatusUnauthorized && attempt == 0 {
 			continue
 		}
 		if r.StatusCode == http.StatusTooManyRequests {
-			return conversation.Reply{}, errors.New("Codex usage limit reached; try again later")
+			return nil, Selection{}, errors.New("Codex usage limit reached; try again later")
 		}
-		return conversation.Reply{}, fmt.Errorf("Codex returned HTTP %d; check your subscription, model and login", r.StatusCode)
+		return nil, Selection{}, fmt.Errorf("Codex returned HTTP %d; check your subscription, model and login", r.StatusCode)
 	}
-	return conversation.Reply{}, errors.New("Codex login expired; use /login")
+	return nil, Selection{}, errors.New("Codex login expired; use /login")
 }
 
 type responseItem struct {
@@ -129,8 +165,10 @@ func readCodex(r io.Reader, chunk func(string)) (conversation.Reply, error) {
 			Type, Delta string
 			Item        responseItem
 			Response    struct {
-				Status string
-				Output []responseItem
+				Status    string
+				Model     string
+				Reasoning struct{ Effort string }
+				Output    []responseItem
 			}
 		}
 		if err := json.Unmarshal(data, &event); err != nil {
@@ -157,7 +195,7 @@ func readCodex(r io.Reader, chunk func(string)) (conversation.Reply, error) {
 			if len(items) == 0 {
 				items = completedItems
 			}
-			var reply conversation.Reply
+			reply := conversation.Reply{Model: event.Response.Model, Effort: event.Response.Reasoning.Effort}
 			var final strings.Builder
 			for _, item := range items {
 				switch item.Type {

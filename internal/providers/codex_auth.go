@@ -18,10 +18,14 @@ import (
 )
 
 type modelInfo struct {
-	ID, Model         string
-	IsDefault, Hidden bool
+	ID, Model, DisplayName, Description, DefaultReasoningEffort string
+	IsDefault, Hidden                                           bool
+	SupportedReasoningEfforts                                   []struct{ ReasoningEffort string }
 }
-type credentials struct{ Token, Account, DefaultModel string }
+type credentials struct {
+	Token, Account string
+	Models         []modelInfo
+}
 
 // Keep provider processes and their children tied to the caller's lifetime.
 func startChild(ctx context.Context, cmd *exec.Cmd) (func(), error) {
@@ -35,7 +39,7 @@ func startChild(ctx context.Context, cmd *exec.Cmd) (func(), error) {
 	return func() { off(); stop() }, nil
 }
 
-func codexAuth(parent context.Context, refresh bool) (credentials, error) {
+func codexInfo(parent context.Context, token, refresh bool) (credentials, error) {
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	exe, err := executable("codex")
@@ -95,50 +99,46 @@ func codexAuth(parent context.Context, refresh bool) (credentials, error) {
 		return errors.New("Codex CLI disconnected during sign-in lookup")
 	}
 	var init json.RawMessage
-	if err = call(1, "initialize", object{"clientInfo": object{"name": "deltafx", "version": "0.1"}, "capabilities": object{}}, &init); err != nil {
+	if err = call(1, "initialize", object{"clientInfo": object{"name": "deltafx", "version": "0.2"}, "capabilities": object{}}, &init); err != nil {
 		return credentials{}, err
 	}
 	if err = json.NewEncoder(in).Encode(object{"method": "initialized"}); err != nil {
 		return credentials{}, err
 	}
-	var status struct{ AuthMethod, AuthToken string }
-	if err = call(2, "getAuthStatus", object{"includeToken": true, "refreshToken": refresh}, &status); err != nil {
-		return credentials{}, err
-	}
-	if !strings.HasPrefix(strings.ToLower(status.AuthMethod), "chatgpt") || status.AuthToken == "" {
-		return credentials{}, errors.New("sign in to Codex with ChatGPT using /login")
-	}
-	var list struct{ Data []modelInfo }
-	if err = call(3, "model/list", object{}, &list); err != nil {
-		return credentials{}, err
-	}
-	c := credentials{Token: status.AuthToken, Account: accountID(status.AuthToken)}
-	var names []string
-	for _, m := range list.Data {
-		if m.Hidden {
-			continue
+	var c credentials
+	if token {
+		var status struct{ AuthMethod, AuthToken string }
+		if err = call(2, "getAuthStatus", object{"includeToken": true, "refreshToken": refresh}, &status); err != nil {
+			return c, err
 		}
-		id := m.Model
-		if id == "" {
-			id = m.ID
+		if !strings.HasPrefix(strings.ToLower(status.AuthMethod), "chatgpt") || status.AuthToken == "" {
+			return c, errors.New("sign in to Codex with ChatGPT using /login")
 		}
-		if id == "" {
-			continue
-		}
-		names = append(names, id)
-		if m.IsDefault {
-			c.DefaultModel = id
-		}
+		c.Token, c.Account = status.AuthToken, accountID(status.AuthToken)
 	}
-	if len(names) == 0 {
+	params := object{}
+	seen := map[string]bool{}
+	for page := 0; ; page++ {
+		var list struct {
+			Data       []modelInfo
+			NextCursor string
+		}
+		if err = call(3+page, "model/list", params, &list); err != nil {
+			return credentials{}, err
+		}
+		c.Models = append(c.Models, list.Data...)
+		if list.NextCursor == "" {
+			break
+		}
+		if seen[list.NextCursor] {
+			return credentials{}, errors.New("Codex repeated a model catalog page")
+		}
+		seen[list.NextCursor] = true
+		params["cursor"] = list.NextCursor
+	}
+	if len(c.Models) == 0 {
 		return credentials{}, errors.New("Codex has no available models")
 	}
-	if c.DefaultModel == "" {
-		c.DefaultModel = names[0]
-	}
-	catalog.Lock()
-	catalog.models = names
-	catalog.Unlock()
 	return c, nil
 }
 

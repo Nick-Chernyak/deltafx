@@ -27,33 +27,37 @@ type State struct {
 }
 type Option struct{ ID, Name, Kind string }
 type Event struct {
+	Questions                     []Question
 	State                         *State
 	ChatID, Kind, Text, RequestID string
 	MessageID, ToolID, Status     string
 	Options                       []Option
 }
 type Actions struct {
-	History      func(workspaceID string) ([]HistoryItem, error)
-	Resume       func(workspaceID, sessionID string) (State, error)
-	AddWorkspace func(string) (State, error)
-	NewChat      func(workspaceID, provider string) (State, error)
-	CloseTab     func(workspaceID, chatID string) (State, error)
-	Select       func(workspaceID, chatID string) error
-	Send         func(chatID, text string, pics []images.Image) error
-	Cancel       func(chatID string) error
-	Answer       func(chatID, requestID, optionID string) error
-	Activate     func(chatID string) error
-	Login        func(provider string) *exec.Cmd
-	Direct       func(chatID, name, arg string) (string, error)
-	Configure    func(chatID, key, value string) ([]ConfigOption, error)
-	MCPCommand   func(workspaceID string, args []string) (*exec.Cmd, error)
-	MCPChanged   func(workspaceID string, global bool)
-	Events       <-chan Event
+	UndoPreview     func(chatID string) (UndoPreview, error)
+	DeleteChat      func(chatID string) (State, error)
+	CopyText        func(string) error
+	History         func(workspaceID string) ([]HistoryItem, error)
+	Resume          func(workspaceID, sessionID string) (State, error)
+	AddWorkspace    func(string) (State, error)
+	NewChat         func(workspaceID, provider string) (State, error)
+	CloseTab        func(workspaceID, chatID string) (State, error)
+	Select          func(workspaceID, chatID string) error
+	Send            func(chatID, text string, pics []images.Image) error
+	Cancel          func(chatID string) error
+	Answer          func(chatID, requestID, optionID string) error
+	Activate        func(chatID string) error
+	Login           func(provider string) *exec.Cmd
+	Direct          func(chatID, name, arg string) (string, error)
+	Configure       func(chatID, key, value string) ([]ConfigOption, error)
+	InspectSettings func(chatID string) ([]ConfigOption, error)
+	MCPCommand      func(workspaceID string, args []string) (*exec.Cmd, error)
+	MCPChanged      func(workspaceID string, global bool)
+	Events          <-chan Event
 }
 
 type entry struct {
 	cacheExpanded bool
-	cacheProvider string
 	Message
 	id, status string
 	cacheWidth int
@@ -64,21 +68,24 @@ type savedDraft struct {
 	pics   []images.Image
 }
 type thread struct {
-	expanded     bool
-	commandIndex int
-	draft        editor
-	pics         []images.Image
-	sent         *savedDraft
-	waiting      []savedDraft
-	entries      []entry
-	pending      []Event
-	option       int
-	details      int
-	busy         bool
-	loading      bool
-	reading      int
-	scroll       int
-	status       string
+	question      *questionPage
+	model, effort string
+	settingsRev   uint64
+	expanded      bool
+	commandIndex  int
+	draft         editor
+	pics          []images.Image
+	sent          *savedDraft
+	waiting       []savedDraft
+	entries       []entry
+	pending       []Event
+	option        int
+	details       int
+	busy          bool
+	loading       bool
+	reading       int
+	scroll        int
+	status        string
 }
 
 func (t *thread) hasDraft() bool {
@@ -127,6 +134,8 @@ type dialog struct {
 }
 
 type Model struct {
+	nav           sidebar
+	selection     *selection
 	historyView   historyPage
 	configView    *optionView
 	mcp           mcpPanel
@@ -148,6 +157,7 @@ func New(initial State, actions Actions) *Model {
 
 func (m *Model) apply(s State) {
 	m.state = s
+	m.selection = nil
 	live := make(map[string]*thread, len(m.threads))
 	for _, w := range s.Workspaces {
 		for _, c := range w.Chats {
@@ -162,6 +172,7 @@ func (m *Model) apply(s State) {
 		}
 	}
 	m.threads = live
+	m.syncNavigator()
 }
 
 func (m *Model) workspace() *Workspace {
@@ -203,16 +214,20 @@ func (m *Model) Init() tea.Cmd {
 }
 func (m *Model) activate() tea.Cmd {
 	c := activeChat(m.workspace())
-	if c == nil || m.act.Activate == nil {
+	if c == nil {
 		return nil
 	}
 	id := c.ID
-	return func() tea.Msg {
+	if m.act.Activate == nil {
+		return m.inspectSettings(id)
+	}
+	open := func() tea.Msg {
 		if err := m.act.Activate(id); err != nil {
 			return issue{id, err}
 		}
 		return nil
 	}
+	return tea.Batch(open, m.inspectSettings(id))
 }
 
 type issue struct {
@@ -240,6 +255,9 @@ type pathPaste struct {
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if v, ok := msg.(undoLoaded); ok {
+		return m, m.undoLoaded(v)
+	}
 	if ok, cmd := m.skillsUpdate(msg); ok {
 		return m, cmd
 	}
@@ -251,12 +269,34 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.dialog.kind == "history" && m.dialog.serial == v.serial {
 			m.historyView = historyPage{items: v.items, err: v.err}
 		}
+	case copyResult:
+		if t := m.threads[v.id]; t != nil {
+			t.status = "Copied to clipboard."
+			if v.err != nil {
+				t.status = v.err.Error()
+			}
+		}
 	case commandResult:
 		return m, m.commandReceived(v)
 	case configResult:
 		return m, m.configReceived(v)
+	case settingsLoaded:
+		m.settingsLoaded(v)
+	case questionPaste:
+		t := m.threads[v.chat]
+		if t != nil && t.question != nil && t.question.request == v.request && t.question.index == v.index && t.question.editing {
+			if v.err != nil {
+				t.question.notice = v.err.Error()
+			} else {
+				t.question.input.insert(plain(v.text))
+			}
+		}
 	case tea.WindowSizeMsg:
+		if m.width != v.Width || m.height != v.Height {
+			m.selection = nil
+		}
 		m.width, m.height = max(1, v.Width), max(1, v.Height)
+		m.showNavCursor(len(m.navItems()))
 	case streamEvent:
 		if v.event.Kind == "tabs" && v.event.State != nil {
 			m.apply(*v.event.State)
@@ -337,7 +377,7 @@ func (m *Model) record(ev Event) {
 		if t.scroll == 0 {
 			return 0
 		}
-		return len(e.rows(m.width, "", t.expanded))
+		return len(e.rows(m.chatWidth(), t.expanded))
 	}
 	appendEntry := func(e entry) {
 		t.scroll += rowCount(&e)
@@ -348,7 +388,15 @@ func (m *Model) record(ev Event) {
 		t.scroll = max(0, t.scroll+rowCount(e)-before)
 	}
 	switch ev.Kind {
+	case "model":
+		if ev.Text != "" {
+			t.model = line(ev.Text)
+		}
+		if ev.Status != "" {
+			t.effort = line(ev.Status)
+		}
 	case "reset":
+		t.question = nil
 		t.entries, t.pending = nil, nil
 		t.loading = true
 		t.scroll = 0
@@ -385,7 +433,12 @@ func (m *Model) record(ev Event) {
 		t.pending = append(t.pending, ev)
 	case "busy":
 		t.busy = true
+	case "question":
+		if len(ev.Questions) > 0 {
+			t.question = newQuestion(ev)
+		}
 	case "done":
+		t.question = nil
 		t.busy, t.pending, t.option = false, nil, 0
 		if t.status == "Stopping turn…" {
 			t.status = ""
@@ -456,7 +509,12 @@ func (m *Model) choose(wi, ci int) tea.Cmd {
 			return nil
 		}
 	}
+	m.selection = nil
 	m.state.ActiveWorkspace, w.ActiveChat = w.ID, id
+	if ci >= 0 {
+		delete(m.nav.folded, w.ID)
+	}
+	m.syncNavigator()
 	m.status = ""
 	return m.activate()
 }
@@ -629,13 +687,38 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 	if m.dialog.kind != "" {
 		return m.handleDialog(k)
 	}
+	if s := m.selection; s != nil {
+		switch k.String() {
+		case "ctrl+c", "ctrl+shift+c", "f8":
+			if text := s.text(); text != "" {
+				m.selection = nil
+				return m.copyChatText(s.id, text)
+			}
+			m.selection = nil
+			return nil
+		case "esc":
+			m.selection = nil
+			return nil
+		default:
+			m.selection = nil
+		}
+	}
+	if k.String() == "f8" || k.String() == "ctrl+shift+c" {
+		if c := activeChat(m.workspace()); c != nil {
+			return m.copyPicker(c.ID)
+		}
+		return nil
+	}
+	if handled, cmd := m.navKey(k); handled {
+		return cmd
+	}
 	w := m.workspace()
 	c := activeChat(w)
 	var t *thread
 	if c != nil {
 		t = m.threads[c.ID]
 	}
-	if t != nil && len(t.pending) == 0 {
+	if t != nil && t.question == nil && len(t.pending) == 0 {
 		if ok, cmd := m.commandKey(k, t, c); ok {
 			return cmd
 		}
@@ -647,7 +730,7 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 	case "ctrl+y":
 		return m.historyCommand("")
 	case "ctrl+d":
-		if t != nil && len(t.pending) == 0 {
+		if t != nil && t.question == nil && len(t.pending) == 0 {
 			t.expanded = !t.expanded
 			return nil
 		}
@@ -688,6 +771,9 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 	}
 	if t == nil {
 		return nil
+	}
+	if t.question != nil {
+		return m.questionKey(c.ID, t, k)
 	}
 	if len(t.pending) > 0 {
 		p := t.pending[0]
@@ -794,7 +880,22 @@ func (m *Model) cancel(id string, t *thread) tea.Cmd {
 
 func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 	if m.dialog.kind != "" {
+		if m.dialog.kind == "config-choice" {
+			if width := m.railWidth(); width > 0 {
+				v.X -= width + 1
+			}
+			v.Y -= 3
+			if v.X >= 0 && v.Y >= 0 {
+				return m.optionMouse(v)
+			}
+		}
 		return nil
+	}
+	if handled, cmd := m.selectMouse(v); handled {
+		return cmd
+	}
+	if handled, cmd := m.navMouse(v); handled {
+		return cmd
 	}
 	if tea.MouseEvent(v).IsWheel() {
 		if c := activeChat(m.workspace()); c != nil {
@@ -810,16 +911,27 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 	if v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress {
 		return nil
 	}
-	_, _, tabs := m.header()
-	for _, tab := range tabs {
-		if v.Y == tab.row && v.X >= tab.x && v.X < tab.end {
-			if tab.action != "" {
-				m.begin(tab.action)
-				return nil
+	m.nav.focus = false
+	x := v.X
+	if m.railWidth() > 0 {
+		x -= m.railWidth() + 1
+	}
+	if v.Y == 0 && m.width < splitAt && x < 5 {
+		m.nav.focus = true
+		m.syncNavigator()
+		return nil
+	}
+	if c := activeChat(m.workspace()); c != nil && v.Y == 1 {
+		_, split, end := m.settingLine(c, m.chatWidth())
+		if x >= 2 && x < end {
+			key := "model"
+			if x >= split {
+				key = "effort"
 			}
-			return m.choose(tab.workspace, tab.chat)
+			return m.configure(c.ID, key, "")
 		}
 	}
+
 	return nil
 }
 

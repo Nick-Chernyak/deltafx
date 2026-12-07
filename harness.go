@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"deltafx/internal/engine"
+	"deltafx/internal/hooks"
 	"deltafx/internal/ui"
 )
 
@@ -101,8 +102,22 @@ func (a *app) direct(id, name, arg string) (string, error) {
 		return "", err
 	}
 	switch name {
+	case "hooks":
+		return hooks.Manage(w.Path, arg)
+	case "allowlist":
+		return engine.ManageAllowlist(w.Path, arg)
+	case "agents":
+		return a.agentCommand(id, arg)
+	case "undo":
+		var notice string
+		err := a.withClient(id, 30*time.Second, func(ctx context.Context, client *engine.Client) error {
+			var err error
+			notice, err = client.Undo(ctx, arg)
+			return err
+		})
+		return notice, err
 	case "version":
-		return "Δf · Go harness for Windows", nil
+		return versionBanner, nil
 	case "status", "doctor":
 		dir, err := engine.ProfileDir()
 		if err != nil {
@@ -171,35 +186,14 @@ func (a *app) direct(id, name, arg string) (string, error) {
 			return err
 		})
 		return out, err
-	case "delete":
-		if c.Session == "" {
-			return "", errors.New("this tab has no saved session to delete")
-		}
-		if arg != c.Session {
-			return "To permanently delete this chat, enter /delete " + c.Session + ".", nil
-		}
-		a.mu.Lock()
-		if p := a.chats[id]; p != nil {
-			if p.loading || p.working {
-				a.mu.Unlock()
-				return "", errors.New("finish or cancel the current turn first")
-			}
-			if p.client != nil {
-				p.client.Close()
-			}
-			delete(a.chats, id)
-		}
-		defer a.mu.Unlock()
-		if err := engine.DeleteSession(c.Session, w.Path); err != nil {
-			return "", err
-		}
-		if err := a.store.ResetChat(id, c.Session); err != nil {
-			return "", err
-		}
-		a.emit(ui.Event{ChatID: id, Kind: "reset"})
-		a.emit(ui.Event{ChatID: id, Kind: "ready"})
-		a.emit(ui.Event{ChatID: id, Kind: "title", Text: "New chat"})
-		return "Deleted the saved session. This tab is ready for a new conversation.", nil
+	case "shell":
+		var out string
+		err := a.withClient(id, 2*time.Minute, func(ctx context.Context, client *engine.Client) error {
+			var err error
+			out, err = client.Shell(ctx, arg)
+			return err
+		})
+		return out, err
 	}
 	return "", fmt.Errorf("/%s is unavailable in this engine", name)
 }

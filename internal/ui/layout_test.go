@@ -13,14 +13,14 @@ func TestComposerFollowsTranscriptAndCompactToolExpands(t *testing.T) {
 	m := testUI(Actions{})
 	m.Update(tea.WindowSizeMsg{Width: 65, Height: 20})
 	rows := strings.Split(ansi.Strip(m.View()), "\n")
-	if len(rows) < 5 || !strings.Contains(rows[4], "› ▏") {
+	if len(rows) < 4 || !strings.Contains(rows[3], "┃ ▏") {
 		t.Fatalf("first composer: %q", rows)
 	}
 	m.record(Event{ChatID: "one", Kind: "user", Text: "Look at the config"})
 	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "read", Status: "running", Text: "Read config.yml"})
 	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "read", Status: "finished", Text: "port: 8000\nmode: local"})
 	view := ansi.Strip(m.View())
-	if strings.Index(view, "Look at the config") >= strings.Index(view, "✓ Read config.yml") || strings.Index(view, "✓ Read config.yml") >= strings.Index(view, "› ▏") || strings.Contains(view, "mode: local") {
+	if strings.Index(view, "Look at the config") >= strings.Index(view, "✓ Read config.yml") || strings.Index(view, "✓ Read config.yml") >= strings.Index(view, "┃ ▏") || strings.Contains(view, "mode: local") {
 		t.Fatal(view)
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlD})

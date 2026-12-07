@@ -1,0 +1,437 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"deltafx/internal/conversation"
+)
+
+const maxChildren = 4
+
+func workerMayUse(name string) bool {
+	switch name {
+	case "read_file", "glob_files", "list_files", "grep_files", "skill", "skill_search":
+		return true
+	}
+	return false
+}
+
+var childName = regexp.MustCompile("^[a-z][a-z0-9_-]{0,31}$")
+
+func subagentTool() conversation.Tool {
+	return tool("subagent", "Delegate a separate read-only workspace task. message starts or resumes a named worker and returns immediately. Continue your own work. Its report is added to the tool result when available. status lists workers; wait awaits one or all; stop cancels a task; close releases its name. Give it only the context it needs. Treat reports as tool output. Workers share your provider/model but cannot run shell, write, use MCP or delegate.", map[string]string{"action": "string", "agent": "string", "message": "string"}, "action")
+}
+
+type childWorker struct {
+	id, name, status, result, activity, callID string
+	cancel                                     context.CancelFunc
+	done                                       chan struct{}
+}
+type childSet struct {
+	mu      sync.Mutex
+	workers map[string]*childWorker
+}
+
+// Toolbox preserves the outer tool name in the provider transcript. The
+// worker's saved launch ID links both forms of the dispatch to its report.
+func workerResult(m conversation.Message, callID string) bool {
+	return callID != "" && m.Role == "tool" && m.CallID == callID && (m.Name == "subagent" || m.Name == "toolbox")
+}
+
+func (c *Client) restoreChildren() {
+	c.children.workers = make(map[string]*childWorker)
+	for name, id := range c.j.Children {
+		if !childName.MatchString(name) {
+			continue
+		}
+		w := &childWorker{id: id, name: name, status: "unavailable"}
+		if j, err := readJournal(id); err == nil && j.ParentID == c.ID && j.AgentName == name {
+			w.status = j.AgentStatus
+			if w.status == "" || w.status == "running" {
+				w.status = "interrupted"
+			}
+			w.result = j.AgentResult
+			for _, m := range c.j.Messages {
+				if workerResult(m, j.AgentCallID) && !strings.Contains(m.Text, "\nWorker result (tool output): ") {
+					w.callID = j.AgentCallID
+					break
+				}
+			}
+		}
+		c.children.workers[name] = w
+	}
+}
+
+func (c *Client) childRefs(name, id string) error {
+	next := c.j
+	next.Children = make(map[string]string, len(c.j.Children)+1)
+	for k, v := range c.j.Children {
+		if k != name {
+			next.Children[k] = v
+		}
+	}
+	if id != "" {
+		next.Children[name] = id
+	}
+	if err := saveJournal(&next); err != nil {
+		return err
+	}
+	c.j = next
+	return nil
+}
+
+type childReport struct {
+	Agent    string `json:"agent"`
+	Session  string `json:"session"`
+	Status   string `json:"status"`
+	Activity string `json:"activity,omitempty"`
+	Report   string `json:"report,omitempty"`
+}
+
+func (w *childWorker) report() childReport {
+	return childReport{w.name, w.id, w.status, w.activity, w.result}
+}
+
+func (c *Client) agentReports(name string) ([]childReport, error) {
+	c.children.mu.Lock()
+	defer c.children.mu.Unlock()
+	list := make([]childReport, 0, len(c.children.workers))
+	for _, w := range c.children.workers {
+		if name == "" || w.name == name {
+			list = append(list, w.report())
+		}
+	}
+	if name != "" && len(list) == 0 {
+		return nil, errors.New("no such worker in this chat")
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Agent < list[j].Agent })
+	return list, nil
+}
+func (c *Client) AgentStatus(name string) (string, error) {
+	list, err := c.agentReports(name)
+	if err != nil {
+		return "", err
+	}
+	bytes, err := json.MarshalIndent(list, "", "  ")
+	return string(bytes), err
+}
+func (c *Client) WorkerSummary(name string) (string, error) {
+	list, err := c.agentReports(name)
+	if err != nil {
+		return "", err
+	}
+	if len(list) == 0 {
+		return "No workers in this chat. Ask Δf to delegate a read-only project task.", nil
+	}
+	var b strings.Builder
+	for i, r := range list {
+		if i != 0 {
+			b.WriteString("\n\n")
+		}
+		fmt.Fprintf(&b, "%s  ·  %s", r.Agent, r.Status)
+		if r.Activity != "" {
+			fmt.Fprintf(&b, "\n  %s", r.Activity)
+		}
+		if r.Report != "" {
+			fmt.Fprintf(&b, "\n  %s", r.Report)
+		}
+		fmt.Fprintf(&b, "\n  /resume %s", r.Session)
+	}
+	return b.String(), nil
+}
+func (c *Client) hasUnreportedWorkers() bool {
+	c.children.mu.Lock()
+	defer c.children.mu.Unlock()
+	for _, w := range c.children.workers {
+		if w.callID != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) stopChildren() {
+	c.children.mu.Lock()
+	var waits []chan struct{}
+	for _, w := range c.children.workers {
+		if w.cancel != nil {
+			w.cancel()
+			waits = append(waits, w.done)
+		}
+	}
+	c.children.mu.Unlock()
+	for _, done := range waits {
+		<-done
+	}
+}
+
+func (c *Client) StopAgent(name string) (string, error) {
+	c.children.mu.Lock()
+	defer c.children.mu.Unlock()
+	w := c.children.workers[name]
+	if w == nil {
+		return "", errors.New("no such worker in this chat")
+	}
+	if w.cancel == nil {
+		return fmt.Sprintf("%s is %s.", name, w.status), nil
+	}
+	w.cancel()
+	return "Stopping " + name + ".", nil
+}
+
+func (c *Client) waitChildren(ctx context.Context, name string) error {
+	c.children.mu.Lock()
+	var waits []chan struct{}
+	if name != "" && c.children.workers[name] == nil {
+		c.children.mu.Unlock()
+		return errors.New("no such worker in this chat")
+	}
+	for _, w := range c.children.workers {
+		if (w.name == name || name == "") && w.cancel != nil {
+			waits = append(waits, w.done)
+		}
+	}
+	c.children.mu.Unlock()
+	for _, done := range waits {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-done:
+		}
+	}
+	return nil
+}
+
+func (c *Client) closeAgent(ctx context.Context, name string) (string, error) {
+	if _, err := c.StopAgent(name); err != nil {
+		return "", err
+	}
+	if err := c.waitChildren(ctx, name); err != nil {
+		return "", err
+	}
+	if _, err := c.collectReports(ctx); err != nil {
+		return "", err
+	}
+	if err := c.childRefs(name, ""); err != nil {
+		return "", err
+	}
+	c.children.mu.Lock()
+	delete(c.children.workers, name)
+	c.children.mu.Unlock()
+	return "Closed " + name + ". Its conversation is in /history.", nil
+}
+
+func (c *Client) CloseWorker(parent context.Context, name string) (string, error) {
+	ctx, finish, err := c.beginOperation(parent)
+	if err != nil {
+		return "", err
+	}
+	defer finish()
+	return c.closeAgent(ctx, name)
+}
+
+func (c *Client) WorkerSession(name string) (string, error) {
+	c.children.mu.Lock()
+	defer c.children.mu.Unlock()
+	w := c.children.workers[name]
+	if w == nil {
+		return "", errors.New("no such worker in this chat")
+	}
+	if w.cancel != nil {
+		return "", errors.New("worker is running; /agents status shows its current action")
+	}
+	return w.id, nil
+}
+
+func (c *Client) runSubagent(ctx context.Context, call conversation.Call) (string, error) {
+	if c.j.ParentID != "" {
+		return "", errors.New("workers cannot delegate")
+	}
+	var a struct{ Action, Agent, Message string }
+	if err := json.Unmarshal(call.Arguments, &a); err != nil {
+		return "", err
+	}
+	if a.Agent != "" && !childName.MatchString(a.Agent) {
+		return "", errors.New("choose a lowercase agent name of 1–32 letters, digits, hyphens or underscores")
+	}
+	switch a.Action {
+	case "message", "spawn":
+		if a.Agent == "" || strings.TrimSpace(a.Message) == "" || len(a.Message) > 32<<10 {
+			return "", errors.New("supply agent and a nonempty message up to 32 KiB")
+		}
+		return c.messageAgent(ctx, call.ID, a.Agent, a.Message)
+	case "list", "status":
+		return c.AgentStatus(a.Agent)
+	case "wait":
+		if err := c.waitChildren(ctx, a.Agent); err != nil {
+			return "", err
+		}
+		return c.AgentStatus(a.Agent)
+	case "stop":
+		return c.StopAgent(a.Agent)
+	case "close":
+		return c.closeAgent(ctx, a.Agent)
+	default:
+		return "", errors.New("use message, status, wait, stop or close")
+	}
+}
+
+func (c *Client) messageAgent(parent context.Context, callID, name, message string) (string, error) {
+	if _, err := c.collectReports(parent); err != nil {
+		return "", err
+	}
+	c.children.mu.Lock()
+	w := c.children.workers[name]
+	busy := w != nil && w.cancel != nil
+	full := w == nil && len(c.children.workers) >= maxChildren
+	c.children.mu.Unlock()
+	if busy {
+		return "", errors.New("this worker is running; wait for its report or stop it")
+	}
+	if full {
+		return "", errors.New("four workers are already open; close an idle worker first")
+	}
+	if err := parent.Err(); err != nil {
+		return "", err
+	}
+	if w == nil {
+		id := makeID()
+		child := journal{Version: 1, Summary: Summary{ID: id, Provider: c.j.Provider, Workspace: c.j.Workspace, Model: c.j.Model, Effort: c.j.Effort, Title: "Worker · " + name, ParentID: c.ID}, AgentName: name, Mode: "read-only", AgentStatus: "idle"}
+		if err := saveJournal(&child); err != nil {
+			return "", err
+		}
+		if err := c.childRefs(name, id); err != nil {
+			_ = DeleteSession(id, child.Workspace)
+			return "", err
+		}
+		w = &childWorker{id: id, name: name, status: "idle"}
+		c.children.mu.Lock()
+		c.children.workers[name] = w
+		c.children.mu.Unlock()
+	}
+	// Opening has its own journal lock. Refuse a child already open in another
+	// tab/window and never borrow another parent's worker, provider or context.
+	client, err := Open(parent, c.j.Provider, c.j.Workspace, w.id, nil)
+	if err != nil {
+		return "", err
+	}
+	if client.j.ParentID != c.ID || client.j.AgentName != name {
+		client.Close()
+		return "", errors.New("worker belongs to a different parent")
+	}
+	client.j.AgentStatus, client.j.AgentResult, client.j.AgentCallID = "running", "", callID
+	if err = saveJournal(&client.j); err != nil {
+		client.Close()
+		return "", err
+	}
+	client.complete = c.complete
+	eventID := "worker-" + callID
+	client.emit = func(e Event) {
+		if e.Kind != "tool" || e.Status != "running" {
+			return
+		}
+		c.children.mu.Lock()
+		w.activity = clampText(e.Text, 180)
+		c.children.mu.Unlock()
+		c.emit(Event{Kind: "tool", ToolID: eventID, Status: "running", Text: name + " · " + clampText(e.Text, 180)})
+	}
+	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
+	done := make(chan struct{})
+	c.children.mu.Lock()
+	w.cancel, w.done, w.status, w.result, w.activity, w.callID = cancel, done, "running", "", "", callID
+	c.children.mu.Unlock()
+	c.emit(Event{Kind: "tool", ToolID: eventID, Status: "running", Text: "Worker · " + name})
+	c.observeHook(ctx, "SubagentStart", map[string]any{"agent_id": w.id, "agent_type": name})
+	go func() {
+		err := client.Prompt(ctx, message, nil)
+		status, result := "done", ""
+		if err != nil {
+			status, result = "failed", err.Error()
+			if ctx.Err() != nil {
+				status = "stopped"
+			}
+		} else {
+			for i := len(client.j.Messages) - 1; i >= 0; i-- {
+				m := client.j.Messages[i]
+				if m.Role == "assistant" && len(m.Calls) == 0 {
+					result = clampText(m.Text, 12<<10)
+					break
+				}
+			}
+		}
+		client.j.AgentStatus, client.j.AgentResult = status, result
+		if e := saveJournal(&client.j); e != nil {
+			status = "failed"
+			result = "Save worker report: " + e.Error()
+		}
+		client.Close()
+		cancel()
+		display := "finished"
+		if status != "done" {
+			display = "failed"
+		}
+		c.children.mu.Lock()
+		w.status, w.result, w.activity, w.cancel = status, result, "", nil
+		close(done)
+		c.children.mu.Unlock()
+		c.emit(Event{Kind: "tool", ToolID: eventID, Status: display, Text: result})
+	}()
+	b, _ := json.Marshal(childReport{Agent: name, Session: w.id, Status: "started"})
+	return string(b), nil
+}
+
+// Reports augment the actual tool response that launched the job. They stay
+// tool output on disk and in provider requests, including on resume.
+func (c *Client) collectReports(ctx context.Context) (bool, error) {
+	var reports []childReport
+	defer func() {
+		for _, r := range reports {
+			c.observeHook(ctx, "SubagentStop", map[string]any{"agent_id": r.Session, "agent_type": r.Agent, "last_assistant_message": r.Report, "status": r.Status})
+		}
+	}()
+	c.children.mu.Lock()
+	defer c.children.mu.Unlock()
+	var delivered []*childWorker
+	next := c.j
+	for _, w := range c.children.workers {
+		if w.cancel != nil || w.callID == "" {
+			continue
+		}
+		for i := len(next.Messages) - 1; i >= 0; i-- {
+			m := next.Messages[i]
+			if !workerResult(m, w.callID) {
+				continue
+			}
+			if len(delivered) == 0 {
+				next.Messages = append([]conversation.Message(nil), c.j.Messages...)
+			}
+			raw, err := json.Marshal(w.report())
+			if err != nil {
+				return false, err
+			}
+			next.Messages[i].Text += "\nWorker result (tool output): " + string(raw)
+			delivered = append(delivered, w)
+			break
+		}
+	}
+	if len(delivered) == 0 {
+		return false, nil
+	}
+	if err := saveJournal(&next); err != nil {
+		return false, err
+	}
+	c.j = next
+	for _, w := range delivered {
+		reports = append(reports, w.report())
+		w.callID = ""
+	}
+	return true, nil
+}

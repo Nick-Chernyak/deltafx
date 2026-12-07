@@ -18,13 +18,15 @@ type Tool struct {
 	InputSchema json.RawMessage
 }
 type Message struct {
-	Outcome string  `json:"outcome,omitempty"`
-	Role    string  `json:"role"`
-	Text    string  `json:"text,omitempty"`
-	Images  []Image `json:"images,omitempty"`
-	Calls   []Call  `json:"calls,omitempty"`
-	CallID  string  `json:"callId,omitempty"`
-	Name    string  `json:"name,omitempty"`
+	SavedOutput string  `json:"savedOutput,omitempty"`
+	Recovery    bool    `json:"recovery,omitempty"`
+	Outcome     string  `json:"outcome,omitempty"`
+	Role        string  `json:"role"`
+	Text        string  `json:"text,omitempty"`
+	Images      []Image `json:"images,omitempty"`
+	Calls       []Call  `json:"calls,omitempty"`
+	CallID      string  `json:"callId,omitempty"`
+	Name        string  `json:"name,omitempty"`
 }
 type Request struct {
 	Provider, Model, Effort, System string
@@ -32,6 +34,7 @@ type Request struct {
 	Tools                           []Tool
 }
 type Reply struct {
-	Text  string
-	Calls []Call
+	Model, Effort string
+	Text          string
+	Calls         []Call
 }

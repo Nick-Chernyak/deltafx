@@ -120,7 +120,7 @@ func claudeComplete(ctx context.Context, req conversation.Request, chunk func(st
 	}
 	cmd := exec.Command(cli, args...)
 	cmd.Dir = dir
-	cmd.Env = append(cmd.Environ(), "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1", "CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL=1", "CLAUDE_CODE_ENABLE_TELEMETRY=0", "CLAUDE_CODE_DISABLE_FILE_MENTIONS=1")
+	cmd.Env = claudeEnvironment(cmd)
 	if req.Effort != "" && req.Effort != "default" {
 		cmd.Env = append(cmd.Env, "CLAUDE_CODE_EFFORT_LEVEL="+req.Effort)
 	}
@@ -169,10 +169,21 @@ func readClaude(r io.Reader, tools []conversation.Tool) (conversation.Reply, err
 	for scan.Scan() {
 		var event struct {
 			Type, Subtype, Result string
+			Model                 string
+			Message               struct{ Model string }
 			IsError               bool    `json:"is_error"`
 			Structured            *result `json:"structured_output"`
 		}
-		if json.Unmarshal(scan.Bytes(), &event) != nil || event.Type != "result" {
+		if json.Unmarshal(scan.Bytes(), &event) != nil {
+			continue
+		}
+		if event.Type == "system" && event.Subtype == "init" && event.Model != "" {
+			reply.Model = event.Model
+		}
+		if event.Type == "assistant" && event.Message.Model != "" {
+			reply.Model = event.Message.Model
+		}
+		if event.Type != "result" {
 			continue
 		}
 		if event.Subtype != "success" || event.IsError {

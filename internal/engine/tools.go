@@ -33,12 +33,13 @@ func tool(name, desc string, props map[string]string, required ...string) conver
 }
 func builtins() []conversation.Tool {
 	return []conversation.Tool{
-		tool("read_file", "Read UTF-8 text. Supply start_line (1-based) and/or line_count for numbered lines, or offset for a byte continuation.", map[string]string{"path": "string", "start_line": "integer", "line_count": "integer", "offset": "integer"}, "path"),
-		tool("glob_files", "Find files by glob, e.g. **/*.py or docs/*.md, under an optional directory. Set mode to matches or count.", map[string]string{"pattern": "string", "path": "string", "mode": "string"}, "pattern"),
-		tool("grep_files", "Find literal text in a file or directory, optionally filtered by include glob. Modes: matches, files_with_matches, count. Offset skips matches; head_limit caps displayed results.", map[string]string{"pattern": "string", "path": "string", "include": "string", "mode": "string", "case_insensitive": "boolean", "context_lines": "integer", "head_limit": "integer", "offset": "integer"}, "pattern"),
-		tool("write_file", "Create or overwrite a workspace file with its complete UTF-8 content after approval.", map[string]string{"path": "string", "content": "string"}, "path", "content"),
-		tool("edit_file", "Replace one unique exact occurrence of old_string with new_string in a workspace file after approval.", map[string]string{"path": "string", "old_string": "string", "new_string": "string"}, "path", "old_string", "new_string"),
-		tool("shell", "Run a non-interactive Windows PowerShell command after approval. Action run waits for completion. cwd is workspace-relative. timeout_ms can shorten the two-minute limit.", map[string]string{"action": "string", "command": "string", "cwd": "string", "timeout_ms": "integer"}, "command"),
+		questionTool(),
+		tool("read_file", "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.", map[string]string{"path": "string", "start_line": "integer", "line_count": "integer", "offset": "integer"}, "path"),
+		tool("glob_files", "Find files whose paths match a glob pattern. mode=count returns only the number of matches.", map[string]string{"pattern": "string", "path": "string", "mode": "string"}, "pattern"),
+		tool("grep_files", "Search file contents for literal text (not a regex).", map[string]string{"pattern": "string", "path": "string", "include": "string", "mode": "string", "case_insensitive": "boolean", "context_lines": "integer", "head_limit": "integer", "offset": "integer"}, "pattern"),
+		tool("write_file", "Create a file, or overwrite one, with the complete content given. One reply has a limited number of output tokens: write a large file in parts, the first with write_file and the rest with edit_file in later replies.", map[string]string{"path": "string", "content": "string"}, "path", "content"),
+		tool("edit_file", "Replace old_string with new_string in an existing file. old_string must match the file exactly, including whitespace, and appear exactly once. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.", map[string]string{"path": "string", "old_string": "string", "new_string": "string"}, "path", "old_string", "new_string"),
+		shellTool(), toolboxTool(), monitorTool(), webFetchTool(), webSearchTool(),
 		tool("skill_search", "Search available skills by name and description.", map[string]string{"query": "string"}),
 		tool("skill", "Read a discovered skill or its text resource. Use next_offset for more.", map[string]string{"name": "string", "location": "string", "resource": "string", "offset": "integer"}, "name"),
 	}
@@ -46,7 +47,7 @@ func builtins() []conversation.Tool {
 
 type toolArgs struct {
 	Path, Pattern, Query, Text, Old, New, Command, Name, Location, Resource string
-	Offset                                                                  int
+	Offset                                                                  *int
 	Content                                                                 *string
 	OldString                                                               *string `json:"old_string"`
 	NewString                                                               *string `json:"new_string"`
@@ -59,9 +60,16 @@ type toolArgs struct {
 	HeadLimit                                                               *int `json:"head_limit"`
 }
 
+func offsetValue(v *int) int {
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
 func needsReview(name string) bool {
 	switch name {
-	case "read_file", "glob_files", "list_files", "grep_files", "skill", "skill_search":
+	case "read_tool_result", "toolbox", "ask_user_question", "read_file", "glob_files", "list_files", "grep_files", "skill", "skill_search", "subagent":
 		return false
 	}
 	return true
@@ -69,7 +77,7 @@ func needsReview(name string) bool {
 func actionLabel(call conversation.Call) string {
 	var a toolArgs
 	_ = json.Unmarshal(call.Arguments, &a)
-	label := map[string]string{"read_file": "Read", "glob_files": "Match", "list_files": "List", "grep_files": "Search", "write_file": "Write", "edit_file": "Edit", "shell": "Run", "run_command": "Run", "skill": "Read skill", "skill_search": "Find skill"}[call.Name]
+	label := map[string]string{"ask_user_question": "Ask user", "read_file": "Read", "glob_files": "Match", "list_files": "List", "grep_files": "Search", "write_file": "Write", "edit_file": "Edit", "shell": "Run", "run_command": "Run", "skill": "Read skill", "skill_search": "Find skill"}[call.Name]
 	if label == "" {
 		return call.Name
 	}
@@ -99,7 +107,7 @@ func execute(ctx context.Context, workspace string, call conversation.Call, regi
 		}
 		var v any
 		if call.Name == "skill" {
-			v, err = catalog.Read(a.Name, a.Location, a.Resource, a.Offset)
+			v, err = catalog.Read(a.Name, a.Location, a.Resource, offsetValue(a.Offset))
 		} else {
 			v, err = catalog.Search(a.Query, 20)
 		}
@@ -142,7 +150,9 @@ func execute(ctx context.Context, workspace string, call conversation.Call, regi
 	switch call.Name {
 	case "list_files", "glob_files", "grep_files":
 		return searchFiles(ctx, root, call.Name, a)
-	case "read_file", "write_file", "edit_file":
+	case "write_file", "edit_file":
+		return applyWrite(ctx, workspace, call, nil)
+	case "read_file":
 		if !filepath.IsLocal(a.Path) || strings.Contains(a.Path, ":") {
 			return "", errors.New("use a workspace-relative file path")
 		}
@@ -150,107 +160,45 @@ func execute(ctx context.Context, workspace string, call conversation.Call, regi
 		return "", errors.New("unknown tool")
 	}
 	p := filepath.Clean(a.Path)
-	if call.Name == "read_file" {
-		if a.Offset < 0 {
-			return "", errors.New("offset must be nonnegative")
-		}
-		f, err := root.Open(p)
-		if err != nil {
-			return "", err
-		}
-		defer f.Close()
-		if a.StartLine != nil || a.LineCount != nil {
-			if a.Offset != 0 {
-				return "", errors.New("choose line range or byte offset")
-			}
-			return readNumberedLines(ctx, f, a.StartLine, a.LineCount)
-		}
-		if _, err = f.Seek(int64(a.Offset), io.SeekStart); err != nil {
-			return "", err
-		}
-		data, err := io.ReadAll(io.LimitReader(f, 32<<10+1))
-		if err != nil {
-			return "", err
-		}
-		more := len(data) > 32<<10
-		if more {
-			data = data[:32<<10]
-			start := len(data) - 1
-			for start > 0 && !utf8.RuneStart(data[start]) && len(data)-start < utf8.UTFMax {
-				start--
-			}
-			if !utf8.FullRune(data[start:]) {
-				data = data[:start]
-			}
-		}
-		if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-			return "", errors.New("file or offset is not UTF-8 text")
-		}
-		if more {
-			return fmt.Sprintf("%s\n[more at byte offset %d]", data, a.Offset+len(data)), nil
-		}
-		return string(data), nil
+	if a.Offset != nil && *a.Offset < 0 {
+		return "", errors.New("offset must be nonnegative")
 	}
-	var fields map[string]json.RawMessage
-	_ = json.Unmarshal(call.Arguments, &fields)
-	content := a.Text
-	if call.Name == "write_file" {
-		if a.Content != nil {
-			content = *a.Content
-		} else if fields["text"] == nil || string(fields["text"]) == "null" {
-			return "", errors.New("missing content")
-		}
-	} else {
-		if a.OldString != nil {
-			a.Old = *a.OldString
-		}
-		if a.NewString != nil {
-			a.New = *a.NewString
-		}
-		if a.Old == "" || (a.NewString == nil && (fields["new"] == nil || string(fields["new"]) == "null")) {
-			return "", errors.New("provide a nonempty old fragment and a replacement")
-		}
-		f, err := root.Open(p)
-		if err != nil {
-			return "", err
-		}
-		b, err := io.ReadAll(io.LimitReader(f, 4<<20+1))
-		f.Close()
-		if err != nil {
-			return "", err
-		}
-		if len(b) > 4<<20 || !utf8.Valid(b) || bytes.Count(b, []byte(a.Old)) != 1 {
-			return "", errors.New("expected one unique match in a UTF-8 file up to 4 MiB")
-		}
-		content = strings.Replace(string(b), a.Old, a.New, 1)
-	}
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if err := root.MkdirAll(filepath.Dir(p), 0755); err != nil {
-		return "", err
-	}
-	tmp := filepath.Join(filepath.Dir(p), ".dfx-"+makeID()+".tmp")
-	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	f, err := root.Open(p)
 	if err != nil {
 		return "", err
 	}
-	defer root.Remove(tmp)
-	_, err = io.WriteString(f, content)
-	if err == nil {
-		err = f.Sync()
+	defer f.Close()
+	if a.Offset == nil || a.StartLine != nil || a.LineCount != nil {
+		if a.Offset != nil {
+			return "", errors.New("choose line range or byte offset")
+		}
+		return readNumberedLines(ctx, f, a.StartLine, a.LineCount)
 	}
-	ce := f.Close()
+	if _, err = f.Seek(int64(*a.Offset), io.SeekStart); err != nil {
+		return "", err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 32<<10+1))
 	if err != nil {
 		return "", err
 	}
-	if ce != nil {
-		return "", ce
+	more := len(data) > 32<<10
+	if more {
+		data = data[:32<<10]
+		start := len(data) - 1
+		for start > 0 && !utf8.RuneStart(data[start]) && len(data)-start < utf8.UTFMax {
+			start--
+		}
+		if !utf8.FullRune(data[start:]) {
+			data = data[:start]
+		}
 	}
-	if err = root.Rename(tmp, p); err != nil {
-		return "", err
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		return "", errors.New("file or offset is not UTF-8 text")
 	}
-	return fmt.Sprintf("Saved %s (%d bytes)", p, len(content)), nil
+	if more {
+		return fmt.Sprintf("%s\n[more at byte offset %d]", data, *a.Offset+len(data)), nil
+	}
+	return string(data), nil
 }
 func clampText(s string, n int) string {
 	if len(s) <= n {

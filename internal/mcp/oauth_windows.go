@@ -15,13 +15,13 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unsafe"
+
+	"deltafx/internal/winsecret"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 	"golang.org/x/oauth2"
-	"golang.org/x/sys/windows"
 )
 
 type loginData struct {
@@ -36,25 +36,7 @@ func (s scope) tokenFile(e entry) string {
 	}
 	return filepath.Join(s.profile, "mcp-logins", fmt.Sprintf("%x.json", sha256.Sum256([]byte(key))))
 }
-func seal(b []byte, encrypt bool) ([]byte, error) {
-	if len(b) == 0 {
-		return nil, errors.New("empty MCP credential")
-	}
-	in := windows.DataBlob{Size: uint32(len(b)), Data: &b[0]}
-	var out windows.DataBlob
-	var err error
-	if encrypt {
-		err = windows.CryptProtectData(&in, nil, nil, 0, nil, 1, &out)
-	} else {
-		err = windows.CryptUnprotectData(&in, nil, nil, 0, nil, 1, &out)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer windows.LocalFree(windows.Handle(unsafe.Pointer(out.Data)))
-	data := unsafe.Slice(out.Data, int(out.Size))
-	return append([]byte(nil), data...), nil
-}
+func seal(b []byte, encrypt bool) ([]byte, error) { return winsecret.Seal(b, encrypt) }
 func sealed(v loginData) ([]byte, error) {
 	b, err := json.Marshal(v)
 	if err != nil {
@@ -185,7 +167,7 @@ func oauthLogin(ctx context.Context, s scope, e entry, w io.Writer) error {
 		}
 		headers.Set(k, v)
 	}
-	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.1"}, nil)
+	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.2"}, nil)
 	httpClient := &http.Client{Transport: headersTransport{headers: headers, endpoint: e.Config.URL}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	session, err := client.Connect(ctx, &sdk.StreamableClientTransport{Endpoint: e.Config.URL, OAuthHandler: handler, HTTPClient: httpClient, DisableStandaloneSSE: true}, nil)
 	if err != nil {

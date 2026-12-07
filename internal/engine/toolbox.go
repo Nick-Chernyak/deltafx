@@ -1,0 +1,223 @@
+package engine
+
+import (
+	"context"
+	"deltafx/internal/conversation"
+	"deltafx/internal/skills"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+func toolboxTool() conversation.Tool {
+	return tool("toolbox", "Open, run, or search the skills, MCP servers, and tools in the toolbox list. Pass exactly one of open, run, or search.", map[string]string{"open": "string", "kind": "string", "resource": "string", "offset": "integer", "run": "string", "arguments": "object", "search": "string", "server": "string", "limit": "integer"})
+}
+
+func installSkillTool() conversation.Tool {
+	return tool("install_skill", "Install a skill from a local folder or Git repository when the user asks. Use skill to read an installed skill.", map[string]string{"source": "string", "skill": "string"}, "source")
+}
+
+type toolboxRequest struct {
+	Open, Kind, Resource, Run, Server string
+	Search                            *string
+	Arguments                         json.RawMessage
+	Offset, Limit                     int
+}
+
+// Resolve a toolbox call before checking permissions so that dispatch, approval
+// labels, read-only mode and file undo all see the same effective operation.
+func (c *Client) performTool(ctx context.Context, outer conversation.Call, known map[string]bool, tools []conversation.Tool) (output toolOutput, runErr error) {
+	call := outer
+	var inspect *toolboxRequest
+	if c.j.ParentID != "" && !workerMayUse(call.Name) {
+		return toolOutput{}, errors.New("tool unavailable to a read-only worker")
+	}
+	if call.Name == "toolbox" && known["toolbox"] {
+		var r toolboxRequest
+		if err := json.Unmarshal(call.Arguments, &r); err != nil {
+			return toolOutput{}, err
+		}
+		fields := 0
+		if r.Open != "" {
+			fields++
+		}
+		if r.Run != "" {
+			fields++
+		}
+		if r.Search != nil {
+			fields++
+		}
+		if fields != 1 {
+			return toolOutput{}, errors.New("pass exactly one of open, run or search")
+		}
+		if r.Run == "" {
+			tools = append([]conversation.Tool(nil), tools...)
+			if !known["read_tool_result"] {
+				tools = append(tools, recallTool())
+			}
+			if c.j.Mode != "read-only" {
+				tools = append(tools, installSkillTool(), visionTool())
+			}
+			inspect = &r
+		} else if r.Run == "toolbox" {
+			return toolOutput{}, errors.New("toolbox cannot call itself")
+		} else {
+			call.Name = r.Run
+			call.Arguments = r.Arguments
+			if len(call.Arguments) == 0 {
+				call.Arguments = json.RawMessage("{}")
+			}
+		}
+	}
+	if c.j.Mode == "read-only" && needsReview(call.Name) {
+		return toolOutput{}, errors.New("blocked by read-only mode")
+	}
+	installSkill := outer.Name == "toolbox" && known["toolbox"] && call.Name == "install_skill"
+	extra := outer.Name == "toolbox" && known["toolbox"] && (call.Name == "vision" || call.Name == "read_tool_result")
+	if !known[call.Name] && !installSkill && !extra {
+		return toolOutput{}, errors.New("unknown tool")
+	}
+	hookInput := map[string]any{"tool_name": call.Name, "tool_use_id": call.ID, "tool_input": call.Arguments}
+	defer func() {
+		if runErr != nil {
+			hookInput["error"] = runErr.Error()
+			c.observeHook(ctx, "PostToolUseFailure", hookInput)
+		} else {
+			hookInput["tool_response"] = clampText(output.text, 32<<10)
+			c.observeHook(ctx, "PostToolUse", hookInput)
+		}
+	}()
+	if err := c.runHook(ctx, "PreToolUse", hookInput); err != nil {
+		return toolOutput{}, err
+	}
+	if inspect != nil {
+		return textOutput(c.inspectToolbox(*inspect, tools))
+	}
+	dir, scoped, outside, err := readLocation(c.j.Workspace, call)
+	if err != nil {
+		return toolOutput{}, err
+	}
+	if outside && (!c.interactive || c.j.ParentID != "") {
+		return toolOutput{}, errors.New("external paths require interactive review in the parent chat")
+	}
+	if needsReview(call.Name) || outside {
+		if err := c.approve(ctx, call); err != nil {
+			return toolOutput{}, err
+		}
+	}
+	if call.Name == "vision" {
+		return textOutput(c.vision(ctx, call.Arguments))
+	}
+	if call.Name == "read_tool_result" {
+		return textOutput(c.j.recall(call.Arguments))
+	}
+	if installSkill {
+		var a struct{ Source, Skill string }
+		if err := json.Unmarshal(call.Arguments, &a); err != nil {
+			return toolOutput{}, err
+		}
+		cat, err := skills.ForWorkspace(c.j.Workspace)
+		if err != nil {
+			return toolOutput{}, err
+		}
+		source, filter := skills.ParseInstall(a.Source)
+		if a.Skill != "" {
+			filter = a.Skill
+		}
+		names, err := cat.Install(ctx, source, filter)
+		return textOutput(strings.Join(names, ", "), err)
+	}
+	if call.Name == "read_file" {
+		img, err := imageFile(dir, scoped.Arguments)
+		if err != nil {
+			return toolOutput{}, err
+		}
+		if img != nil {
+			return imageOutput(img), nil
+		}
+	}
+	if outside || string(scoped.Arguments) != string(call.Arguments) {
+		return textOutput(execute(ctx, dir, scoped, known))
+	}
+	return textOutput(c.executeCall(ctx, call, known))
+}
+
+func (c *Client) inspectToolbox(r toolboxRequest, tools []conversation.Tool) (string, error) {
+	cat, err := skills.ForWorkspace(c.j.Workspace)
+	if err != nil {
+		return "", err
+	}
+	if r.Offset < 0 || r.Limit < 0 {
+		return "", errors.New("offset and limit must be nonnegative")
+	}
+	limit := r.Limit
+	if limit == 0 {
+		limit = 20
+	}
+	limit = min(limit, 100)
+	type item struct {
+		Name        string          `json:"name"`
+		Kind        string          `json:"kind"`
+		Description string          `json:"description,omitempty"`
+		Schema      json.RawMessage `json:"arguments,omitempty"`
+	}
+	var found []item
+	query := ""
+	if r.Search != nil {
+		query = strings.ToLower(*r.Search)
+	}
+	for _, t := range tools {
+		server := strings.HasPrefix(t.Name, "mcp__"+r.Server+"__")
+		if r.Server != "" && !server {
+			continue
+		}
+		if r.Open != "" && !(r.Open == t.Name && (r.Kind == "" || r.Kind == "tool")) && !((r.Kind == "" || r.Kind == "mcp_server") && strings.HasPrefix(t.Name, "mcp__"+r.Open+"__")) {
+			continue
+		}
+		if r.Search != nil && !strings.Contains(strings.ToLower(t.Name+" "+t.Description), query) {
+			continue
+		}
+		found = append(found, item{t.Name, "tool", t.Description, t.InputSchema})
+	}
+	if r.Server == "" && (r.Kind == "" || r.Kind == "skill") {
+		if r.Open != "" {
+			matches, err := cat.Search(r.Open, 100)
+			if err != nil {
+				return "", err
+			}
+			for _, sk := range matches {
+				if strings.EqualFold(sk.Name, r.Open) {
+					if len(found) > 0 {
+						return "", errors.New("name is ambiguous; specify kind")
+					}
+					resource, err := cat.Read(sk.Name, "", r.Resource, r.Offset)
+					if err != nil {
+						return "", err
+					}
+					b, err := json.Marshal(resource)
+					return string(b), err
+				}
+			}
+		} else {
+			matches, err := cat.Search(query, limit)
+			if err != nil {
+				return "", err
+			}
+			for _, sk := range matches {
+				found = append(found, item{sk.Name, "skill", sk.Description, nil})
+			}
+		}
+	}
+	if r.Open != "" && len(found) == 0 {
+		return "", fmt.Errorf("no available tool, skill or server named %q", r.Open)
+	}
+	if len(found) > limit {
+		found = found[:limit]
+	}
+	if found == nil {
+		found = []item{}
+	}
+	b, err := json.Marshal(found)
+	return string(b), err
+}

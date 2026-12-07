@@ -16,6 +16,8 @@ import (
 	"deltafx/internal/ui"
 )
 
+const versionBanner = "Δf 0.2 · Go harness · Windows"
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "dfx:", err)
@@ -46,7 +48,7 @@ func run() error {
 		return err
 	}
 	if *version {
-		fmt.Println("Δf 0.1 · Go harness · Windows")
+		fmt.Println(versionBanner)
 		return nil
 	}
 	if flags.NArg() > 1 {

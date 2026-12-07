@@ -52,18 +52,22 @@ func TestLiveWorkspace(t *testing.T) {
 	prompt := "Use read_file to read marker.txt, then reply with its exact contents."
 	want := []string{marker}
 	var pictures []images.Image
-	if provider == "claude" {
-		prompt += " Append the English color name of each attached picture, in order."
-		want = append(want, "blue", "red")
-		for _, c := range []color.RGBA{{0, 0, 240, 255}, {240, 0, 0, 255}} {
-			img := image.NewRGBA(image.Rect(0, 0, 128, 128))
-			draw.Draw(img, img.Bounds(), image.NewUniform(c), image.Point{}, draw.Src)
-			var b bytes.Buffer
-			if err := png.Encode(&b, img); err != nil {
+	prompt += " Also use read_file on swatch.png in the project. After the marker append its English color name, then the English color name of each attached picture in order."
+	want = append(want, "green", "blue", "red")
+	for i, c := range []color.RGBA{{0, 235, 0, 255}, {0, 0, 240, 255}, {240, 0, 0, 255}} {
+		img := image.NewRGBA(image.Rect(0, 0, 128, 128))
+		draw.Draw(img, img.Bounds(), image.NewUniform(c), image.Point{}, draw.Src)
+		var b bytes.Buffer
+		if err := png.Encode(&b, img); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			if err := os.WriteFile(filepath.Join(project, "swatch.png"), b.Bytes(), 0600); err != nil {
 				t.Fatal(err)
 			}
-			pictures = append(pictures, images.Image{Name: "picture.png", MIME: "image/png", Data: base64.StdEncoding.EncodeToString(b.Bytes())})
+			continue
 		}
+		pictures = append(pictures, images.Image{Name: "picture.png", MIME: "image/png", Data: base64.StdEncoding.EncodeToString(b.Bytes())})
 	}
 	if err := a.send(id, prompt, pictures); err != nil {
 		t.Fatal(err)

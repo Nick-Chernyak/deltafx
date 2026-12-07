@@ -24,15 +24,25 @@ type Summary struct {
 	Workspace string    `json:"workspace"`
 	Title     string    `json:"title"`
 	Updated   time.Time `json:"updated"`
+	Model     string    `json:"model,omitempty"`
+	Effort    string    `json:"effort,omitempty"`
+	ParentID  string    `json:"parent,omitempty"`
 }
+
+var ErrSessionMissing = errors.New("session not found")
+
 type journal struct {
 	Summary
-	Version    int                    `json:"version"`
-	Model      string                 `json:"model,omitempty"`
-	Effort     string                 `json:"effort,omitempty"`
-	Mode       string                 `json:"mode,omitempty"`
-	Messages   []conversation.Message `json:"messages"`
-	Checkpoint *checkpoint            `json:"checkpoint,omitempty"`
+	AgentName   string                 `json:"agentName,omitempty"`
+	AgentStatus string                 `json:"agentStatus,omitempty"`
+	AgentResult string                 `json:"agentResult,omitempty"`
+	AgentCallID string                 `json:"agentCallId,omitempty"`
+	Children    map[string]string      `json:"children,omitempty"`
+	Version     int                    `json:"version"`
+	Mode        string                 `json:"mode,omitempty"`
+	Messages    []conversation.Message `json:"messages"`
+	Checkpoint  *checkpoint            `json:"checkpoint,omitempty"`
+	Changes     []fileChange           `json:"changes,omitempty"`
 }
 
 func ProfileDir() (string, error) { return profile.Dir() }
@@ -76,7 +86,7 @@ func readJournal(id string) (journal, error) {
 	}
 	data, err := os.ReadFile(p)
 	if errors.Is(err, os.ErrNotExist) {
-		return journal{}, errors.New("session not found")
+		return journal{}, ErrSessionMissing
 	}
 	if err != nil {
 		return journal{}, err
@@ -115,7 +125,7 @@ func saveJournal(j *journal) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	return os.Rename(f.Name(), p)
+	return profile.Replace(f.Name(), p)
 }
 
 // The encoder writes the summary first. Reading just that header keeps the
@@ -137,7 +147,7 @@ func readSummary(dir, id string) (Summary, error) {
 		return s, err
 	}
 	fields := map[string]any{"id": &s.ID, "provider": &s.Provider, "workspace": &s.Workspace, "title": &s.Title, "updated": &s.Updated}
-	for len(fields) > 0 && d.More() {
+	for d.More() {
 		k, err := d.Token()
 		if err != nil {
 			return s, err
@@ -147,6 +157,14 @@ func readSummary(dir, id string) (Summary, error) {
 			break
 		}
 		v, ok := fields[key]
+		switch key {
+		case "parent":
+			v, ok = &s.ParentID, true
+		case "model":
+			v, ok = &s.Model, true
+		case "effort":
+			v, ok = &s.Effort, true
+		}
 		if !ok {
 			var discard json.RawMessage
 			v = &discard
@@ -206,6 +224,46 @@ func DeleteSession(id, workspace string) error {
 	}
 	if !strings.EqualFold(j.Workspace, workspace) {
 		return errors.New("session belongs to a different workspace")
+	}
+	if j.ParentID == "" {
+		// Closed workers disappear from the parent's live registry. Their
+		// immutable parent in each journal also covers those older workers.
+		sessions, err := History(workspace)
+		if err != nil {
+			return err
+		}
+		var owned []string
+		for _, s := range sessions {
+			if s.ParentID != id || s.ID == id {
+				continue
+			}
+			guard, err := lockJournal(s.ID)
+			if err != nil {
+				return fmt.Errorf("close worker %s before deleting its parent: %w", s.ID, err)
+			}
+			defer guard.Close()
+			dir, p, err := journalPaths(s.ID)
+			if err != nil {
+				return err
+			}
+			locked, err := readSummary(dir, s.ID)
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if locked.ParentID == id && strings.EqualFold(locked.Workspace, workspace) {
+				owned = append(owned, p)
+			}
+		}
+		// Preflight every lock before removing any files. Keep the parent on
+		// any I/O failure, so an explicit retry can finish the remainder.
+		for _, p := range owned {
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
 	}
 	_, p, _ := journalPaths(id)
 	return os.Remove(p)

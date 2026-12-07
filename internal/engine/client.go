@@ -16,27 +16,36 @@ import (
 	"deltafx/internal/mcp"
 	"deltafx/internal/providers"
 	"deltafx/internal/skills"
+	"deltafx/internal/terminal"
 )
 
 type Image = conversation.Image
 type Option struct{ ID, Name, Kind string }
 type Event struct {
+	Questions                                        []Question
 	Kind, Text, MessageID, ToolID, Status, RequestID string
 	Options                                          []Option
 }
 type completion func(context.Context, conversation.Request, func(string)) (conversation.Reply, error)
 type Client struct {
-	ID       string
-	mu       sync.Mutex
-	lock     *os.File
-	j        journal
-	emit     func(Event)
-	complete completion
-	cancel   context.CancelFunc
-	done     chan struct{}
-	askID    string
-	decision chan bool
-	closed   bool
+	closeOnce   sync.Once
+	monitors    monitorGroup
+	interactive bool
+	question    *pendingQuestion
+	children    childSet
+	terminals   terminal.Set
+	ID          string
+	mu          sync.Mutex
+	lock        *os.File
+	j           journal
+	emit        func(Event)
+	complete    completion
+	cancel      context.CancelFunc
+	done        chan struct{}
+	askID       string
+	decision    chan string
+	canRemember bool
+	closed      bool
 }
 
 func Open(ctx context.Context, provider, workspace, id string, emit func(Event)) (*Client, error) {
@@ -50,6 +59,7 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	interactive := emit != nil
 	if emit == nil {
 		emit = func(Event) {}
 	}
@@ -61,7 +71,7 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{ID: id, lock: lock, emit: emit, complete: providers.Complete}
+	c := &Client{interactive: interactive, ID: id, lock: lock, emit: emit, complete: providers.Complete}
 	if fresh {
 		c.j = journal{Summary: Summary{ID: id, Workspace: abs, Provider: provider, Title: "New chat"}, Version: 1, Mode: "ask"}
 		err = saveJournal(&c.j)
@@ -74,6 +84,9 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 	if err != nil {
 		lock.Close()
 		return nil, err
+	}
+	if err := c.settleChange(); err != nil {
+		emit(Event{Kind: "notice", Text: "A file change needs attention. Retry /undo after resolving: " + err.Error()})
 	}
 	// A process may have exited after saving a proposed tool call. Do not retry
 	// side effects on resume; record an unknown outcome for each missing result.
@@ -95,10 +108,14 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 			return nil, err
 		}
 	}
+	c.restoreChildren()
 	for i, m := range c.j.Messages {
 		msgID := fmt.Sprint(i)
 		switch m.Role {
 		case "user":
+			if m.Recovery {
+				continue
+			}
 			text := m.Text
 			if len(m.Images) > 0 {
 				text += fmt.Sprintf("  [%d image(s)]", len(m.Images))
@@ -119,9 +136,16 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 			emit(Event{Kind: "tool", Text: m.Text, ToolID: m.CallID, Status: status})
 		}
 	}
+	source := "resume"
+	if fresh {
+		source = "startup"
+	}
+	c.observeHook(ctx, "SessionStart", map[string]any{"source": source})
 	return c, nil
 }
-func (c *Client) Close() {
+func (c *Client) Close() { c.closeOnce.Do(c.close) }
+
+func (c *Client) close() {
 	c.mu.Lock()
 	c.closed = true
 	if c.cancel != nil {
@@ -131,6 +155,13 @@ func (c *Client) Close() {
 	c.mu.Unlock()
 	if done != nil {
 		<-done
+	}
+	c.stopChildren()
+	c.terminals.Close()
+	c.stopMonitors()
+	c.closingHook("SessionEnd", map[string]any{"reason": "exit"})
+	if err := c.collectMonitorReports(); err != nil {
+		c.emit(Event{Kind: "notice", Text: "Save monitor output: " + err.Error()})
 	}
 	c.mu.Lock()
 	if c.lock != nil {
@@ -142,34 +173,82 @@ func (c *Client) Close() {
 func (c *Client) Answer(id, option string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if q := c.question; q != nil && q.id == id {
+		if err := q.answer(option); err != nil {
+			return err
+		}
+		c.question = nil
+		return nil
+	}
 	if c.askID != id || c.decision == nil {
 		return errors.New("permission request is no longer active")
 	}
-	if option != "" && option != "allow" && option != "deny" {
+	if option != "" && option != "allow" && option != "deny" && !(option == "allow-workspace" && c.canRemember) {
 		return errors.New("unknown decision")
 	}
-	c.decision <- option == "allow"
+	c.decision <- option
 	c.decision = nil
 	c.askID = ""
 	return nil
 }
 func (c *Client) approve(ctx context.Context, call conversation.Call) error {
-	reply := make(chan bool, 1)
+	scope, err := allowScope(c.j.Workspace)
+	var rule allowRule
+	if err == nil {
+		rule, err = exactRule(scope, call)
+	}
+	canRemember := err == nil
+	if canRemember {
+		allowed, readErr := isAllowed(rule)
+		if readErr != nil {
+			canRemember = false
+			c.emit(Event{Kind: "notice", Text: "Saved approvals unavailable: " + readErr.Error()})
+		} else if allowed {
+			return ctx.Err()
+		}
+	}
+	hookInput := map[string]any{"tool_name": call.Name, "tool_use_id": call.ID, "tool_input": call.Arguments}
+	if err := c.runHook(ctx, "PermissionRequest", hookInput); err != nil {
+		c.observeHook(ctx, "PermissionDenied", hookInput)
+		return err
+	}
+	reply := make(chan string, 1)
 	id := makeID()
 	c.mu.Lock()
-	c.askID, c.decision = id, reply
+	c.askID, c.decision, c.canRemember = id, reply, canRemember
 	c.mu.Unlock()
-	c.emit(Event{Kind: "permission", ToolID: call.ID, RequestID: id, Text: actionLabel(call) + "\n" + string(call.Arguments), Options: []Option{{"allow", "Allow once", "allow_once"}, {"deny", "Deny", "reject_once"}}})
+	defer func() {
+		c.mu.Lock()
+		if c.askID == id {
+			c.askID, c.decision, c.canRemember = "", nil, false
+		}
+		c.mu.Unlock()
+	}()
+	options := []Option{{"allow", "Allow once", "allow_once"}, {"deny", "Deny", "reject_once"}}
+	if canRemember {
+		options = append(options, Option{"allow-workspace", "Always - exact in workspace", "allow_always"})
+	}
+	c.observeHook(ctx, "Notification", map[string]any{"notification_type": "permission_prompt", "message": actionLabel(call)})
+	c.emit(Event{Kind: "permission", ToolID: call.ID, RequestID: id, Text: actionLabel(call) + "\n" + call.Name + " " + string(call.Arguments), Options: options})
 	select {
-	case allowed := <-reply:
-		if !allowed {
+	case decision := <-reply:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		switch decision {
+		case "allow":
+			return nil
+		case "allow-workspace":
+			return remember(rule)
+		default:
+			c.observeHook(ctx, "PermissionDenied", hookInput)
 			return errors.New("user denied tool call")
 		}
-		return nil
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
+
 func (c *Client) add(m conversation.Message) error {
 	c.j.Messages = append(c.j.Messages, m)
 	if err := saveJournal(&c.j); err != nil {
@@ -218,7 +297,7 @@ func (c *Client) beginOperation(parent context.Context) (context.Context, func()
 	return ctx, finish, nil
 }
 
-func (c *Client) Prompt(parent context.Context, text string, images []Image) error {
+func (c *Client) Prompt(parent context.Context, text string, images []Image) (turnErr error) {
 	if strings.TrimSpace(text) == "" && len(images) == 0 {
 		return errors.New("empty message")
 	}
@@ -227,6 +306,16 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) err
 		return err
 	}
 	defer finish()
+	defer func() {
+		if ctx.Err() != nil {
+			c.closingHook("Interrupt", nil)
+		} else if turnErr != nil {
+			c.observeHook(ctx, "StopFailure", map[string]any{"error": turnErr.Error()})
+		}
+	}()
+	if err := c.runHook(ctx, "UserPromptSubmit", map[string]any{"prompt": text}); err != nil {
+		return err
+	}
 	if err := c.prepareContext(ctx); err != nil {
 		return fmt.Errorf("prepare conversation context: %w", err)
 	}
@@ -242,10 +331,13 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) err
 		c.emit(Event{Kind: "notice", Text: n})
 	}
 	tools := builtins()
-	if c.j.Mode == "read-only" {
+	if c.j.ParentID == "" {
+		tools = append(tools, subagentTool())
+	}
+	if c.j.Mode == "read-only" || c.j.ParentID != "" {
 		filtered := tools[:0]
 		for _, t := range tools {
-			if !needsReview(t.Name) {
+			if !needsReview(t.Name) && (c.j.ParentID == "" || workerMayUse(t.Name)) {
 				filtered = append(filtered, t)
 			}
 		}
@@ -263,25 +355,52 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) err
 	for _, t := range tools {
 		known[t.Name] = true
 	}
-	system := systemPrompt + "\nWorkspace: " + c.j.Workspace + workspaceInstructions(c.j.Workspace) + "\n" + skillText
+	instructions := workspaceInstructions(c.j.Workspace)
+	if instructions != "" {
+		if err := c.runHook(ctx, "InstructionsLoaded", map[string]any{"load_reason": "session_start", "file_path": filepath.Join(c.j.Workspace, "AGENTS.md")}); err != nil {
+			return err
+		}
+	}
+
 	if err := c.add(conversation.Message{Role: "user", Text: text, Images: images}); err != nil {
 		return err
 	}
+	silentSteps := 0
+	nudged := false
 	for step := 0; step < 40; step++ {
+		if err := c.collectMonitorReports(); err != nil {
+			return err
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if _, err := c.collectReports(ctx); err != nil {
+			return err
+		}
+		if !known["read_tool_result"] && c.j.ParentID == "" && c.j.needsRecall() {
+			tools = append(tools, recallTool())
+			known["read_tool_result"] = true
+		}
+		holdOutput := c.hasUnreportedWorkers()
 		msgID := fmt.Sprint(len(c.j.Messages))
 		var streamed strings.Builder
+		system := systemPrompt + runtimeContext(c.j.Workspace, c.j.Mode) + instructions + "\n" + skillText
+		c.observeHook(ctx, "PreModelRequest", map[string]any{"provider": c.j.Provider, "model": c.j.Model})
 		reply, err := c.complete(ctx, conversation.Request{Provider: c.j.Provider, Model: c.j.Model, Effort: c.j.Effort, System: system, Tools: tools, Messages: c.j.modelHistory()}, func(delta string) {
 			streamed.WriteString(delta)
-			c.emit(Event{Kind: "text", MessageID: msgID, Text: delta})
+			if !holdOutput {
+				c.emit(Event{Kind: "text", MessageID: msgID, Text: delta})
+			}
 		})
+		c.observeHook(ctx, "PostModelRequest", map[string]any{"provider": c.j.Provider, "model": reply.Model, "success": err == nil})
 		if err != nil {
 			return err
 		}
 		if reply.Text == "" {
 			reply.Text = streamed.String()
+		}
+		if reply.Model != "" {
+			c.emit(Event{Kind: "model", Text: reply.Model, Status: reply.Effort})
 		}
 		if len(reply.Calls) > 32 {
 			return errors.New("provider returned too many tool calls")
@@ -291,16 +410,46 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) err
 				reply.Calls[i].ID = makeID()
 			}
 		}
-		if reply.Text == "" && len(reply.Calls) == 0 {
-			return errors.New("provider returned an empty reply")
+		if strings.TrimSpace(reply.Text) == "" && len(reply.Calls) == 0 {
+			if nudged {
+				return errors.New("provider returned two empty replies")
+			}
+			nudge := "Your last reply had no text and no tool call. Continue the task: call the next tool you need, or give your final answer."
+			if silentSteps >= 2 {
+				nudge = "Summarize what you just did."
+			}
+			if err := c.add(conversation.Message{Role: "user", Recovery: true, Text: nudge}); err != nil {
+				return err
+			}
+			nudged = true
+			continue
+		}
+		nudged = false
+		if strings.TrimSpace(reply.Text) == "" {
+			silentSteps++
+		} else {
+			silentSteps = 0
+		}
+		if holdOutput && len(reply.Calls) == 0 {
+			if err := c.waitChildren(ctx, ""); err != nil {
+				return err
+			}
+			delivered, err := c.collectReports(ctx)
+			if err != nil {
+				return err
+			}
+			if delivered {
+				continue
+			}
 		}
 		if err := c.add(conversation.Message{Role: "assistant", Text: reply.Text, Calls: reply.Calls}); err != nil {
 			return err
 		}
-		if reply.Text != "" && streamed.Len() == 0 {
+		if reply.Text != "" && (streamed.Len() == 0 || holdOutput) {
 			c.emit(Event{Kind: "text", Text: reply.Text, MessageID: msgID})
 		}
 		if len(reply.Calls) == 0 {
+			c.observeHook(ctx, "Stop", map[string]any{"last_assistant_message": reply.Text})
 			if c.j.Title == "New chat" {
 				c.j.Title = clampText(strings.Join(strings.Fields(text), " "), 54)
 				if c.j.Title == "" {
@@ -312,84 +461,26 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) err
 		}
 		for _, call := range reply.Calls {
 			c.emit(Event{Kind: "tool", ToolID: call.ID, Text: actionLabel(call), Status: "running"})
-			var result string
-			var toolErr error
-			if c.j.Mode == "read-only" && needsReview(call.Name) {
-				toolErr = errors.New("blocked by read-only mode")
-			} else if !known[call.Name] {
-				toolErr = errors.New("unknown tool")
-			} else if needsReview(call.Name) {
-				toolErr = c.approve(ctx, call)
-			}
-			if toolErr == nil {
-				result, toolErr = execute(ctx, c.j.Workspace, call, known)
-			}
+			output, toolErr := c.performTool(ctx, call, known, tools)
+			result := output.text
 			status := "finished"
 			if toolErr != nil {
 				status = "failed"
 				result = strings.TrimSpace(result + "\n" + toolErr.Error())
 			}
-			result = clampText(result, 48<<10)
-			if err := c.add(conversation.Message{Role: "tool", Name: call.Name, CallID: call.ID, Outcome: status, Text: result}); err != nil {
+			saved := ""
+			if len(result) > 48<<10 {
+				saved = clampText(result, 256<<10)
+				result = clampText(result, 48<<10) + fmt.Sprintf("\n[read_tool_result handle T%d]", len(c.j.Messages)+1)
+			}
+			if err := c.add(conversation.Message{Role: "tool", Name: call.Name, CallID: call.ID, Outcome: status, Text: result, SavedOutput: saved, Images: output.images}); err != nil {
 				return err
 			}
 			c.emit(Event{Kind: "tool", ToolID: call.ID, Text: result, Status: status})
 		}
+		c.observeHook(ctx, "PostToolBatch", map[string]any{"tool_count": len(reply.Calls)})
 	}
 	return errors.New("stopped after 40 model steps; inspect the chat before continuing")
-}
-func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOption, error) {
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.done != nil || c.closed {
-		return nil, errors.New("finish the current turn first")
-	}
-	list := func() []ConfigOption {
-		opts := []ConfigOption{{ID: "mode", Name: "Tool permissions", CurrentValue: c.j.Mode, Options: []ConfigValue{{Value: "ask", Name: "Ask before changes and MCP calls"}, {Value: "read-only", Name: "Read only"}}}}
-		models := providers.Models(c.j.Provider)
-		add := func(id, name, current string, values []string) {
-			o := ConfigOption{ID: id, Name: name, CurrentValue: current}
-			if current == "" {
-				o.CurrentValue = "default"
-			}
-			for _, v := range values {
-				o.Options = append(o.Options, ConfigValue{Value: v, Name: v})
-			}
-			opts = append(opts, o)
-		}
-		add("model", "Model", c.j.Model, models)
-		add("effort", "Reasoning effort", c.j.Effort, providers.Efforts(c.j.Provider))
-		return opts
-	}
-	if value == "" {
-		return list(), nil
-	}
-	for _, o := range list() {
-		if o.ID != key {
-			continue
-		}
-		for _, v := range o.Options {
-			if v.Value != value {
-				continue
-			}
-			if value == "default" {
-				value = ""
-			}
-			switch key {
-			case "mode":
-				c.j.Mode = value
-			case "model":
-				c.j.Model = value
-			case "effort":
-				c.j.Effort = value
-			}
-			return list(), saveJournal(&c.j)
-		}
-	}
-	return nil, errors.New("unsupported setting or value")
 }
 func (c *Client) Rename(title string) error {
 	c.mu.Lock()
@@ -412,6 +503,9 @@ func (c *Client) Fork() (Summary, error) {
 	}
 	j := c.j
 	j.ID = makeID()
+	j.Changes = nil
+	j.Children = nil
+	j.ParentID, j.AgentName, j.AgentStatus, j.AgentResult, j.AgentCallID = "", "", "", "", ""
 	j.Title = clampText("Fork · "+j.Title, 160)
 	err := saveJournal(&j)
 	return j.Summary, err
@@ -424,7 +518,7 @@ func (c *Client) Stats() string {
 	}
 	var turns, calls, pics int
 	for _, m := range c.j.Messages {
-		if m.Role == "user" {
+		if m.Role == "user" && !m.Recovery {
 			turns++
 		}
 		calls += len(m.Calls)

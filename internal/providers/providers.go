@@ -9,33 +9,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
-	"sync"
 	"time"
 
 	"deltafx/internal/conversation"
 )
-
-var catalog = struct {
-	sync.RWMutex
-	models []string
-}{}
-
-func Models(provider string) []string {
-	if provider == "claude" {
-		return []string{"default", "sonnet", "opus", "haiku"}
-	}
-	catalog.RLock()
-	defer catalog.RUnlock()
-	return append([]string{"default"}, catalog.models...)
-}
-
-func Efforts(provider string) []string {
-	if provider == "claude" {
-		return []string{"default", "low", "medium", "high", "xhigh", "max"}
-	}
-	return []string{"default", "low", "medium", "high", "xhigh"}
-}
 
 func executable(provider string) (string, error) {
 	// npm on Windows installs a command wrapper. Run its native binary directly,
@@ -64,6 +41,13 @@ func Login(provider string) *exec.Cmd {
 	if provider != "claude" && provider != "codex" {
 		return nil
 	}
+	modelCache.Lock()
+	for k := range modelCache.items {
+		if k[0] == provider {
+			delete(modelCache.items, k)
+		}
+	}
+	modelCache.Unlock()
 	p, err := executable(provider)
 	if err != nil {
 		p = provider + ".exe"
@@ -77,11 +61,17 @@ func Login(provider string) *exec.Cmd {
 func Complete(parent context.Context, req conversation.Request, chunk func(string)) (conversation.Reply, error) {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	defer cancel()
-	if req.Effort != "" && !slices.Contains(Efforts(req.Provider), req.Effort) {
-		return conversation.Reply{}, errors.New("unsupported reasoning effort")
-	}
 	switch req.Provider {
 	case "claude":
+		if req.Effort != "" && req.Effort != "default" {
+			s, err := Discover(ctx, req.Provider, req.Model)
+			if err != nil {
+				return conversation.Reply{}, err
+			}
+			if err = s.Validate(req.Model, req.Effort); err != nil {
+				return conversation.Reply{}, err
+			}
+		}
 		return claudeComplete(ctx, req, chunk)
 	case "codex":
 		return codexComplete(ctx, req, chunk)

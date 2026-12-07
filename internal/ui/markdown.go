@@ -70,7 +70,9 @@ func markdownRows(text string, width int) []string {
 	width = max(1, width)
 	var rows []string
 	fence := ""
-	for raw := range strings.SplitSeq(plain(text), "\n") {
+	lines := strings.Split(plain(text), "\n")
+	for i := 0; i < len(lines); i++ {
+		raw := lines[i]
 		marker, info := fenceMarker(raw)
 		if fence != "" {
 			if len(marker) >= len(fence) && marker[0] == fence[0] && info == "" {
@@ -93,6 +95,13 @@ func markdownRows(text string, width int) []string {
 				rows = append(rows, crop(low.Render("┌ "+info), width))
 			}
 			continue
+		}
+		if i+1 < len(lines) && strings.Contains(raw, "|") {
+			if table, end := parsePipeTable(lines, i); table != nil {
+				rows = append(rows, table.render(width)...)
+				i = end - 1
+				continue
+			}
 		}
 		text := raw
 		prefix := ""
