@@ -128,6 +128,10 @@ func TestPathAndEditor(t *testing.T) {
 	if string(e.text) != "ё\nлки" {
 		t.Fatal(string(e.text))
 	}
+	e.key(tea.KeyMsg{Type: tea.KeyRunes, Paste: true, Runes: []rune("\rещё\r\nстрока")})
+	if string(e.text) != "ё\nлки\nещё\nстрока" {
+		t.Fatal(string(e.text))
+	}
 }
 
 func TestCloseConfirmationKeepsDraftOnAbortAndDropsLateEvents(t *testing.T) {

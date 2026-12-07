@@ -8,8 +8,6 @@ import (
 	"os"
 	"path/filepath"
 
-	tea "github.com/charmbracelet/bubbletea"
-
 	"deltafx/internal/catalog"
 	"deltafx/internal/engine"
 	"deltafx/internal/mcp"
@@ -17,7 +15,7 @@ import (
 	"deltafx/internal/ui"
 )
 
-const versionBanner = "Δf 0.7 · Go harness · Windows"
+const versionBanner = "Δf 0.7.1 · Go harness · Windows"
 
 func main() {
 	if err := run(); err != nil {
@@ -96,6 +94,5 @@ func run() error {
 	}
 	app := newApp(store, self)
 	defer app.close()
-	_, err = tea.NewProgram(ui.New(screenState(state), app.actions()), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
-	return err
+	return ui.Run(ui.New(screenState(state), app.actions()))
 }

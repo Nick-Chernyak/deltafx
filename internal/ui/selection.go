@@ -20,7 +20,6 @@ type selection struct {
 	width, scroll int
 	lines         []selectableLine
 	start, end    cell
-	dragging      bool
 }
 
 func (s *selection) rangeCells() (cell, cell) {
@@ -78,7 +77,7 @@ func (s *selection) visible(height int) []string {
 }
 
 func newSelection(id string, t *thread, width int) *selection {
-	s := &selection{id: id, width: width, scroll: t.scroll, dragging: true}
+	s := &selection{id: id, width: width, scroll: t.scroll}
 	for end := len(t.entries); end > 0; {
 		b := t.blockBefore(end, width)
 		e := &t.entries[b.start]
@@ -121,10 +120,6 @@ func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 	if rw := m.railWidth(); rw > 0 {
 		x -= rw + 1
 	}
-	if s != nil && !s.dragging && v.Action == tea.MouseActionPress && !tea.MouseEvent(v).IsWheel() {
-		m.selection = nil
-		s = nil
-	}
 	if tea.MouseEvent(v).IsWheel() {
 		if s == nil || x < 0 {
 			return false, nil
@@ -133,7 +128,7 @@ func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 		if x < 0 || v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress || v.Y < transcriptTop {
 			return false, nil
 		}
-	} else if !s.dragging {
+	} else if v.Button != tea.MouseButtonLeft && v.Button != tea.MouseButtonNone {
 		return false, nil
 	}
 
@@ -163,9 +158,7 @@ func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 			s.scroll -= 3
 		}
 		s.scroll = min(max(0, len(s.lines)-height), max(0, s.scroll))
-		if !s.dragging {
-			return true, nil
-		}
+		t.scroll = s.scroll
 	}
 	visibleRow := min(max(0, v.Y-transcriptTop), height-1)
 	row := min(len(s.lines)-1, s.top(height)+visibleRow)
@@ -178,13 +171,14 @@ func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 		s.end = pos
 	case v.Action == tea.MouseActionRelease:
 		s.end = pos
-		s.dragging = false
+		m.selection = nil
 		if s.start == s.end {
 			group := s.lines[row].group - 1
 			if group >= 0 && group < len(t.entries) && t.entries[group].groupable() && x >= 2 && x < ansi.StringWidth(s.lines[row].display) {
 				t.entries[group].groupOpen = !t.entries[group].groupOpen
 			}
-			m.selection = nil
+		} else if text := s.text(); text != "" {
+			return true, m.copyChatText(s.id, text)
 		}
 	}
 	return true, nil

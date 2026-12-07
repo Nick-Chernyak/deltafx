@@ -127,17 +127,16 @@ func TestSelectionRoutesClipboardAndFreezesStream(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 92, Height: 18})
 	m.record(Event{ChatID: "one", Kind: "text", MessageID: "a", Text: "before cat\nafter cat"})
 	x := m.railWidth() + 1
-	mouse := func(action tea.MouseAction, col, row int) {
-		m.mouse(tea.MouseMsg{X: x + col, Y: row, Button: tea.MouseButtonLeft, Action: action})
+	mouse := func(action tea.MouseAction, col, row int) tea.Cmd {
+		return m.mouse(tea.MouseMsg{X: x + col, Y: row, Button: tea.MouseButtonLeft, Action: action})
 	}
 	mouse(tea.MouseActionPress, 9, transcriptTop)
 	mouse(tea.MouseActionMotion, 6, transcriptTop+1)
 	m.record(Event{ChatID: "one", Kind: "text", MessageID: "a", Text: " updated"})
-	if got := ansi.Strip(m.View()); strings.Contains(got, "updated") || !strings.Contains(got, "Ctrl+C copy selection") {
+	if got := ansi.Strip(m.View()); strings.Contains(got, "updated") || !strings.Contains(got, "Release to copy") {
 		t.Fatal(got)
 	}
-	mouse(tea.MouseActionRelease, 6, transcriptTop+1)
-	cmd := m.key(tea.KeyMsg{Type: tea.KeyCtrlC})
+	cmd := mouse(tea.MouseActionRelease, 6, transcriptTop+1)
 	if cmd == nil {
 		t.Fatal("no copy operation")
 	}
@@ -145,28 +144,76 @@ func TestSelectionRoutesClipboardAndFreezesStream(t *testing.T) {
 	if copied != "cat\nafter" {
 		t.Fatalf("copied %q", copied)
 	}
-	if got := ansi.Strip(m.View()); !strings.Contains(got, "updated") || strings.Contains(got, "Ctrl+C copy selection") {
+	if got := ansi.Strip(m.View()); !strings.Contains(got, "updated") || strings.Contains(got, "Release to copy") {
 		t.Fatal(got)
+	}
+	if cmd := m.key(tea.KeyMsg{Type: tea.KeyCtrlC}); cmd != nil || m.dialog.kind != "" {
+		t.Fatal("Ctrl+C after copy must leave the chat open")
 	}
 }
 
 func TestSelectionAcrossWheelAndWideRunes(t *testing.T) {
-	m := testUI(Actions{})
+	var copied string
+	m := testUI(Actions{CopyText: func(s string) error { copied = s; return nil }})
 	m.Update(tea.WindowSizeMsg{Width: 46, Height: 12})
 	m.record(Event{ChatID: "one", Kind: "text", MessageID: "body", Text: "01\n02\n03\n04\n05\n06\n07\n08\n09\n10猫犬\n11"})
 	m.mouse(tea.MouseMsg{X: 4, Y: transcriptTop + 4, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	m.mouse(tea.MouseMsg{X: 2, Y: transcriptTop, Button: tea.MouseButtonWheelUp})
-	m.mouse(tea.MouseMsg{X: 2, Y: transcriptTop, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft})
-	s := m.selection
-	if s == nil || !strings.Contains(s.text(), "06") || strings.Contains(s.text(), "┃") {
-		t.Fatalf("bad wheel selection: %#v", s)
+	cmd := m.mouse(tea.MouseMsg{X: 2, Y: transcriptTop, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft})
+	if cmd == nil {
+		t.Fatal("wheel selection did not copy on release")
 	}
-	m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	m.Update(cmd())
+	if !strings.Contains(copied, "06") || strings.Contains(copied, "┃") || m.threads["one"].scroll == 0 {
+		t.Fatalf("bad wheel selection or lost scroll position: %q", copied)
+	}
 	m.record(Event{ChatID: "one", Kind: "reset"})
 	m.record(Event{ChatID: "one", Kind: "text", Text: "a猫z"})
 	m.mouse(tea.MouseMsg{X: 3, Y: transcriptTop, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	m.mouse(tea.MouseMsg{X: 4, Y: transcriptTop, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft})
-	if m.selection == nil || m.selection.text() != "猫" {
+	cmd = m.mouse(tea.MouseMsg{X: 4, Y: transcriptTop, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft})
+	if cmd == nil {
+		t.Fatal("wide selection did not copy on release")
+	}
+	m.Update(cmd())
+	if copied != "猫" {
 		t.Fatal("wide rune selected incorrectly")
+	}
+}
+
+func TestCopyShortcutDuringDragAndCancel(t *testing.T) {
+	var copied string
+	m := testUI(Actions{CopyText: func(s string) error { copied = s; return nil }})
+	m.Update(tea.WindowSizeMsg{Width: 46, Height: 12})
+	m.record(Event{ChatID: "one", Kind: "text", Text: "abcdef"})
+	mouse := func(action tea.MouseAction, x int) tea.Cmd {
+		return m.mouse(tea.MouseMsg{X: x, Y: transcriptTop, Button: tea.MouseButtonLeft, Action: action})
+	}
+	mouse(tea.MouseActionPress, 2)
+	if mouse(tea.MouseActionRelease, 2) != nil {
+		t.Fatal("click without selection copied text")
+	}
+	mouse(tea.MouseActionPress, 2)
+	mouse(tea.MouseActionMotion, 4)
+	m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	if mouse(tea.MouseActionRelease, 4) != nil || m.selection != nil {
+		t.Fatal("cancelled selection copied text")
+	}
+	mouse(tea.MouseActionPress, 2)
+	mouse(tea.MouseActionMotion, 4)
+	cmd := m.key(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil {
+		t.Fatal("no Ctrl+C copy during drag")
+	}
+	m.Update(cmd())
+	if copied != "abc" || mouse(tea.MouseActionRelease, 4) != nil {
+		t.Fatalf("wrong or duplicate copy: %q", copied)
+	}
+	m.threads["one"].busy = true
+	if m.key(tea.KeyMsg{Type: tea.KeyCtrlC}) != nil || m.dialog.kind != "" || !m.threads["one"].busy {
+		t.Fatal("Ctrl+C interrupted the turn or triggered quit")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyCtrlQ})
+	if m.dialog.kind != "quit" {
+		t.Fatal("Ctrl+Q must still offer to quit during a turn")
 	}
 }

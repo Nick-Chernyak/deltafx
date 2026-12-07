@@ -133,7 +133,7 @@ func (t *pipeTable) render(width int) []string {
 		cells := make([][]string, n)
 		height := 1
 		for i, s := range row {
-			cells[i] = strings.Split(ansi.Wrap(s, widths[i], ""), "\n")
+			cells[i] = strings.Split(wrapInline(s, widths[i]), "\n")
 			height = max(height, len(cells[i]))
 		}
 		for line := 0; line < height; line++ {
@@ -173,7 +173,7 @@ func (t *pipeTable) render(width int) []string {
 func (t *pipeTable) stacked(width int) []string {
 	var result []string
 	wrap := func(s string, w int) []string {
-		rows := strings.Split(ansi.Wrap(s, w, ""), "\n")
+		rows := strings.Split(wrapInline(s, w), "\n")
 		for i, row := range rows {
 			rows[i] = crop(row, w)
 		}

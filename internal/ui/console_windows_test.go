@@ -5,8 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
-
 	"deltafx/internal/engine"
 	"deltafx/internal/images"
 )
@@ -35,8 +33,7 @@ func TestNativeConsoleInteraction(t *testing.T) {
 		},
 	})
 	m.record(Event{ChatID: "one", Kind: "text", MessageID: "from-engine", Text: "before cat\nafter cat"})
-	_, err := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
-	if err != nil {
+	if err := Run(m); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -24,6 +24,8 @@ On another PC, put that single `dfx.exe` in a folder on your PATH and sign in to
 
 Set `$env:DFX_ASCII='1'` before launching to use ASCII interface markers. A `TERM=dumb` terminal selects them automatically, and `DFX_ASCII=0` selects Unicode.
 
+Ctrl+click a web link in Windows Terminal to open it. Terminals without hyperlink support show the address next to the label. For a screenshot, use Win+Shift+S, then Ctrl+V in the chat. Each pasted image appears below the cursor before you send.
+
 | I want to… | Do this |
 | --- | --- |
 | Open a workspace / cycle workspaces | Ctrl+O / Ctrl+B or F6 |
@@ -31,7 +33,7 @@ Set `$env:DFX_ASCII='1'` before launching to use ASCII interface markers. A `TER
 | Open the highlighted chat / read its full title and workspace path | Enter / I in the workspace list |
 | Move through the sidebar / fold a workspace | ↑↓ or J/K / ←→ or H/L |
 | Open a chat / cycle chats | Ctrl+T / Tab or Shift+Tab |
-| Paste screenshots, copied image files or clipboard text | F4, Ctrl+P or click **Paste** |
+| Paste screenshots, copied image files or clipboard text | Ctrl+V in Windows Terminal. Alt+V, F4 or a click on **F4 paste** also reads the Windows clipboard. Paste again to add another picture. |
 | Attach files by path / remove the last attachment | Ctrl+F / Ctrl+X |
 | Send a message or an update while Δf is working / add a line | Enter / Ctrl+J |
 | Scroll back / jump to the latest message | Wheel or PgUp / Ctrl+End |
@@ -41,7 +43,7 @@ Set `$env:DFX_ASCII='1'` before launching to use ASCII interface markers. A `TER
 | Find and reopen a saved chat | Ctrl+Y or `/history` |
 | Read a long title or description in a history or settings list | F2 shows the full entry. Esc returns to the filtered list. |
 | Close a tab / quit | Ctrl+K / Ctrl+Q |
-| Copy selected text / choose a message or the whole chat | Drag then Ctrl+C / F8 or `/copy` |
+| Copy selected text / choose a message or the whole chat | Drag and release / F8 or `/copy` |
 | Delete the selected chat | Del in the sidebar, then Y. From the chat, use `/delete` |
 | Pick a model or effort before your first message | Click the model or effort, or enter `/model` or `/effort` |
 | See all bindings | F1, Ctrl+G or click **?** |
@@ -103,7 +105,7 @@ A chat already open in another window shows a saved snapshot. Press **F5** to tr
 
 The twelve names advertised by the reference FX terminal all have execution paths here. Tools share names across the two projects, but some contracts differ. A few examples:
 
-| Area | In Δf 0.7 | Remaining differences |
+| Area | In Δf 0.7.1 | Remaining differences |
 | --- | --- | --- |
 | Agent and subscriptions | Go owns the turn, proposals, review, execution, result and replay. Claude Code and Codex both work. | Provider-specific transports, retry rules, token accounting and context packing differ. |
 | Files, shell and workers | Five workspace file tools, scoped `AGENTS.md`, paged grep with match totals, tracked file undo, persistent native PowerShell, monitors and named workers. | File tools edit inside the workspace. The parent chat handles external reads. Workers follow the parent’s review policy and route any human prompt to the owning chat. OS sandbox profiles and idle model turns for monitor output remain open. |

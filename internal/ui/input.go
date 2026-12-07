@@ -38,6 +38,11 @@ func (e *editor) insert(s string) {
 	e.pos += len(rs)
 }
 func (e *editor) key(k tea.KeyMsg) {
+	if k.Paste {
+		text := strings.ReplaceAll(string(k.Runes), "\r\n", "\n")
+		e.insert(plain(strings.ReplaceAll(text, "\r", "\n")))
+		return
+	}
 	switch k.String() {
 	case "alt+enter", "ctrl+j":
 		e.insert("\n")

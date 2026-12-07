@@ -23,7 +23,7 @@ func TestComposerStaysAtBottomAndInspectorShowsOutput(t *testing.T) {
 	m := testUI(Actions{})
 	m.Update(tea.WindowSizeMsg{Width: 65, Height: 20})
 	rows := strings.Split(ansi.Strip(m.View()), "\n")
-	if len(rows) != 20 || !strings.Contains(rows[18], "› ▏") || !strings.Contains(rows[17], "──") {
+	if len(rows) != 20 || strings.TrimSpace(rows[18]) != "› ▏" || !strings.Contains(rows[17], "──") {
 		t.Fatalf("first composer: %q", rows)
 	}
 	m.record(Event{ChatID: "one", Kind: "user", Text: "Look at the config"})

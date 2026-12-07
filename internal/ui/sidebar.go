@@ -133,6 +133,10 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 	if !m.nav.focus {
 		return false, nil
 	}
+	if k.Paste {
+		m.nav.focus = false
+		return false, nil
+	}
 	items := m.navItems()
 	m.showNavCursor(items)
 	switch k.String() {
@@ -186,7 +190,7 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 				return true, m.confirmDelete(id)
 			}
 		}
-	case "f4", "ctrl+p", "ctrl+v", "shift+insert":
+	case "f4", "ctrl+p", "ctrl+v", "alt+v", "shift+insert":
 		m.nav.focus = false
 		return false, nil
 	case "f7", "ctrl+d", "ctrl+t", "ctrl+o", "ctrl+y", "ctrl+q", "ctrl+c", "ctrl+k", "ctrl+g", "f1":

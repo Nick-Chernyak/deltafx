@@ -198,13 +198,6 @@ func (m *Model) footer(t *thread, budget int) []string {
 	rows = append(rows, divider)
 	editorStart := len(rows)
 	for _, s := range renderEditor(t.draft, m.width-2, min(4, max(1, m.height/6)), caret) {
-		if len(t.draft.text) == 0 && len(t.pics) == 0 {
-			if t.promptActive && m.act.Steer != nil {
-				s += low.Render(" Add a follow-up…")
-			} else {
-				s += low.Render(" Message Δf…")
-			}
-		}
 		prefix := "    "
 		if len(rows) == editorStart {
 			prefix = "  " + bold.Render(uiLabel("›")) + " "
@@ -267,9 +260,9 @@ func (m *Model) panel() []string {
 			"",
 			" Enter            Send, or steer the current turn",
 			" Ctrl+J           Add a line to the message",
-			" Mouse drag       Select text, then Ctrl+C to copy",
+			" Mouse drag       Release to copy selected chat text",
 			" F8               Choose text to copy from chat",
-			" F4 / Ctrl+P      Paste screenshot, files or text",
+			" Ctrl+V / F4      Paste screenshot, files or text",
 			" Ctrl+F           Attach an image by path",
 			" Ctrl+X           Remove the last attachment",
 			" PgUp / PgDn      Scroll chat",
@@ -435,7 +428,7 @@ func (m *Model) composer(c *Chat, t *thread) []string {
 	bar := m.statusBar(c, t)
 	rows = append(rows, m.footer(t, m.height-transcriptTop-len(rows)-len(bar.rows))...)
 	if m.selection != nil {
-		bar.rows[len(bar.rows)-1] = low.Render("  Ctrl+C copy selection   Esc clear")
+		bar.rows[len(bar.rows)-1] = low.Render("  Release to copy   Esc cancel")
 	} else if m.nav.focus {
 		bar.rows[len(bar.rows)-1] = low.Render(uiLabel("  ↑↓ browse · Enter open · I inspect · Esc write"))
 	}

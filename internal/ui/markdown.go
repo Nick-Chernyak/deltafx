@@ -1,53 +1,12 @@
 package ui
 
 import (
+	"github.com/charmbracelet/x/ansi"
 	"regexp"
 	"strings"
-	"unicode"
-	"unicode/utf8"
-
-	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
 )
 
-var inlineMarkdown = regexp.MustCompile("\\\\[\\\\`*_]|`[^`]+`|\\*\\*[^*]+\\*\\*|__[^_]+__|\\*[^*]+\\*|_[^_]+_")
 var listMarker = regexp.MustCompile(`^( *)([-*+]|[0-9]{1,9}[.)]) +(.+)$`)
-
-func renderInline(s string) string {
-	var out strings.Builder
-	last := 0
-	for _, at := range inlineMarkdown.FindAllStringIndex(s, -1) {
-		out.WriteString(s[last:at[0]])
-		raw := s[at[0]:at[1]]
-		last = at[1]
-		delimiter := 1
-		style := lipgloss.NewStyle().Italic(true)
-		switch raw[0] {
-		case '\\':
-			out.WriteString(raw[1:])
-			continue
-		case '`':
-			style = inlineCode
-		default:
-			if len(raw) > 1 && raw[0] == raw[1] {
-				delimiter = 2
-				style = bold
-			}
-			// Leading/trailing whitespace or underscores inside identifiers
-			// belong to the source text (e.g. src/main_test_file.go).
-			inner := raw[delimiter : len(raw)-delimiter]
-			prev, _ := utf8.DecodeLastRuneInString(s[:at[0]])
-			next, _ := utf8.DecodeRuneInString(s[at[1]:])
-			if inner != strings.TrimSpace(inner) || raw[0] == '_' && (unicode.IsLetter(prev) || unicode.IsDigit(prev) || unicode.IsLetter(next) || unicode.IsDigit(next)) {
-				out.WriteString(raw)
-				continue
-			}
-		}
-		out.WriteString(style.Render(raw[delimiter : len(raw)-delimiter]))
-	}
-	out.WriteString(s[last:])
-	return out.String()
-}
 
 func fenceMarker(s string) (marker, info string) {
 	line := strings.TrimLeft(s, " ")
@@ -136,7 +95,7 @@ func markdownRows(text string, width int) []string {
 		}
 		bodyWidth := proseWidth - ansi.StringWidth(prefix)
 		indent := strings.Repeat(" ", ansi.StringWidth(prefix))
-		for row := range strings.SplitSeq(ansi.Wrap(styled, bodyWidth, ""), "\n") {
+		for row := range strings.SplitSeq(wrapInline(styled, bodyWidth), "\n") {
 			rows = append(rows, prefix+crop(row, bodyWidth))
 			prefix = indent
 		}

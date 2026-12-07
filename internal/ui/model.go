@@ -166,6 +166,7 @@ type dialog struct {
 }
 
 type Model struct {
+	console       *consoleInput
 	themeName     string
 	caretHidden   bool
 	caretInput    time.Time
@@ -793,7 +794,7 @@ func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
 					m.status = "Sign-in unavailable for " + p
 					return nil
 				}
-				return tea.ExecProcess(cmd, func(err error) tea.Msg { return signedIn{p, err} })
+				return m.loginCommand(cmd, p)
 			}
 			w := m.workspace()
 			if w == nil || m.act.NewChat == nil {
@@ -854,6 +855,9 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 			m.selection = nil
 		}
 	}
+	if k.Type == tea.KeyCtrlC {
+		return nil
+	}
 	if k.String() == "f8" || k.String() == "ctrl+shift+c" {
 		if c := activeChat(m.workspace()); c != nil {
 			return m.copyPicker(c.ID)
@@ -903,7 +907,7 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 			m.begin("close")
 		}
 		return nil
-	case "ctrl+q", "ctrl+c":
+	case "ctrl+q":
 		for _, other := range m.threads {
 			if other.busy || other.hasDraft() || len(other.waiting) > 0 {
 				m.begin("quit")
@@ -968,7 +972,7 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		if t.openState != "" {
 			return m.activate()
 		}
-	case "f4", "ctrl+v", "ctrl+p", "shift+insert":
+	case "f4", "ctrl+v", "alt+v", "ctrl+p", "shift+insert":
 		t.reading++
 		return pasteClipboard(c.ID)
 	case "f2", "ctrl+f":
@@ -1045,7 +1049,11 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		if k.Paste {
 			if len(k.Runes) == 0 {
 				t.reading++
-				return pasteClipboard(c.ID)
+				id := c.ID
+				return func() tea.Msg {
+					pics, err := images.Clipboard()
+					return pasted{id: id, pics: pics, err: err}
+				}
 			}
 			if paths := droppedPaths(string(k.Runes)); len(paths) > 0 {
 				t.reading++
