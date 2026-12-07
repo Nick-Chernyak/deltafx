@@ -80,6 +80,10 @@ func TestEventsMergeAndEscapeTerminalControls(t *testing.T) {
 	m.record(Event{ChatID: "one", Kind: "text", Text: "before ", MessageID: "a"})
 	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "t", Text: "read", Status: "running"})
 	m.record(Event{ChatID: "one", Kind: "text", Text: "after", MessageID: "a"})
+	m.record(Event{ChatID: "one", Kind: "text", Text: "before after", MessageID: "a", Status: "replace"})
+	if got := m.threads["one"].entries[0].Text; got != "before after" {
+		t.Fatalf("completed reply duplicated its streamed draft: %q", got)
+	}
 	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "t", Status: "completed"})
 	m.record(Event{ChatID: "one", Kind: "notice", Text: "one\x1b]0;INJECTED\a\x1b[2Jtwo\x07"})
 	s := ansi.Strip(m.View())

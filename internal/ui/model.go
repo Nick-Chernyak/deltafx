@@ -612,7 +612,11 @@ func (m *Model) record(ev Event) {
 				e := &t.entries[i]
 				if e.id == ev.MessageID && e.Role == ev.Kind {
 					before := rowCount(e)
-					e.Text += ev.Text
+					if ev.Kind == "text" && ev.Status == "replace" {
+						e.Text = ev.Text
+					} else {
+						e.Text += ev.Text
+					}
 					refresh(e, before)
 					return
 				}

@@ -100,7 +100,7 @@ func (g fileGlob) matches(name string) bool {
 type searchResult struct {
 	out                                        strings.Builder
 	seen, shown, files, skipped, offset, limit int
-	count                                      bool
+	count, grep                                bool
 }
 
 // next reports whether the next result belongs to this page.
@@ -110,11 +110,37 @@ func (r *searchResult) next() (bool, error) {
 		return false, nil
 	}
 	if r.shown >= r.limit || r.out.Len() >= 32<<10 {
+		if r.grep {
+			// Keep counting past the page without buffering the remaining rows.
+			return false, nil
+		}
 		r.out.WriteString("[results truncated]")
 		return false, fs.SkipAll
 	}
 	r.shown++
 	return true, nil
+}
+
+func (r *searchResult) grepPage(filesOnly bool) string {
+	unit := "matches"
+	if filesOnly {
+		unit = "matching files"
+	}
+	if r.seen == 0 {
+		return "[grep] no matches"
+	}
+	if r.shown == 0 {
+		return fmt.Sprintf("[grep] no results at offset %d (%d total %s)", r.offset, r.seen, unit)
+	}
+	end := r.offset + r.shown
+	header := fmt.Sprintf("[grep] %d %s", r.seen, unit)
+	if r.shown < r.seen {
+		header += fmt.Sprintf(" (showing %d-%d of %d)", r.offset+1, end, r.seen)
+	}
+	if end < r.seen {
+		header += fmt.Sprintf(" [page truncated; use offset %d to continue]", end)
+	}
+	return header + "\n" + r.out.String()
 }
 
 func searchFiles(ctx context.Context, root *os.Root, name string, a toolArgs) (string, error) {
@@ -156,7 +182,7 @@ func searchFiles(ctx context.Context, root *os.Root, name string, a toolArgs) (s
 		return "", errors.New("search path must be workspace-relative")
 	}
 	base = filepath.ToSlash(filepath.Clean(base))
-	results := searchResult{count: a.Mode == "count", offset: offsetValue(a.Offset), limit: 100}
+	results := searchResult{grep: isGrep, count: a.Mode == "count", offset: offsetValue(a.Offset), limit: 100}
 	if a.HeadLimit != nil {
 		results.limit = min(*a.HeadLimit, 100)
 	}
@@ -262,11 +288,14 @@ func searchFiles(ctx context.Context, root *os.Root, name string, a toolArgs) (s
 			fmt.Fprintf(&results.out, "[glob] count %d matches", results.seen)
 		}
 	}
-	if results.out.Len() == 0 {
-		results.out.WriteString("(no matches)")
+	output := results.out.String()
+	if isGrep && !results.count {
+		output = results.grepPage(a.Mode == "files_with_matches")
+	} else if output == "" {
+		output = "(no matches)"
 	}
 	if results.skipped > 0 {
-		fmt.Fprintf(&results.out, "\n[%d oversized or inaccessible paths omitted]", results.skipped)
+		output += fmt.Sprintf("\n[%d oversized or inaccessible paths omitted]", results.skipped)
 	}
-	return results.out.String(), nil
+	return output, nil
 }

@@ -170,9 +170,17 @@ func readClaude(r io.Reader, tools []conversation.Tool) (conversation.Reply, err
 		var event struct {
 			Type, Subtype, Result string
 			Model                 string
-			Message               struct{ Model string }
-			IsError               bool    `json:"is_error"`
-			Structured            *result `json:"structured_output"`
+			Message               struct {
+				Model string
+				Usage struct {
+					Input   int `json:"input_tokens"`
+					Read    int `json:"cache_read_input_tokens"`
+					Created int `json:"cache_creation_input_tokens"`
+				}
+			}
+			ModelUsage map[string]struct{ ContextWindow int }
+			IsError    bool    `json:"is_error"`
+			Structured *result `json:"structured_output"`
 		}
 		if json.Unmarshal(scan.Bytes(), &event) != nil {
 			continue
@@ -182,13 +190,18 @@ func readClaude(r io.Reader, tools []conversation.Tool) (conversation.Reply, err
 		}
 		if event.Type == "assistant" && event.Message.Model != "" {
 			reply.Model = event.Message.Model
+			u := event.Message.Usage
+			reply.InputTokens = u.Input + u.Read + u.Created
 		}
 		if event.Type != "result" {
 			continue
 		}
+		reply.ContextWindow = event.ModelUsage[reply.Model].ContextWindow
 		if event.Subtype != "success" || event.IsError {
 			msg := "Claude Code could not complete the request"
 			switch detail := strings.ToLower(event.Result); {
+			case strings.HasPrefix(detail, "prompt is too long"), strings.HasPrefix(detail, "prompt is too large"), strings.HasPrefix(detail, "context length exceeded"):
+				return reply, &conversation.ContextLimitError{Message: "Claude Code rejected the input length"}
 			case strings.Contains(detail, "login") || strings.Contains(detail, "authenticat"):
 				msg = "Claude Code needs a subscription login; use /login"
 			case strings.Contains(detail, "limit"):

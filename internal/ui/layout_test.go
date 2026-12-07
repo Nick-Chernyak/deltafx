@@ -9,6 +9,16 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+func TestDeferredToolShowsProjectRulesInCollapsedRow(t *testing.T) {
+	m := testUI(Actions{})
+	m.Update(tea.WindowSizeMsg{Width: 75, Height: 20})
+	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "write", Status: "running", Text: "Write main.go"})
+	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "write", Status: "deferred", Text: "Review the scoped instructions before reissuing."})
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "↺ Write main.go · waiting for project rules") || strings.Contains(view, "✓ Write main.go") {
+		t.Fatal(view)
+	}
+}
+
 func TestComposerFollowsTranscriptAndCompactToolExpands(t *testing.T) {
 	m := testUI(Actions{})
 	m.Update(tea.WindowSizeMsg{Width: 65, Height: 20})

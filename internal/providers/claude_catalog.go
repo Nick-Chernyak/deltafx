@@ -12,6 +12,7 @@ import (
 )
 
 type claudeModel struct {
+	ContextWindow                                  int
 	Value, ResolvedModel, DisplayName, Description string
 	SupportedEffortLevels                          []string
 }
@@ -39,6 +40,7 @@ func selectClaude(models []claudeModel, selected string, applied appliedSettings
 		s.Models = append(s.Models, c)
 		// Prefer a matching CLI choice, then the actual ID from get_settings.
 		if m.Value == selected || (selected == "" && s.Efforts == nil && (m.ResolvedModel == applied.Model || (applied.Model == "" && m.Value == "default"))) {
+			s.ContextWindow = m.ContextWindow
 			s.Efforts = m.SupportedEffortLevels
 			if s.Model == "" && selected != "" {
 				s.Model = m.ResolvedModel

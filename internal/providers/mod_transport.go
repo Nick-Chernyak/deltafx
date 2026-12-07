@@ -142,6 +142,19 @@ func (r modRoute) jsonRequest(ctx context.Context, path string, body object, des
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if body != nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge) {
+			var failure struct {
+				Error struct{ Code, Type, Message string }
+			}
+			if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&failure) == nil {
+				if err := codexContextError(failure.Error.Code); err != nil {
+					return err
+				}
+				if r.Protocol == "anthropic-messages" && failure.Error.Type == "invalid_request_error" && strings.HasPrefix(strings.ToLower(failure.Error.Message), "prompt is too long:") {
+					return &conversation.ContextLimitError{Message: "configured provider rejected the input length"}
+				}
+			}
+		}
 		return fmt.Errorf("configured provider returned HTTP %d", resp.StatusCode)
 	}
 	// Bound idle time during the body as well as total response size.
@@ -250,6 +263,7 @@ func (r modRoute) complete(ctx context.Context, req conversation.Request, chunk 
 		return conversation.Reply{}, err
 	}
 	reply, err := protocolReply(r.Protocol, raw)
+	reply.ContextWindow = m.ContextWindow
 	if reply.Model == "" {
 		reply.Model = model
 	}

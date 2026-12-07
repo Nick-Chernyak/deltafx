@@ -12,11 +12,13 @@ import (
 // ModelChoice keeps the selectable CLI value separate from the model ID
 // actually used on the wire. Claude aliases such as "opus" can change.
 type ModelChoice struct {
+	ContextWindow                int
 	Value, ID, Name, Description string
 	Efforts                      []string
 	DefaultEffort                string
 }
 type Selection struct {
+	ContextWindow int
 	Models        []ModelChoice
 	Model, Effort string
 	Efforts       []string
@@ -33,7 +35,7 @@ func codexSelection(list []modelInfo, selected string) (Selection, error) {
 		if m.Hidden || id == "" {
 			continue
 		}
-		c := ModelChoice{Value: id, ID: id, Name: id, Description: m.Description}
+		c := ModelChoice{Value: id, ID: id, Name: id, Description: m.Description, ContextWindow: m.ContextWindow}
 		for _, e := range m.SupportedReasoningEfforts {
 			// "ultra" is a CLI orchestration mode, outside the Responses
 			// API's reasoning.effort values.
@@ -61,6 +63,7 @@ func codexSelection(list []modelInfo, selected string) (Selection, error) {
 		current = defaultChoice
 	}
 	s.Model, s.Effort, s.Efforts = current.ID, current.DefaultEffort, current.Efforts
+	s.ContextWindow = current.ContextWindow
 	return s, nil
 }
 

@@ -24,19 +24,39 @@ type ToolReview struct {
 	Status string          `json:"status"`
 	Text   string          `json:"text,omitempty"`
 }
+
+// ProviderReplay holds the non-display state needed to continue a stateless
+// Responses conversation. Text and call arguments live once in Message.
+type ProviderReplay struct {
+	Provider string       `json:"provider"`
+	Model    string       `json:"model"`
+	Prefix   string       `json:"prefix"`
+	Parts    []ReplayPart `json:"parts"`
+}
+
+type ReplayPart struct {
+	Type             string `json:"type"`
+	ID               string `json:"id,omitempty"`
+	EncryptedContent string `json:"encrypted_content,omitempty"`
+	Phase            string `json:"phase,omitempty"`
+	TextBytes        int    `json:"text_bytes,omitempty"`
+}
+
 type Message struct {
-	Review      *ToolReview `json:"review,omitempty"`
-	ModelText   *string     `json:"modelText,omitempty"`
-	SavedOutput string      `json:"savedOutput,omitempty"`
-	Recovery    bool        `json:"recovery,omitempty"`
-	Steering    bool        `json:"steering,omitempty"`
-	Outcome     string      `json:"outcome,omitempty"`
-	Role        string      `json:"role"`
-	Text        string      `json:"text,omitempty"`
-	Images      []Image     `json:"images,omitempty"`
-	Calls       []Call      `json:"calls,omitempty"`
-	CallID      string      `json:"callId,omitempty"`
-	Name        string      `json:"name,omitempty"`
+	ScopedRules    []ScopedRule    `json:"scopedRules,omitempty"`
+	ProviderReplay *ProviderReplay `json:"providerReplay,omitempty"`
+	Review         *ToolReview     `json:"review,omitempty"`
+	ModelText      *string         `json:"modelText,omitempty"`
+	SavedOutput    string          `json:"savedOutput,omitempty"`
+	Recovery       bool            `json:"recovery,omitempty"`
+	Steering       bool            `json:"steering,omitempty"`
+	Outcome        string          `json:"outcome,omitempty"`
+	Role           string          `json:"role"`
+	Text           string          `json:"text,omitempty"`
+	Images         []Image         `json:"images,omitempty"`
+	Calls          []Call          `json:"calls,omitempty"`
+	CallID         string          `json:"callId,omitempty"`
+	Name           string          `json:"name,omitempty"`
 }
 
 func (m Message) StartsTurn() bool {
@@ -49,7 +69,9 @@ type Request struct {
 	Tools                           []Tool
 }
 type Reply struct {
-	Model, Effort string
-	Text          string
-	Calls         []Call
+	ProviderReplay             *ProviderReplay
+	InputTokens, ContextWindow int
+	Model, Effort              string
+	Text                       string
+	Calls                      []Call
 }

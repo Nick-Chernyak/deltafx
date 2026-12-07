@@ -29,10 +29,10 @@ type toolboxRequest struct {
 // Resolve a toolbox call before checking permissions so that dispatch, approval
 // labels, read-only mode and file undo all see the same effective operation.
 func (c *Client) performTool(ctx context.Context, outer conversation.Call, known map[string]bool, tools []conversation.Tool) (output toolOutput, runErr error) {
-	return c.performToolWithSteering(ctx, outer, known, tools, nil)
+	return c.performToolWithSteering(ctx, outer, known, tools, nil, nil)
 }
 
-func (c *Client) performToolWithSteering(ctx context.Context, outer conversation.Call, known map[string]bool, tools []conversation.Tool, queue *SteeringQueue) (output toolOutput, runErr error) {
+func (c *Client) performToolWithSteering(ctx context.Context, outer conversation.Call, known map[string]bool, tools []conversation.Tool, queue *SteeringQueue, scopes *scopedBatch) (output toolOutput, runErr error) {
 	if _, pending := queue.peek(); pending {
 		return toolOutput{}, errSteered
 	}
@@ -119,7 +119,11 @@ func (c *Client) performToolWithSteering(ctx context.Context, outer conversation
 		}
 	}
 	preNote := hookNote("PreToolUse", call.Name, pre.Context)
-	defer c.afterTool(ctx, hookInput, preNote, &output, &runErr)
+	defer func() {
+		if !output.deferred {
+			c.afterTool(ctx, hookInput, preNote, &output, &runErr)
+		}
+	}()
 	dir, scoped, outside, err := readLocation(c.j.Workspace, call)
 	if err != nil {
 		return toolOutput{}, err
@@ -127,11 +131,24 @@ func (c *Client) performToolWithSteering(ctx context.Context, outer conversation
 	if outside && (!c.interactive || c.j.ParentID != "") {
 		return toolOutput{}, errors.New("external paths require interactive review in the parent chat")
 	}
+	if !outside && scopes != nil {
+		hold, err := scopes.visit(ctx, c, scoped)
+		if err != nil {
+			return toolOutput{}, err
+		}
+		if hold {
+			return toolOutput{deferred: true, text: scopedCallDeferred}, nil
+		}
+	}
 	if needsReview(call.Name) || outside || pre.Decision == hooks.Ask {
 		mandatory := outside || call.Name == "web_search" || strings.HasPrefix(call.Name, "mcp__")
 		admission := callAdmission{outside: outside, schema: c.lookupTool(tools, call.Name), rewritten: pre.Input}
 		initialMode := c.workerAccess()
-		defer func() { output.review = admission.review }()
+		defer func() {
+			if !output.deferred {
+				output.review = admission.review
+			}
+		}()
 		reviewCtx, endReview := queue.interruptible(ctx)
 		err := c.approveTool(reviewCtx, call, pre.Decision, mandatory, &admission)
 		if endReview() && ctx.Err() == nil {
@@ -145,6 +162,16 @@ func (c *Client) performToolWithSteering(ctx context.Context, outer conversation
 		}
 		if admission.file != nil {
 			ctx = context.WithValue(ctx, fileGrantKey{}, admission.file)
+		}
+		// A symlink or rule can change during an interactive approval.
+		if !outside && scopes != nil {
+			hold, err := scopes.visit(ctx, c, scoped)
+			if err != nil {
+				return toolOutput{}, err
+			}
+			if hold {
+				return toolOutput{deferred: true, text: scopedCallDeferred}, nil
+			}
 		}
 	}
 	if ctx.Err() != nil {

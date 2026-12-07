@@ -393,9 +393,6 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 	if err != nil {
 		return err
 	}
-	if err := c.prepareContext(ctx); err != nil {
-		return fmt.Errorf("prepare conversation context: %w", err)
-	}
 	c.emit(Event{Kind: "phase", Text: "Loading workspace instructions and skills"})
 	skillText, err := c.promptSkills(skillInputs)
 	if err != nil {
@@ -448,6 +445,10 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 	continuations := 0
 	silentSteps := 0
 	nudged := false
+	window, output := providers.ContextLimits(c.j.Provider, c.j.Model)
+	budget := stepBudget{window: window, output: output}
+	var rejected *rejectedInput
+	retriedOverflow, continuedCut := false, false
 	for step := 0; step < 40; {
 		if err := c.collectMonitorReports(); err != nil {
 			return err
@@ -469,10 +470,8 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		holdOutput := c.hasUnreportedWorkers()
 		msgID := fmt.Sprint(len(c.j.Messages))
 		var streamed strings.Builder
-		system := c.workerPrompt(systemPrompt) + runtimeContext(c.j.Workspace, c.j.Mode) + instructions + "\n" + skillText
+		system := c.workerPrompt(systemPrompt) + runtimeContext(c.j.Workspace, c.j.Mode) + scopedGuidance + instructions + "\n" + skillText
 		system = joinHookNotes(system, c.hookState.startContext)
-		c.observeHook(ctx, "PreModelRequest", map[string]any{"provider": c.j.Provider, "model": c.j.Model, "message_count": len(c.j.modelHistory())})
-		c.emit(Event{Kind: "phase", Text: "Waiting for model"})
 		requestCtx, endRequest := queue.interruptible(ctx)
 		if requestCtx.Err() != nil {
 			endRequest()
@@ -481,8 +480,38 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 			}
 			continue
 		}
+		req := conversation.Request{Provider: c.j.Provider, Model: c.j.Model, Effort: c.j.Effort, System: system, Tools: tools, Messages: c.j.modelHistory()}
+		req, err = c.prepareStep(requestCtx, req, &budget, rejected, known)
+		tools = req.Tools
+		if err != nil || requestCtx.Err() != nil {
+			if endRequest() && ctx.Err() == nil {
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("prepare conversation context: %w", err)
+			}
+			return ctx.Err()
+		}
+		size := estimateRequest(req)
+		if rejected != nil {
+			if size.tokens() >= rejected.size.tokens() && size.imageBytes >= rejected.size.imageBytes {
+				if endRequest() && ctx.Err() == nil {
+					continue
+				}
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				failure := fmt.Errorf("could not reduce this request while preserving the active task: %w", rejected.cause)
+				c.observeHook(ctx, "StopFailure", map[string]any{"error": failure.Error(), "status": nil})
+				return failure
+			}
+			rejected = nil
+			retriedOverflow = true
+		}
+		c.observeHook(requestCtx, "PreModelRequest", map[string]any{"provider": c.j.Provider, "model": c.j.Model, "message_count": len(req.Messages)})
+		c.emit(Event{Kind: "phase", Text: "Waiting for model"})
 		step++
-		reply, err := c.complete(requestCtx, conversation.Request{Provider: c.j.Provider, Model: c.j.Model, Effort: c.j.Effort, System: system, Tools: tools, Messages: c.j.modelHistory()}, func(delta string) {
+		reply, err := c.complete(requestCtx, req, func(delta string) {
 			streamed.WriteString(delta)
 			if !holdOutput {
 				c.emit(Event{Kind: "text", MessageID: msgID, Text: delta})
@@ -496,7 +525,11 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 				outcome = "steered"
 			}
 		}
-		c.observeHook(ctx, "PostModelRequest", map[string]any{"provider": c.j.Provider, "model": reply.Model, "success": err == nil, "outcome": outcome, "input_tokens": nil, "output_tokens": nil})
+		var inputTokens any
+		if reply.InputTokens > 0 {
+			inputTokens = reply.InputTokens
+		}
+		c.observeHook(ctx, "PostModelRequest", map[string]any{"provider": c.j.Provider, "model": reply.Model, "success": err == nil, "outcome": outcome, "input_tokens": inputTokens, "output_tokens": nil})
 		if err != nil {
 			if outcome == "steered" {
 				if streamed.Len() > 0 && !holdOutput {
@@ -507,13 +540,35 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 				nudged, silentSteps = false, 0
 				continue
 			}
-			if ctx.Err() == nil {
-				c.observeHook(ctx, "StopFailure", map[string]any{"error": err.Error(), "status": nil})
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
+			var overflow *conversation.ContextLimitError
+			var cut *conversation.IncompleteError
+			if !retriedOverflow && streamed.Len() == 0 && reply.Text == "" && len(reply.Calls) == 0 && errors.As(err, &overflow) {
+				rejected = &rejectedInput{cause: overflow, size: size}
+				c.emit(Event{Kind: "notice", Text: "The model's context is full. Repacking the request…"})
+				continue
+			}
+			if errors.As(err, &cut) && cut.Reason == "max_output_tokens" {
+				if e := c.noteOutputCut(reply, streamed.String(), msgID, holdOutput, !continuedCut); e != nil {
+					return e
+				}
+				if !continuedCut {
+					continuedCut = true
+					continue
+				}
+			}
+			c.observeHook(ctx, "StopFailure", map[string]any{"error": err.Error(), "status": nil})
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		continuedCut = false
+		budget.lastUsage, budget.lastEstimate = reply.InputTokens, size.tokens()
+		if reply.ContextWindow > 0 {
+			budget.window = reply.ContextWindow
 		}
 		if reply.Text == "" {
 			reply.Text = streamed.String()
@@ -569,12 +624,10 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 				continue
 			}
 		}
-		if err := c.add(conversation.Message{Role: "assistant", Text: reply.Text, Calls: reply.Calls}); err != nil {
+		if err := c.add(conversation.Message{Role: "assistant", Text: reply.Text, Calls: reply.Calls, ProviderReplay: reply.ProviderReplay}); err != nil {
 			return err
 		}
-		if reply.Text != "" && (streamed.Len() == 0 || holdOutput) {
-			c.emit(Event{Kind: "text", Text: reply.Text, MessageID: msgID})
-		}
+		c.finishText(msgID, reply.Text, streamed.String(), holdOutput)
 		if len(reply.Calls) == 0 {
 			if _, pending := queue.peek(); pending {
 				continue
@@ -600,19 +653,23 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		}
 		stopReason := ""
 		var hookCalls []map[string]any
-		for _, call := range reply.Calls {
+		scopes := newScopedBatch(&c.j)
+		for i, call := range reply.Calls {
 			hookCalls = append(hookCalls, map[string]any{"tool_name": call.Name, "tool_use_id": call.ID, "tool_input": call.Arguments})
 			c.emit(toolStarted(call))
 			var output toolOutput
 			var toolErr error
 			if stopReason == "" {
-				output, toolErr = c.performToolWithSteering(ctx, call, known, tools, queue)
+				output, toolErr = c.performToolWithSteering(ctx, call, known, tools, queue, scopes)
 				stopReason = output.stop
 			} else {
 				toolErr = fmt.Errorf("hook stopped the turn: %s", stopReason)
 			}
 			result := output.text
 			status := "finished"
+			if output.deferred {
+				status = "deferred"
+			}
 			if toolErr != nil {
 				status = "failed"
 				if errors.Is(toolErr, errSteered) {
@@ -625,7 +682,11 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 				saved = clampText(result, 256<<10)
 				result = clampText(result, 48<<10) + fmt.Sprintf("\n[read_tool_result handle T%d]", len(c.j.Messages)+1)
 			}
-			if err := c.add(conversation.Message{Role: "tool", Name: call.Name, CallID: call.ID, Outcome: status, Review: output.review, Text: result, SavedOutput: saved, Images: output.images}); err != nil {
+			msg := conversation.Message{Role: "tool", Name: call.Name, CallID: call.ID, Outcome: status, Review: output.review, Text: result, SavedOutput: saved, Images: output.images}
+			if i == len(reply.Calls)-1 {
+				msg.ScopedRules = scopes.resultNotes()
+			}
+			if err := c.add(msg); err != nil {
 				return err
 			}
 			c.emit(Event{Kind: "tool", ToolID: call.ID, Text: result, Status: status})
@@ -649,6 +710,25 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 	}
 	return errors.New("stopped after 40 model steps; inspect the chat before continuing")
 }
+
+// A terminal response can supply message boundaries or text missed by deltas.
+// Keep the visible reply identical to the one committed to the journal.
+func (c *Client) finishText(id, final, streamed string, held bool) {
+	if held {
+		streamed = ""
+	}
+	if final == "" || final == streamed {
+		return
+	}
+	ev := Event{Kind: "text", MessageID: id}
+	if suffix, ok := strings.CutPrefix(final, streamed); ok {
+		ev.Text = suffix
+	} else {
+		ev.Text, ev.Status = final, "replace"
+	}
+	c.emit(ev)
+}
+
 func (c *Client) Rename(title string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

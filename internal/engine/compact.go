@@ -14,8 +14,9 @@ import (
 // Through is the number of original journal records covered by Notes.
 // The journal retains the originals for history, forks and later inspection.
 type checkpoint struct {
-	Through int    `json:"through"`
-	Notes   string `json:"notes"`
+	Through    int    `json:"through"`
+	Notes      string `json:"notes"`
+	WithinTurn bool   `json:"withinTurn,omitempty"`
 }
 
 func (j *journal) savedCheckpoint() checkpoint {
@@ -24,19 +25,25 @@ func (j *journal) savedCheckpoint() checkpoint {
 		return checkpoint{}
 	}
 	if cp.Through < len(j.Messages) && !j.Messages[cp.Through].StartsTurn() {
-		return checkpoint{}
+		if !cp.WithinTurn || j.Messages[cp.Through].Role != "assistant" {
+			return checkpoint{}
+		}
 	}
 	return *cp
 }
 
 func modelFacingHistory(history []conversation.Message) []conversation.Message {
 	for i, m := range history {
-		if m.ModelText != nil || m.Steering {
+		if m.ModelText != nil || m.Steering || hasCarriedScope(m) {
 			result := append([]conversation.Message(nil), history...)
 			for k := i; k < len(result); k++ {
 				if result[k].ModelText != nil {
 					result[k].Text = *result[k].ModelText
 					result[k].ModelText = nil
+				}
+				if hasCarriedScope(result[k]) {
+					result[k].Text = carriedScopeText(result[k])
+					result[k].ScopedRules = nil
 				}
 				if result[k].Steering {
 					// FX's execution_memory.steeringMessage. Keep the saved and displayed text verbatim.
@@ -52,11 +59,41 @@ func modelFacingHistory(history []conversation.Message) []conversation.Message {
 func (j *journal) modelHistory() []conversation.Message {
 	cp := j.savedCheckpoint()
 	if cp.Through == 0 {
-		return modelFacingHistory(j.Messages)
+		return j.historyFrom(0)
 	}
 	messages := make([]conversation.Message, 1, 1+len(j.Messages)-cp.Through)
-	messages[0] = conversation.Message{Role: "user", Text: "Historical context summarized from earlier turns by Δf. Use read_tool_result with search to find the original records.\n" + cp.Notes}
-	return append(messages, modelFacingHistory(j.Messages[cp.Through:])...)
+	messages[0] = conversation.Message{Role: "user", Text: "Historical context summarized by Δf. Use read_tool_result with search to find the original records.\n" + cp.Notes}
+	if cp.WithinTurn {
+		// The summary can be lossy. Keep the actual task, attachments and every
+		// user correction from the split turn exactly as the model received them.
+		turn := lastUserTurn(j.Messages[:cp.Through])
+		for _, m := range modelFacingHistory(j.Messages[turn:cp.Through]) {
+			if m.StartsTurn() || m.Steering {
+				messages = append(messages, m)
+			}
+		}
+	}
+	return append(messages, j.historyFrom(cp.Through)...)
+}
+
+// An explicit overflow may force a fresh reasoning chain even though the
+// visible transcript fits. Preserve message phases and complete tool pairs.
+// Newly acquired replay after the saved boundary can be used normally.
+func (j *journal) historyFrom(start int) []conversation.Message {
+	messages := modelFacingHistory(j.Messages[start:])
+	end := min(len(j.Messages), j.ReplayOmittedThrough) - start
+	if end <= 0 {
+		return messages
+	}
+	messages = append([]conversation.Message(nil), messages...)
+	for i := range end {
+		if p := messages[i].ProviderReplay; p != nil {
+			r := *p
+			r.Prefix = "" // the transport skips encrypted items when their prefix does not match
+			messages[i].ProviderReplay = &r
+		}
+	}
+	return messages
 }
 
 // Keep up to four recent turns, as in FX. Cut only immediately before a user
@@ -92,10 +129,14 @@ const summaryPrompt = "You write compaction notes on an AI coding assistant's wo
 // Long tool output is already available in the user's full transcript. Keep
 // both ends here because diagnostics and test results often end with a verdict.
 func summaryExcerpt(s string) string {
-	const half = 8 << 10
-	if len(s) <= 2*half {
+	return boundedExcerpt(s, 16<<10)
+}
+
+func boundedExcerpt(s string, limit int) string {
+	if len(s) <= limit {
 		return s
 	}
+	half := limit / 2
 	left, right := half, len(s)-half
 	for left > 0 && !utf8.RuneStart(s[left]) {
 		left--
@@ -103,7 +144,7 @@ func summaryExcerpt(s string) string {
 	for right < len(s) && !utf8.RuneStart(s[right]) {
 		right++
 	}
-	return s[:left] + "\n[… middle omitted from summary input …]\n" + s[right:]
+	return s[:left] + "\n[… middle omitted …]\n" + s[right:]
 }
 
 func (c *Client) Compact(parent context.Context, focus string) (string, error) {
@@ -115,40 +156,15 @@ func (c *Client) Compact(parent context.Context, focus string) (string, error) {
 	return c.compactContext(ctx, focus, "manual")
 }
 
-// Summarize between user turns. A tool call and its pending result must stay
-// together, even when a single turn produces a large amount of output.
-func (c *Client) prepareContext(ctx context.Context) error {
-	cp := c.j.savedCheckpoint()
-	const textLimit = 256 << 10
-	const imageLimit = 16 << 20
-	textBytes, imageBytes := len(cp.Notes), 0
-	for _, m := range c.j.Messages[cp.Through:] {
-		textBytes += len(m.Text)
-		for _, t := range m.Calls {
-			textBytes += len(t.Arguments)
-		}
-		for _, im := range m.Images {
-			imageBytes += len(im.Data)
-		}
-		if textBytes < textLimit && imageBytes < imageLimit {
-			continue
-		}
-		if retainedStart(c.j.Messages) <= cp.Through {
-			return nil
-		}
-		c.emit(Event{Kind: "notice", Text: "Summarizing earlier turns for the next request…"})
-		_, err := c.compactContext(ctx, "", "auto")
-		return err
-	}
-	return nil
+func (c *Client) compactContext(ctx context.Context, focus, trigger string) (string, error) {
+	return c.compactBefore(ctx, retainedStart(c.j.Messages), focus, trigger, 64<<10)
 }
 
-func (c *Client) compactContext(ctx context.Context, focus, trigger string) (string, error) {
+func (c *Client) compactBefore(ctx context.Context, cut int, focus, trigger string, batchBytes int) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	prev := c.j.savedCheckpoint()
-	cut := retainedStart(c.j.Messages)
 	if cut <= prev.Through {
 		return "No older turns to compact. The recent conversation fits in context.", nil
 	}
@@ -167,6 +183,9 @@ func (c *Client) compactContext(ctx context.Context, focus, trigger string) (str
 
 	notes := prev.Notes
 	for i := prev.Through; i < cut; {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		// Each request holds a bounded slice of the transcript and its images.
 		// Fold batches into the previous notes to handle journals larger than
 		// the provider's context window.
@@ -185,17 +204,18 @@ func (c *Client) compactContext(ctx context.Context, focus, trigger string) (str
 			m.Images = nil
 			m.SavedOutput = ""
 			m.Review = nil
+			m.ProviderReplay = nil
 			m.Text = summaryExcerpt(m.Text)
 			record, err := json.Marshal(m)
 			if err != nil {
 				return "", err
 			}
-			text := fmt.Sprintf("Historical record %d:\n%s", i+1, summaryExcerpt(string(record)))
+			text := fmt.Sprintf("Historical record %d:\n%s", i+1, boundedExcerpt(string(record), batchBytes/2))
 			encoded := 0
 			for _, image := range images {
 				encoded += len(image.Data)
 			}
-			if textBytes > 0 && (textBytes+len(text) > 64<<10 || imageBytes+encoded > 8<<20) {
+			if textBytes > 0 && (textBytes+len(text) > batchBytes || imageBytes+encoded > 8<<20) {
 				break
 			}
 			batch = append(batch, conversation.Message{Role: "user", Text: text, Images: images})
@@ -220,7 +240,7 @@ func (c *Client) compactContext(ctx context.Context, focus, trigger string) (str
 		return "", err
 	}
 	next := c.j
-	next.Checkpoint = &checkpoint{Through: cut, Notes: notes}
+	next.Checkpoint = &checkpoint{Through: cut, Notes: notes, WithinTurn: cut < len(next.Messages) && !next.Messages[cut].StartsTurn()}
 	if err := saveJournal(&next); err != nil {
 		return "", err
 	}

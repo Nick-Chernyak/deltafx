@@ -195,7 +195,7 @@ func (e *endpoint) connect(ctx context.Context, s scope, decl entry) error {
 	if err != nil {
 		return err
 	}
-	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.5"}, nil)
+	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.6"}, nil)
 	session, err := client.Connect(ctx, t, nil)
 	if err != nil {
 		return err

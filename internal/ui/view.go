@@ -47,6 +47,9 @@ func (e *entry) rows(width int, expanded bool) []string {
 			style = mint
 		case "completed", "finished":
 			mark = "✓"
+		case "deferred":
+			mark = "↺"
+			title += " · waiting for project rules"
 		case "failed", "cancelled":
 			mark = "!"
 			style = alert

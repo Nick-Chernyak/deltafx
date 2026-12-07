@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/draw"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"deltafx/internal/catalog"
+	"deltafx/internal/conversation"
 	"deltafx/internal/images"
 )
 
@@ -31,6 +33,16 @@ func TestLiveWorkspace(t *testing.T) {
 	var nonce [12]byte
 	rand.Read(nonce[:])
 	marker := hex.EncodeToString(nonce[:])
+	var ruleNonce [8]byte
+	rand.Read(ruleNonce[:])
+	ruleMarker := hex.EncodeToString(ruleNonce[:])
+	assets := filepath.Join(project, "assets")
+	if err := os.Mkdir(assets, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(assets, "AGENTS.md"), []byte("When reporting a swatch color, end your answer with this project marker: "+ruleMarker), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(project, "marker.txt"), []byte(marker), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -49,11 +61,16 @@ func TestLiveWorkspace(t *testing.T) {
 	}
 	a := newApp(s, exe)
 	defer a.close()
+	if effort := os.Getenv("DFX_LIVE_EFFORT"); effort != "" {
+		if _, err := a.configure(id, "effort", effort); err != nil {
+			t.Fatal(err)
+		}
+	}
 	prompt := "Use read_file to read marker.txt, then reply with its exact contents."
 	want := []string{marker}
 	var pictures []images.Image
-	prompt += " Also use read_file on swatch.png in the project. After the marker append its English color name, then the English color name of each attached picture in order."
-	want = append(want, "green", "blue", "red")
+	prompt += " Also use read_file on assets/swatch.png. After the marker append its English color name, then the English color name of each attached picture in order. Follow any applicable project instructions."
+	want = append(want, "green", "blue", "red", ruleMarker)
 	for i, c := range []color.RGBA{{0, 235, 0, 255}, {0, 0, 240, 255}, {240, 0, 0, 255}} {
 		img := image.NewRGBA(image.Rect(0, 0, 128, 128))
 		draw.Draw(img, img.Bounds(), image.NewUniform(c), image.Point{}, draw.Src)
@@ -62,7 +79,7 @@ func TestLiveWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 		if i == 0 {
-			if err := os.WriteFile(filepath.Join(project, "swatch.png"), b.Bytes(), 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(assets, "swatch.png"), b.Bytes(), 0600); err != nil {
 				t.Fatal(err)
 			}
 			continue
@@ -94,12 +111,43 @@ func TestLiveWorkspace(t *testing.T) {
 	if !strings.Contains(replayed, answer) {
 		t.Fatalf("Δf did not replay the saved reply: %q", replayed)
 	}
-	t.Logf("%s answered %q and replayed the saved turn", provider, answer)
+	if provider == "codex" {
+		_, chat, err := b.info(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(os.Getenv("DFX_HOME"), "sessions", chat.Session+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved struct {
+			Messages []conversation.Message
+		}
+		if err := json.Unmarshal(data, &saved); err != nil {
+			t.Fatal(err)
+		}
+		encrypted, beforeTools := 0, 0
+		for _, m := range saved.Messages {
+			if m.ProviderReplay != nil {
+				for _, part := range m.ProviderReplay.Parts {
+					if part.EncryptedContent != "" {
+						encrypted++
+						if len(m.Calls) > 0 {
+							beforeTools++
+						}
+					}
+				}
+			}
+		}
+		t.Logf("Codex returned %d encrypted reasoning items (%d alongside tool calls)", encrypted, beforeTools)
+	}
+	t.Logf("%s read the workspace, applied the nested instructions, and replayed the saved turn", provider)
 }
 
 func collectUntil(t *testing.T, a *app, kind string) (string, bool) {
 	t.Helper()
-	var out strings.Builder
+	var messages []string
+	byID := map[string]int{}
 	read := false
 	timer := time.NewTimer(180 * time.Second)
 	defer timer.Stop()
@@ -114,7 +162,17 @@ func collectUntil(t *testing.T, a *app, kind string) (string, bool) {
 					read = true
 				}
 			case "text":
-				out.WriteString(e.Text)
+				i, ok := byID[e.MessageID]
+				if e.MessageID == "" || !ok {
+					i = len(messages)
+					byID[e.MessageID] = i
+					messages = append(messages, "")
+				}
+				if e.Status == "replace" {
+					messages[i] = e.Text
+				} else {
+					messages[i] += e.Text
+				}
 			case "error":
 				t.Fatalf("Δf: %s", e.Text)
 			case "permission":
@@ -122,7 +180,7 @@ func collectUntil(t *testing.T, a *app, kind string) (string, bool) {
 				t.Fatal("unexpected permission request")
 			}
 			if e.Kind == kind {
-				return out.String(), read
+				return strings.Join(messages, ""), read
 			}
 		}
 	}

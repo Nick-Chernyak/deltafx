@@ -126,13 +126,23 @@ func protocolBody(protocol string, req conversation.Request) (object, string, er
 func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, error) {
 	var data struct {
 		Model, Status string
-		Output        []responseItem
-		Content       []struct {
+		StopReason    string                  `json:"stop_reason"`
+		Incomplete    struct{ Reason string } `json:"incomplete_details"`
+		Error         struct{ Code string }
+		Usage         struct {
+			Input   int `json:"input_tokens"`
+			Prompt  int `json:"prompt_tokens"`
+			Read    int `json:"cache_read_input_tokens"`
+			Created int `json:"cache_creation_input_tokens"`
+		}
+		Output  []responseItem
+		Content []struct {
 			Type, Text, ID, Name string
 			Input                json.RawMessage
 		}
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content json.RawMessage
 				Refusal string
 				Calls   []struct {
@@ -147,9 +157,35 @@ func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, er
 		return reply, err
 	}
 	reply.Model = data.Model
+	// A parseable JSON object in a cut response is still an unconfirmed
+	// call. Only public text may continue on the next step.
+	reason := ""
+	switch {
+	case protocol == "openai-responses" && data.Status == "incomplete":
+		reason = data.Incomplete.Reason
+		if reason != "max_output_tokens" && reason != "content_filter" {
+			reason = "unknown"
+		}
+	case protocol == "openai-responses" && data.Status == "failed":
+		if err := codexContextError(data.Error.Code); err != nil {
+			return reply, err
+		}
+	case protocol == "anthropic-messages" && data.StopReason == "max_tokens":
+		reason = "max_output_tokens"
+	case protocol == "openai-chat-completions" && len(data.Choices) > 0:
+		switch data.Choices[0].FinishReason {
+		case "length":
+			reason = "max_output_tokens"
+		case "content_filter":
+			reason = "content_filter"
+		}
+	}
 	var text strings.Builder
 	seen := map[string]bool{}
 	add := func(id, name string, args json.RawMessage) error {
+		if reason != "" {
+			return nil
+		}
 		var fields map[string]json.RawMessage
 		if name == "" || id == "" || seen[id] || json.Unmarshal(args, &fields) != nil || fields == nil {
 			return errors.New("provider returned an invalid tool call")
@@ -160,7 +196,8 @@ func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, er
 	}
 	switch protocol {
 	case "openai-responses":
-		if data.Status != "" && data.Status != "completed" {
+		reply.InputTokens = data.Usage.Input
+		if reason == "" && data.Status != "" && data.Status != "completed" {
 			return reply, fmt.Errorf("provider response %s", data.Status)
 		}
 		for _, o := range data.Output {
@@ -181,6 +218,7 @@ func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, er
 			}
 		}
 	case "anthropic-messages":
+		reply.InputTokens = data.Usage.Input + data.Usage.Read + data.Usage.Created
 		for _, p := range data.Content {
 			switch p.Type {
 			case "text":
@@ -192,6 +230,7 @@ func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, er
 			}
 		}
 	case "openai-chat-completions":
+		reply.InputTokens = data.Usage.Prompt
 		if len(data.Choices) > 0 {
 			msg := data.Choices[0].Message
 			var s string
@@ -217,6 +256,9 @@ func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, er
 		}
 	}
 	reply.Text = text.String()
+	if reason != "" {
+		return reply, &conversation.IncompleteError{Reason: reason}
+	}
 	if reply.Text == "" && len(reply.Calls) == 0 {
 		return reply, errors.New("provider returned an empty reply")
 	}

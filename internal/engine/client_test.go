@@ -25,6 +25,23 @@ func testWorkspace(t *testing.T) string {
 	return t.TempDir()
 }
 
+func TestFinalTextReconcilesStream(t *testing.T) {
+	for _, tt := range []struct {
+		final, stream, want, status string
+	}{
+		{"reading\n\ndone", "reading", "\n\ndone", ""},
+		{"reading\n\ndone", "readingdone", "reading\n\ndone", "replace"},
+		{"done", "done", "", ""},
+	} {
+		var got Event
+		client := &Client{emit: func(e Event) { got = e }}
+		client.finishText("msg", tt.final, tt.stream, false)
+		if got.Text != tt.want || got.Status != tt.status || (tt.want != "" && got.MessageID != "msg") {
+			t.Fatalf("reconciling %q with %q: %#v", tt.final, tt.stream, got)
+		}
+	}
+}
+
 func openTestChat(t *testing.T, workspace, id string, emit func(Event)) *Client {
 	t.Helper()
 	c, err := Open(context.Background(), "codex", workspace, id, emit)

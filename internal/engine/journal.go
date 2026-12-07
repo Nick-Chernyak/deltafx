@@ -36,19 +36,20 @@ var ErrSessionMissing = errors.New("session not found")
 
 type journal struct {
 	Summary
-	WorkerProfile     *workerProfile         `json:"workerProfile,omitempty"`
-	AgentMail         []string               `json:"agentMail,omitempty"`
-	AgentInstructions string                 `json:"agentInstructions,omitempty"`
-	AgentName         string                 `json:"agentName,omitempty"`
-	AgentStatus       string                 `json:"agentStatus,omitempty"`
-	AgentResult       string                 `json:"agentResult,omitempty"`
-	AgentCallID       string                 `json:"agentCallId,omitempty"`
-	Children          map[string]string      `json:"children,omitempty"`
-	Version           int                    `json:"version"`
-	Mode              string                 `json:"mode,omitempty"`
-	Messages          []conversation.Message `json:"messages"`
-	Checkpoint        *checkpoint            `json:"checkpoint,omitempty"`
-	Changes           []fileChange           `json:"changes,omitempty"`
+	WorkerProfile        *workerProfile         `json:"workerProfile,omitempty"`
+	AgentMail            []string               `json:"agentMail,omitempty"`
+	AgentInstructions    string                 `json:"agentInstructions,omitempty"`
+	AgentName            string                 `json:"agentName,omitempty"`
+	AgentStatus          string                 `json:"agentStatus,omitempty"`
+	AgentResult          string                 `json:"agentResult,omitempty"`
+	AgentCallID          string                 `json:"agentCallId,omitempty"`
+	Children             map[string]string      `json:"children,omitempty"`
+	Version              int                    `json:"version"`
+	Mode                 string                 `json:"mode,omitempty"`
+	Messages             []conversation.Message `json:"messages"`
+	Checkpoint           *checkpoint            `json:"checkpoint,omitempty"`
+	ReplayOmittedThrough int                    `json:"replayOmittedThrough,omitempty"`
+	Changes              []fileChange           `json:"changes,omitempty"`
 }
 
 func ProfileDir() (string, error) { return profile.Dir() }

@@ -47,10 +47,11 @@ func imageFile(workspace string, args json.RawMessage) (*Image, error) {
 }
 
 type toolOutput struct {
-	review *conversation.ToolReview
-	stop   string
-	text   string
-	images []Image
+	deferred bool
+	review   *conversation.ToolReview
+	stop     string
+	text     string
+	images   []Image
 }
 
 func textOutput(text string, err error) (toolOutput, error) { return toolOutput{text: text}, err }
