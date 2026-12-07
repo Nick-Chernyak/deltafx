@@ -10,7 +10,11 @@ import (
 
 func TestQuestionChoicesFreeformTabSwitchAndCancel(t *testing.T) {
 	var got []string
-	m := testUI(Actions{Answer: func(id, req, value string) error {
+	var stopped string
+	m := testUI(Actions{CancelRequest: func(id, req string) error {
+		stopped = id + "/" + req
+		return nil
+	}, Answer: func(id, req, value string) error {
 		if id != "one" || req != "q" {
 			t.Fatalf("wrong chat or question %s %s", id, req)
 		}
@@ -46,8 +50,18 @@ func TestQuestionChoicesFreeformTabSwitchAndCancel(t *testing.T) {
 		t.Fatalf("answers %q", got)
 	}
 	m.record(ev)
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("keep this answer")})
 	press(tea.KeyEsc)
-	if len(got) != 2 || got[1] != "" || t1.question != nil {
+	if string(t1.question.input.text) != "keep this answer" || !strings.Contains(ansi.Strip(m.View()), "Esc again") {
+		t.Fatal("first Esc cleared the freeform answer")
+	}
+	press(tea.KeyEsc)
+	if len(t1.question.input.text) != 0 || stopped != "" || string(t1.draft.text) != "keep this" {
+		t.Fatal("double Esc should only clear the freeform answer")
+	}
+	press(tea.KeyEsc)
+	m.record(Event{ChatID: "one", Kind: "request-ended", RequestID: "q"})
+	if len(got) != 1 || stopped != "one/q" || t1.question != nil {
 		t.Fatal("cancel failed")
 	}
 }

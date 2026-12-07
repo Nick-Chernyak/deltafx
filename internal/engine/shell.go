@@ -26,14 +26,14 @@ type shellRequest struct {
 	Timeout                              *int   `json:"timeout_ms"`
 }
 
-func (c *Client) runShell(ctx context.Context, args json.RawMessage) (string, error) {
+func (c *Client) runShell(ctx context.Context, args json.RawMessage, queue *SteeringQueue) (string, error) {
 	var r shellRequest
 	if err := json.Unmarshal(args, &r); err != nil {
 		return "", err
 	}
-	return c.shellRequest(ctx, r)
+	return c.shellRequest(ctx, r, queue)
 }
-func (c *Client) shellRequest(ctx context.Context, r shellRequest) (string, error) {
+func (c *Client) shellRequest(ctx context.Context, r shellRequest, queue *SteeringQueue) (string, error) {
 	if r.Action == "" {
 		r.Action = "run"
 	}
@@ -51,6 +51,12 @@ func (c *Client) shellRequest(ctx context.Context, r shellRequest) (string, erro
 		return "", errors.New("yield_time_ms must be from 0 to 300000")
 	}
 	yield := time.Duration(delay) * time.Millisecond
+	var earlyYield <-chan struct{}
+	if queue != nil && yield > 0 && (r.Action == "run" || r.Action == "interact") {
+		wait, endWait := queue.interruptible(ctx)
+		defer endWait()
+		earlyYield = wait.Done()
+	}
 	var res terminal.Result
 	var err error
 	switch r.Action {
@@ -82,9 +88,9 @@ func (c *Client) shellRequest(ctx context.Context, r shellRequest) (string, erro
 			}
 			timeout = time.Duration(*r.Timeout) * time.Millisecond
 		}
-		res, err = c.terminals.Run(ctx, dir, r.Command, r.TTY, r.Profile == "user", yield, timeout)
+		res, err = c.terminals.Run(ctx, dir, r.Command, r.TTY, r.Profile == "user", yield, timeout, earlyYield)
 	case "interact":
-		res, err = c.terminals.Interact(ctx, r.SessionID, r.Chars, yield)
+		res, err = c.terminals.Interact(ctx, r.SessionID, r.Chars, yield, earlyYield)
 	case "stop":
 		res, err = c.terminals.Stop(ctx, r.SessionID)
 	default:
@@ -98,6 +104,12 @@ func (c *Client) shellRequest(ctx context.Context, r shellRequest) (string, erro
 		state = "finished"
 	}
 	out := fmt.Sprintf("%s · %s", res.ID, state)
+	if res.Yielded {
+		if r.Action == "run" {
+			queue.detachedShells = append(queue.detachedShells, res.ID)
+		}
+		out += "\nA user update arrived. The command is still running. Use interact with this session ID to read its output, or stop to end it."
+	}
 	if res.Output != "" {
 		out += "\n" + res.Output
 	}
@@ -148,5 +160,5 @@ func (c *Client) Shell(ctx context.Context, arg string) (string, error) {
 	default:
 		return "", errors.New(usage)
 	}
-	return c.shellRequest(ctx, r)
+	return c.shellRequest(ctx, r, nil)
 }

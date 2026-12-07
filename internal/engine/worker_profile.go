@@ -65,7 +65,21 @@ func (p *workerProfile) allowsServer(server string) bool {
 	return false
 }
 
+// Check the catalog's actual server name. A provider-compatible tool alias
+// may have normalized punctuation or a shortened prefix.
+func (p *workerProfile) allowsMCP(server, name string) bool {
+	if p == nil {
+		return true
+	}
+	return p.Parent.allowsMCP(server, name) && accepts(p.Servers, server) &&
+		!slices.Contains(p.Tools, "!"+name) && (accepts(p.Tools, name) || p.allows("mcp_select_tool"))
+}
+
 func (p *workerProfile) allows(name string) bool {
+	if strings.HasPrefix(name, "mcp__") {
+		server, _, ok := strings.Cut(strings.TrimPrefix(name, "mcp__"), "__")
+		return ok && p.allowsMCP(server, name)
+	}
 	if p != nil && !p.Parent.allows(name) {
 		return false
 	}
@@ -79,10 +93,6 @@ func (p *workerProfile) allows(name string) bool {
 	}
 	if p == nil {
 		return true
-	}
-	if strings.HasPrefix(name, "mcp__") {
-		server, _, ok := strings.Cut(strings.TrimPrefix(name, "mcp__"), "__")
-		return ok && accepts(p.Servers, server) && !slices.Contains(p.Tools, "!"+name) && (accepts(p.Tools, name) || p.allows("mcp_select_tool"))
 	}
 	if name == "toolbox" && !slices.Contains(p.Tools, "!toolbox") {
 		for _, hidden := range []string{"skill", "capability_search", "mcp_select_tool", "vision", "read_tool_result", "install_skill"} {

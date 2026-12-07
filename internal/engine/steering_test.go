@@ -16,6 +16,25 @@ import (
 	"deltafx/internal/hooks"
 )
 
+func TestCancelDisplayedRequestStopsItsOwner(t *testing.T) {
+	root, stop := context.WithCancel(t.Context())
+	defer stop()
+	worker, stopWorker := context.WithCancel(root)
+	defer stopWorker()
+	child := &Client{question: &pendingQuestion{id: "q"}}
+	parent := &Client{askID: "a", decision: make(chan string, 1)}
+	parent.children.workers = map[string]*childWorker{"writer": {client: child, cancel: stopWorker}}
+	if err := parent.CancelRequest("writer/old", stop); err == nil || worker.Err() != nil {
+		t.Fatal("stale worker request stopped work")
+	}
+	if err := parent.CancelRequest("writer/q", stop); err != nil || worker.Err() == nil || root.Err() != nil {
+		t.Fatal("worker question should stop just the worker", err)
+	}
+	if err := parent.CancelRequest("a", stop); err != nil || root.Err() == nil {
+		t.Fatal("parent approval should stop its turn", err)
+	}
+}
+
 func TestSteeringInterruptsStreamingAndReplaysOnce(t *testing.T) {
 	dir := testWorkspace(t)
 	queue := &SteeringQueue{}
@@ -28,7 +47,7 @@ func TestSteeringInterruptsStreamingAndReplaysOnce(t *testing.T) {
 		}
 		if e.Kind == "steer-applied" {
 			j, err := readJournal(c.ID)
-			if err != nil || len(j.Messages) != 3 || len(j.Messages[2].Images) != 1 {
+			if err != nil || len(j.Messages) != 3 || !j.Messages[2].Steering {
 				t.Error("follow-up was not journaled before its UI event", err)
 			}
 		}
@@ -44,10 +63,10 @@ func TestSteeringInterruptsStreamingAndReplaysOnce(t *testing.T) {
 			<-ctx.Done()
 			return conversation.Reply{}, ctx.Err()
 		}
-		if len(r.Messages) != 3 || r.Messages[1].Text != "partial" || !strings.HasSuffix(r.Messages[2].Text, "use this image\n</user_steering>") || len(r.Messages[2].Images) != 1 {
+		if len(r.Messages) != 3 || r.Messages[1].Text != "partial" || !strings.HasSuffix(r.Messages[2].Text, "use this update\n</user_steering>") {
 			return conversation.Reply{}, errors.New("incorrect next request")
 		}
-		if user := c.reviewTurn(ctx).user; !strings.HasPrefix(user, "initial") || !strings.HasSuffix(user, "use this image") {
+		if user := c.reviewTurn(ctx).user; !strings.HasPrefix(user, "initial") || !strings.HasSuffix(user, "use this update") {
 			return conversation.Reply{}, errors.New("reviewer missing typed instructions")
 		}
 		return conversation.Reply{Text: "updated answer"}, nil
@@ -59,16 +78,16 @@ func TestSteeringInterruptsStreamingAndReplaysOnce(t *testing.T) {
 	case <-chatCtx.Done():
 		t.Fatal("model request did not start")
 	}
-	if err := queue.Enqueue("use this image", []Image{{Data: "YQ==", MIME: "image/png"}}); err != nil {
+	if err := queue.Enqueue("use this update", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if requests != 2 || len(events) != 3 || events[0].MessageID != "1" || events[1].MessageID != "2" || events[1].Text != "use this image  [1 image(s)]" || events[2].MessageID != "3" {
+	if requests != 2 || len(events) != 3 || events[0].MessageID != "1" || events[1].MessageID != "2" || events[1].Text != "use this update" || events[2].MessageID != "3" {
 		t.Fatal(events)
 	}
-	if len(queue.CloseAndDrain()) != 0 || queue.Enqueue("late", nil) == nil {
+	if len(queue.CloseAndDrain()) != 0 || !errors.Is(queue.Enqueue("late", nil), ErrSteeringClosed) {
 		t.Fatal("finished turn accepted or returned a delivered message")
 	}
 	var transcript []string
@@ -77,8 +96,153 @@ func TestSteeringInterruptsStreamingAndReplaysOnce(t *testing.T) {
 			transcript = append(transcript, e.Text)
 		}
 	})
-	if err != nil || !slices.Equal(transcript, []string{"initial", "partial", "use this image  [1 image(s)]", "updated answer"}) {
+	if err != nil || !slices.Equal(transcript, []string{"initial", "partial", "use this update", "updated answer"}) {
 		t.Fatal(transcript, err)
+	}
+}
+
+func TestSteeringYieldsRunningShell(t *testing.T) {
+	dir := testWorkspace(t)
+	queue := &SteeringQueue{}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	var c *Client
+	c = openTestChat(t, dir, "", func(e Event) {
+		if e.Kind == "permission" {
+			if err := c.Answer(e.RequestID, "allow"); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	// Keep the command running until the next model request has received
+	// both its session ID and the user's update.
+	command := "Write-Output before-update; Set-Content started.txt ready; " +
+		"while (!(Test-Path release.txt)) { Start-Sleep -Milliseconds 50 }; Write-Output after-update"
+	args, err := json.Marshal(map[string]any{"action": "run", "command": command, "yield_time_ms": 60000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var id, first string
+	c.complete = func(_ context.Context, req conversation.Request, _ func(string)) (conversation.Reply, error) {
+		if len(req.Messages) == 1 {
+			return conversation.Reply{Calls: []conversation.Call{{ID: "job", Name: "shell", Arguments: args}}}, nil
+		}
+		m := req.Messages
+		if len(m) != 4 || m[2].CallID != "job" || !m[3].Steering || !strings.Contains(m[3].Text, "change direction") {
+			return conversation.Reply{}, errors.New("missing shell result or later user update")
+		}
+		first = m[2].Text
+		if !strings.Contains(first, " · running\nA user update arrived") {
+			return conversation.Reply{}, fmt.Errorf("shell did not yield: %q", first)
+		}
+		id, _, _ = strings.Cut(first, " ")
+		return conversation.Reply{Text: "updated"}, nil
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.PromptWithSteering(ctx, "run shell", nil, queue) }()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "started.txt")); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("turn ended before the command started: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	if err := queue.Enqueue("change direction", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// A second update during interact yields the existing session as well.
+	updates := &SteeringQueue{}
+	if err := updates.Enqueue("follow-up during interact", nil); err != nil {
+		t.Fatal(err)
+	}
+	longWait := 60000
+	poll, err := c.shellRequest(ctx, shellRequest{Action: "interact", SessionID: id, Yield: &longWait}, updates)
+	if err != nil || !strings.HasPrefix(poll, id+" · running\nA user update arrived") {
+		t.Fatalf("interact did not yield its session: %q, %v", poll, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "release.txt"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := c.terminals.Interact(ctx, id, "", 5*time.Second, nil)
+	if err != nil || !result.Done || result.Err != nil || strings.Count(first+poll+result.Output, "before-update") != 1 || strings.Count(result.Output, "after-update") != 1 {
+		t.Fatalf("lost or repeated output: first=%q poll=%q final=%+v error=%v", first, poll, result, err)
+	}
+}
+
+func TestSteeringYieldsWorkerWait(t *testing.T) {
+	worker := &childWorker{name: "one", status: "running", done: make(chan struct{}), cancel: func() { t.Error("worker cancelled") }}
+	c := &Client{children: childSet{workers: map[string]*childWorker{"one": worker}}}
+	queue := &SteeringQueue{}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := queue.Enqueue("new instruction", nil); err != nil {
+		t.Fatal(err)
+	}
+	report, err := c.runSubagent(ctx, workerCall("wait", "one", ""), queue)
+	if err != nil || !strings.Contains(report, "running") {
+		t.Fatalf("worker wait did not return its running state: %q, %v", report, err)
+	}
+}
+
+func TestCancelStopsShellDetachedBySteeringAndKeepsEarlierSession(t *testing.T) {
+	dir := testWorkspace(t)
+	var c *Client
+	c = openTestChat(t, dir, "", func(e Event) {
+		if e.Kind == "permission" {
+			if err := c.Answer(e.RequestID, "allow"); err != nil {
+				t.Error(err)
+			}
+		}
+	})
+	old, err := c.terminals.Run(t.Context(), dir, "Start-Sleep -Seconds 90", false, false, 0, 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	queue := &SteeringQueue{}
+	c.complete = func(modelCtx context.Context, req conversation.Request, _ func(string)) (conversation.Reply, error) {
+		if len(req.Messages) == 1 {
+			call := conversation.Call{ID: "current", Name: "shell", Arguments: []byte(`{"command":"Start-Sleep -Seconds 90","yield_time_ms":60000}`)}
+			return conversation.Reply{Calls: []conversation.Call{call}}, nil
+		}
+		m := req.Messages
+		if !m[len(m)-1].Steering || !strings.Contains(m[len(m)-2].Text, "A user update arrived") {
+			return conversation.Reply{}, errors.New("expected steering after the live shell result")
+		}
+		cancel()
+		return conversation.Reply{}, modelCtx.Err()
+	}
+	done := make(chan error, 1)
+	go func() { done <- c.PromptWithSteering(ctx, "run shell", nil, queue) }()
+	for len(c.terminals.List()) < 2 {
+		select {
+		case err := <-done:
+			t.Fatalf("turn ended before the shell started: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	if err := queue.Enqueue("change direction", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("turn did not acknowledge cancellation: %v", err)
+	}
+	if err := c.RecoverCancelled(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if sessions := c.terminals.List(); len(sessions) != 1 || !strings.HasPrefix(sessions[0], old.ID+"  running") {
+		t.Fatalf("unexpected sessions after explicit cancellation: %v", sessions)
 	}
 }
 

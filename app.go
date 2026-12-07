@@ -21,6 +21,9 @@ type chatProcess struct {
 	working  bool
 	cancel   context.CancelFunc
 	steering *engine.SteeringQueue
+	// Input admitted after the engine closed this queue and before the app
+	// published turn completion. It follows everything still in steering.
+	late []engine.Followup
 }
 
 type app struct {
@@ -69,7 +72,7 @@ func (a *app) actions() ui.Actions {
 			return screenState(s), err
 		},
 		NewChat: func(w, p string) (ui.State, error) { s, err := a.store.NewChat(w, p); return screenState(s), err },
-		Select:  a.store.Select, Activate: a.activate, Send: a.send, Steer: a.steer, Cancel: a.cancelTurn, Answer: a.answer, CloseTab: a.closeTab,
+		Select:  a.store.Select, Activate: a.activate, Send: a.send, Steer: a.steer, Cancel: a.cancelTurn, CancelRequest: a.cancelRequest, Answer: a.answer, CloseTab: a.closeTab,
 		Direct: a.direct, Configure: a.configure, CachedSettings: a.cachedSettings, InspectSettings: a.inspectSettings, MCPCommand: a.mcpCommand,
 		MCPChanged: func(id string, global bool) {
 			if global {
@@ -261,10 +264,14 @@ func (a *app) send(id, text string, pics []images.Image) error {
 	client := p.client
 	a.wg.Add(1)
 	a.mu.Unlock()
-	attachments := engineImages(pics)
-	go func() {
-		defer a.wg.Done()
-		defer cancel()
+	go a.runPrompts(w, c, p, client, turnCtx, cancel, queue, engine.Followup{Text: text, Images: engineImages(pics)})
+	return nil
+}
+
+func (a *app) runPrompts(w catalog.Workspace, c catalog.Chat, p *chatProcess, client *engine.Client, turnCtx context.Context, cancel context.CancelFunc, queue *engine.SteeringQueue, prompt engine.Followup) {
+	defer a.wg.Done()
+	id := c.ID
+	for {
 		var turnErr error
 		if client == nil {
 			client, turnErr = a.open(w, &c)
@@ -276,48 +283,69 @@ func (a *app) send(id, text string, pics []images.Image) error {
 			turnErr = turnCtx.Err()
 		}
 		if turnErr == nil {
-			turnErr = client.PromptWithSteering(turnCtx, text, attachments, queue)
+			turnErr = client.PromptWithSteering(turnCtx, prompt.Text, prompt.Images, queue)
 		}
-		// Once the engine exits no pending update can be consumed. Return each
-		// unsent draft before signalling done, even if opening the chat failed.
-		for _, update := range queue.CloseAndDrain() {
-			a.emit(ui.Event{ChatID: id, Kind: "steer-returned", Text: update.Text})
-		}
+		pending := queue.CloseAndDrain()
+		stopped := turnCtx.Err() != nil
+		cancel()
 		if turnErr == nil && c.Title == "New chat" {
-			title := chatTitle(text, len(pics))
+			title := chatTitle(prompt.Text, len(prompt.Images))
 			if manual, ok := client.ManualTitle(); ok {
 				title = manual
 			}
 			if err := a.store.Name(id, title); err != nil {
 				a.emit(ui.Event{ChatID: id, Kind: "notice", Text: "Could not save chat title: " + err.Error()})
 			} else {
+				c.Title = title
 				a.emit(ui.Event{ChatID: id, Kind: "title", Text: title})
 			}
 		}
-		// Reopening settles any tool batch interrupted before its last result.
-		// Complete that recovery before showing ready so the next Enter sends.
+		// Settle interrupted tool calls before starting the next prompt. Keep
+		// the client and its earlier background jobs when recovery succeeds.
 		if turnErr != nil && client != nil {
-			client.Close()
-			client = nil
-			if turnCtx.Err() != nil && a.ctx.Err() == nil && c.Session != "" {
-				client = a.reopenCancelled(w, &c)
+			recovering := stopped && a.ctx.Err() == nil && c.Session != ""
+			if recovering && client.RecoverCancelled(a.ctx) == nil {
+				a.emit(ui.Event{ChatID: id, Kind: "ready"})
+			} else {
+				client.Close()
+				client = nil
+				if recovering {
+					client = a.reopenCancelled(w, &c)
+				}
 			}
 		}
-		a.mu.Lock()
-		p.client, p.working, p.cancel, p.steering = client, false, nil, nil
-		if client == nil {
-			delete(a.chats, id)
-		}
-		a.mu.Unlock()
 		status := ""
 		if turnErr != nil {
-			if turnCtx.Err() != nil {
+			if stopped {
 				status = "cancelled"
 				a.emit(ui.Event{ChatID: id, Kind: "notice", Text: "Turn cancelled."})
 			} else {
 				status = "failed"
 				a.emit(ui.Event{ChatID: id, Kind: "error", Text: turnErr.Error()})
 			}
+		}
+		a.mu.Lock()
+		pending = append(pending, p.late...)
+		p.late = nil
+		if len(pending) > 0 && client != nil && (turnErr == nil || stopped) && a.ctx.Err() == nil {
+			// Publish the successor and its entire FIFO together. A concurrent
+			// Enter now goes behind the messages admitted by the previous turn.
+			prompt = pending[0]
+			pending[0] = engine.Followup{}
+			queue = engine.NewSteeringQueue(pending[1:])
+			turnCtx, cancel = context.WithCancel(a.ctx)
+			p.client, p.cancel, p.steering = client, cancel, queue
+			a.mu.Unlock()
+			a.emit(ui.Event{ChatID: id, Kind: "steer-started", Text: prompt.Text})
+			continue
+		}
+		p.client, p.working, p.cancel, p.steering = client, false, nil, nil
+		if client == nil {
+			delete(a.chats, id)
+		}
+		a.mu.Unlock()
+		for _, update := range pending {
+			a.emit(ui.Event{ChatID: id, Kind: "steer-returned", Text: update.Text})
 		}
 		a.emit(ui.Event{ChatID: id, Kind: "done", Status: status})
 		if errors.Is(turnErr, engine.ErrSessionInUse) && c.Session != "" {
@@ -328,8 +356,8 @@ func (a *app) send(id, text string, pics []images.Image) error {
 				a.emit(ui.Event{ChatID: id, Kind: "open-error", Text: e.Error()})
 			}
 		}
-	}()
-	return nil
+		return
+	}
 }
 
 func (a *app) reopenCancelled(w catalog.Workspace, chat *catalog.Chat) *engine.Client {
@@ -367,7 +395,12 @@ func (a *app) steer(id, text string, pics []images.Image) error {
 	if p == nil || p.steering == nil {
 		return errors.New("no active turn to update; your draft is still here")
 	}
-	return p.steering.Enqueue(text, engineImages(pics))
+	f := engine.Followup{Text: text, Images: engineImages(pics)}
+	if err := p.steering.Enqueue(f.Text, f.Images); !errors.Is(err, engine.ErrSteeringClosed) {
+		return err
+	}
+	p.late = append(p.late, f)
+	return nil
 }
 
 func chatTitle(text string, count int) string {
@@ -388,11 +421,19 @@ func (a *app) cancelTurn(id string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if p := a.chats[id]; p != nil && p.cancel != nil {
-		p.steering = nil
 		p.cancel()
 		return nil
 	}
 	return errors.New("no turn to cancel")
+}
+
+func (a *app) cancelRequest(id, request string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if p := a.chats[id]; p != nil && p.client != nil {
+		return p.client.CancelRequest(request, p.cancel)
+	}
+	return errors.New("request is no longer active")
 }
 
 func (a *app) answer(id, request, option string) error {

@@ -196,7 +196,7 @@ func (m *Model) commandKey(k tea.KeyMsg, t *thread, c *Chat) (bool, tea.Cmd) {
 	// Slash commands never enter the prompt stream. Keep attachments queued while
 	// configuring a chat, and preserve the original command if the action is busy.
 	if (t.loading || t.busy) && (mutatesChat(spec.name) || configKey(spec.name) != "") {
-		t.status = "Wait for this turn to finish, or press Esc to stop it."
+		t.status = "Wait for this turn to finish, or press Esc twice to stop it."
 		return true, nil
 	}
 	setDraft(t, "")

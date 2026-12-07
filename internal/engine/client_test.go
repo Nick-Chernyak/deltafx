@@ -3,7 +3,9 @@ package engine
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -314,8 +316,13 @@ func TestResumeRecordsInterruptedCallWithoutReplayingIt(t *testing.T) {
 
 func TestTurnDiscoversAndReviewsLiveMCP(t *testing.T) {
 	dir := testWorkspace(t)
-	var requests, calls atomic.Int32
-	server := sdk.NewServer(&sdk.Implementation{Name: "fixture", Version: "1"}, nil)
+	var requests, otherRequests, calls atomic.Int32
+	server := sdk.NewServer(&sdk.Implementation{Name: "fixture", Version: "1"}, &sdk.ServerOptions{PageSize: 7})
+	for i := 0; i < 270; i++ {
+		sdk.AddTool(server, &sdk.Tool{Name: fmt.Sprintf("action_%03d", i)}, func(context.Context, *sdk.CallToolRequest, struct{}) (*sdk.CallToolResult, any, error) {
+			return nil, nil, nil
+		})
+	}
 	sdk.AddTool(server, &sdk.Tool{Name: "echo"}, func(context.Context, *sdk.CallToolRequest, struct{}) (*sdk.CallToolResult, any, error) {
 		calls.Add(1)
 		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: "from reviewed fixture"}}}, nil, nil
@@ -323,9 +330,22 @@ func TestTurnDiscoversAndReviewsLiveMCP(t *testing.T) {
 	handler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, nil)
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); handler.ServeHTTP(w, r) }))
 	defer httpServer.Close()
+	small := sdk.NewServer(&sdk.Implementation{Name: "small", Version: "1"}, nil)
+	sdk.AddTool(small, &sdk.Tool{Name: "hello"}, func(context.Context, *sdk.CallToolRequest, struct{}) (*sdk.CallToolResult, any, error) {
+		return nil, nil, nil
+	})
+	smallHandler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return small }, nil)
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherRequests.Add(1)
+		smallHandler.ServeHTTP(w, r)
+	}))
+	defer other.Close()
 	defer mcp.Close()
 	var output bytes.Buffer
 	if exit := mcp.Main([]string{"add", "--global", "--no-login", "fixture", httpServer.URL}, dir, &output, &output); exit != 0 {
+		t.Fatal(output.String())
+	}
+	if exit := mcp.Main([]string{"add", "--global", "--no-login", "unrelated", other.URL}, dir, &output, &output); exit != 0 {
 		t.Fatal(output.String())
 	}
 	var client *Client
@@ -345,25 +365,66 @@ func TestTurnDiscoversAndReviewsLiveMCP(t *testing.T) {
 		t.Fatal("connected to MCP while adding or opening an idle chat")
 	}
 	const name = "mcp__fixture__echo"
+	invoke := func(id, args string) conversation.Reply {
+		return conversation.Reply{Calls: []conversation.Call{{ID: id, Name: "toolbox", Arguments: []byte(args)}}}
+	}
 	client.complete = func(_ context.Context, req conversation.Request, _ func(string)) (conversation.Reply, error) {
 		last := req.Messages[len(req.Messages)-1]
-		if last.Role == "user" {
-			advertised := false
-			for _, tool := range req.Tools {
-				if tool.Name == name {
-					advertised = true
-				}
+		for _, tool := range req.Tools {
+			if strings.HasPrefix(tool.Name, "mcp__") {
+				t.Fatal("sent MCP tool definitions to the provider", tool.Name)
 			}
-			if !advertised {
-				t.Fatal("model did not receive tool discovered from the configured MCP server")
+			if tool.Name == "toolbox" && !strings.Contains(tool.Description, "fixture") {
+				t.Fatal("missing server in toolbox menu")
+			}
+		}
+		switch last.CallID {
+		case "":
+			if requests.Load() != 0 {
+				t.Fatal("discovered remote tools before the model opened the catalog")
+			}
+			return conversation.Reply{Calls: []conversation.Call{{ID: "direct", Name: name, Arguments: []byte("{}")}}}, nil
+		case "direct":
+			if requests.Load() != 0 || !strings.Contains(last.Text, "toolbox run") {
+				t.Fatal("direct call to an unadvertised tool: ", last.Text)
+			}
+			return invoke("browse", `{"open":"fixture","kind":"mcp_server","limit":1}`), nil
+		case "browse":
+			var page struct {
+				Total int `json:"total_matches"`
+				Next  int `json:"next_offset"`
+			}
+			if err := json.Unmarshal([]byte(last.Text), &page); err != nil || page.Total != 271 || page.Next != 1 {
+				t.Fatalf("first page: %s", last.Text)
+			}
+			return invoke("tail", `{"open":"fixture","offset":270,"limit":1}`), nil
+		case "tail":
+			if !strings.Contains(last.Text, name) || !strings.Contains(last.Text, `"next_offset":null`) {
+				t.Fatalf("last page: %s", last.Text)
+			}
+			return invoke("lookup", `{"search":"echo","server":"fixture"}`), nil
+		case "lookup":
+			if !strings.Contains(last.Text, name) || !strings.Contains(last.Text, `"arguments":{`) {
+				t.Fatalf("search result: %s", last.Text)
 			}
 			return conversation.Reply{Calls: []conversation.Call{
-				{ID: "first", Name: name, Arguments: []byte("{}")},
-				{ID: "second", Name: name, Arguments: []byte("{}")},
+				{ID: "first", Name: "toolbox", Arguments: []byte(`{"run":"mcp__fixture__echo","arguments":{}}`)},
+				{ID: "second", Name: "toolbox", Arguments: []byte(`{"run":"mcp__fixture__echo","arguments":{}}`)},
 			}}, nil
-		}
-		if len(req.Messages) < 2 || !strings.Contains(req.Messages[len(req.Messages)-2].Text, "denied") || last.Text != "from reviewed fixture" {
-			t.Fatalf("tool results: %#v", req.Messages)
+		case "second":
+			if len(req.Messages) < 2 || !strings.Contains(req.Messages[len(req.Messages)-2].Text, "denied") || last.Text != "from reviewed fixture" {
+				t.Fatalf("tool results: %#v", req.Messages)
+			}
+			if otherRequests.Load() != 0 {
+				t.Fatal("a scoped toolbox operation contacted a different server")
+			}
+			return invoke("small", `{"open":"unrelated","kind":"mcp_server"}`), nil
+		case "small":
+			if !strings.Contains(last.Text, "mcp__unrelated__hello") || !strings.Contains(last.Text, `"arguments":{`) {
+				t.Fatalf("missing schema in small server listing: %s", last.Text)
+			}
+		default:
+			t.Fatalf("unexpected call ID %q", last.CallID)
 		}
 		return conversation.Reply{Text: "finished"}, nil
 	}
@@ -374,5 +435,21 @@ func TestTurnDiscoversAndReviewsLiveMCP(t *testing.T) {
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("server received %d calls for one accepted permission", calls.Load())
+	}
+}
+
+func TestLargeToolboxSchemasRemainPageable(t *testing.T) {
+	schema, err := json.Marshal(map[string]string{"description": strings.Repeat("x", inlineToolResultBytes)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := []toolboxItem{{Name: "first", Schema: schema}, {Name: "second", Schema: schema}}
+	result, err := renderToolboxPage(items, nil, 0, 20, true)
+	if err != nil || len(result) > inlineToolResultBytes || !strings.Contains(result, `"next_offset":1`) || !strings.Contains(result, "first") {
+		t.Fatalf("first page lost its continuation: %d bytes, %v", len(result), err)
+	}
+	result, err = renderToolboxPage(items, nil, 1, 20, true)
+	if err != nil || !strings.Contains(result, "second") || !strings.Contains(result, `"next_offset":null`) {
+		t.Fatalf("lost last item: %d bytes, %v", len(result), err)
 	}
 }

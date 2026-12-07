@@ -22,6 +22,9 @@ import (
 )
 
 type Image = conversation.Image
+
+const inlineToolResultBytes = 48 << 10
+
 type Option struct{ ID, Name, Kind string }
 type Event struct {
 	ToolName, Input                                  string
@@ -93,12 +96,26 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 		lock.Close()
 		return nil, err
 	}
-	if err := c.preserveInterruptedReply(); err != nil {
+	if err := c.settleInterruptedTurn(); err != nil {
 		lock.Close()
 		return nil, err
 	}
+	c.restoreChildren()
+	emit(Event{Kind: "mode", Text: c.workerAccess()})
+	c.j.replay(emit)
+	c.hookState.source = "resume"
+	if fresh {
+		c.hookState.source = "startup"
+	}
+	return c, nil
+}
+
+func (c *Client) settleInterruptedTurn() error {
+	if err := c.preserveInterruptedReply(); err != nil {
+		return err
+	}
 	if err := c.settleChange(); err != nil {
-		emit(Event{Kind: "notice", Text: "A file change needs attention. Retry /undo after resolving: " + err.Error()})
+		c.emit(Event{Kind: "notice", Text: "A file change needs attention. Retry /undo after resolving: " + err.Error()})
 	}
 	// A process may have exited after saving a proposed tool call. Do not retry
 	// side effects on resume; record an unknown outcome for each missing result.
@@ -123,19 +140,34 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 			}
 			c.j.Messages = append(c.j.Messages, conversation.Message{Role: "tool", CallID: call.ID, Name: call.Name, Outcome: "cancelled", Text: "Interrupted before the result was saved. Inspect the workspace before retrying."})
 		}
-		if err := saveJournal(&c.j); err != nil {
-			lock.Close()
-			return nil, err
-		}
+		return saveJournal(&c.j)
 	}
-	c.restoreChildren()
-	emit(Event{Kind: "mode", Text: c.workerAccess()})
-	c.j.replay(emit)
-	c.hookState.source = "resume"
-	if fresh {
-		c.hookState.source = "startup"
+	return nil
+}
+
+// RecoverCancelled replays the committed history while keeping the chat's
+// writer lock, background shells and monitors.
+func (c *Client) RecoverCancelled(ctx context.Context) error {
+	ctx, finish, err := c.beginOperation(ctx)
+	if err != nil {
+		return err
 	}
-	return c, nil
+	defer finish()
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	saved, err := readJournal(c.ID)
+	if err != nil {
+		return err
+	}
+	c.j = saved
+	c.emit(Event{Kind: "reset"})
+	if err = c.settleInterruptedTurn(); err != nil {
+		return err
+	}
+	c.emit(Event{Kind: "mode", Text: c.workerAccess()})
+	c.j.replay(c.emit)
+	return nil
 }
 func (c *Client) Close() { c.closeOnce.Do(c.close) }
 
@@ -191,6 +223,30 @@ func (c *Client) Answer(id, option string) error {
 	c.askID = ""
 	return nil
 }
+
+// CancelRequest stops the turn that still owns the displayed question or
+// approval. A worker can ask on the parent chat's screen.
+func (c *Client) CancelRequest(id string, stop context.CancelFunc) error {
+	if name, childID, ok := strings.Cut(id, "/"); ok {
+		c.children.mu.Lock()
+		w := c.children.workers[name]
+		if w == nil || w.client == nil || w.cancel == nil {
+			c.children.mu.Unlock()
+			return errors.New("worker request is no longer active")
+		}
+		client, cancel := w.client, w.cancel
+		c.children.mu.Unlock()
+		return client.CancelRequest(childID, cancel)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if stop == nil || !((c.askID == id && c.decision != nil) || (c.question != nil && c.question.id == id)) {
+		return errors.New("request is no longer active")
+	}
+	stop()
+	return nil
+}
+
 func (c *Client) approve(ctx context.Context, call conversation.Call) error {
 	return c.approveTool(ctx, call, hooks.Proceed, false, &callAdmission{})
 }
@@ -373,6 +429,17 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) err
 	return c.PromptWithSteering(parent, text, images, nil)
 }
 
+func (c *Client) nameFromPrompt(text string) error {
+	if c.j.Title != "New chat" || c.j.Named {
+		return nil
+	}
+	c.j.Title = clampText(strings.Join(strings.Fields(text), " "), 54)
+	if c.j.Title == "" {
+		c.j.Title = "Image chat"
+	}
+	return saveJournal(&c.j)
+}
+
 func (c *Client) PromptWithSteering(parent context.Context, text string, images []Image, queue *SteeringQueue) (turnErr error) {
 	defer queue.close()
 	if strings.TrimSpace(text) == "" && len(images) == 0 {
@@ -383,6 +450,13 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		return err
 	}
 	defer finish()
+	defer func() {
+		if ctx.Err() != nil && queue != nil {
+			for _, id := range queue.detachedShells {
+				_, _ = c.terminals.Stop(context.Background(), id)
+			}
+		}
+	}()
 	defer func() {
 		if turnErr != nil && c.j.Draft != "" {
 			turnErr = errors.Join(turnErr, c.preserveInterruptedReply())
@@ -418,17 +492,29 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		return err
 	}
 	tools := append(builtins(), subagentTool())
+	var catalog mcpToolbox
 	if c.j.Mode != "read-only" {
-		c.emit(Event{Kind: "phase", Text: "Connecting workspace tools"})
-		mt, err := mcp.ToolsFor(ctx, c.j.Workspace, c.j.WorkerProfile.allowsServer)
+		c.emit(Event{Kind: "phase", Text: "Reading workspace tools"})
+		if c.allowsWorkerTool("toolbox") {
+			catalog.servers, err = mcp.ServersFor(ctx, c.j.Workspace, c.j.WorkerProfile.allowsServer)
+			for i := range tools {
+				if tools[i].Name == "toolbox" && len(catalog.servers) > 0 {
+					tools[i].Description += " Available MCP servers: " + strings.Join(catalog.servers, ", ") + "."
+				}
+			}
+		} else {
+			// A worker profile can disable toolbox and explicitly grant direct MCP tools.
+			var direct []mcp.Tool
+			direct, err = mcp.ToolsFor(ctx, c.j.Workspace, c.j.WorkerProfile.allowsServer)
+			for _, t := range direct {
+				tools = append(tools, mcpDefinition(t))
+			}
+		}
 		if errors.Is(err, mcp.ErrRequiredServer) {
 			return err
 		}
 		if err != nil {
 			c.emit(Event{Kind: "notice", Text: "MCP: " + err.Error()})
-		}
-		for _, t := range mt {
-			tools = append(tools, conversation.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 		}
 	}
 	admitted := tools[:0]
@@ -479,6 +565,9 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 			return err
 		}
 		ctx, err = c.applySteering(ctx, queue, &skillInputs, &messageInstructions)
+		if errors.Is(err, errNextPrompt) {
+			return c.nameFromPrompt(text)
+		}
 		if err != nil {
 			return err
 		}
@@ -683,14 +772,7 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 			if !queue.closeIfIdle() {
 				continue
 			}
-			if c.j.Title == "New chat" && !c.j.Named {
-				c.j.Title = clampText(strings.Join(strings.Fields(text), " "), 54)
-				if c.j.Title == "" {
-					c.j.Title = "Image chat"
-				}
-				return saveJournal(&c.j)
-			}
-			return nil
+			return c.nameFromPrompt(text)
 		}
 		stopReason := ""
 		var hookCalls []map[string]any
@@ -701,7 +783,7 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 			var output toolOutput
 			var toolErr error
 			if stopReason == "" {
-				output, toolErr = c.performToolWithSteering(ctx, call, known, tools, queue, scopes)
+				output, toolErr = c.performToolWithSteering(ctx, call, known, tools, queue, scopes, &catalog)
 				stopReason = output.stop
 			} else {
 				toolErr = fmt.Errorf("hook stopped the turn: %s", stopReason)
@@ -719,9 +801,9 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 				result = strings.TrimSpace(result + "\n" + toolErr.Error())
 			}
 			saved := ""
-			if len(result) > 48<<10 {
+			if len(result) > inlineToolResultBytes {
 				saved = clampText(result, 256<<10)
-				result = clampText(result, 48<<10) + fmt.Sprintf("\n[read_tool_result handle T%d]", len(c.j.Messages)+1)
+				result = clampText(result, inlineToolResultBytes) + fmt.Sprintf("\n[read_tool_result handle T%d]", len(c.j.Messages)+1)
 			}
 			msg := conversation.Message{Role: "tool", Name: call.Name, CallID: call.ID, Outcome: status, Review: output.review, Text: result, SavedOutput: saved, Images: output.images}
 			if i == len(reply.Calls)-1 {

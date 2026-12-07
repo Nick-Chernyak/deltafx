@@ -44,15 +44,15 @@ func CloseSession(id string) {
 	}
 	connections.Unlock()
 	for _, e := range old {
-		e.mu.Lock()
+		_ = e.lock(context.Background())
 		e.close()
-		e.mu.Unlock()
+		e.unlock()
 	}
 }
 
 // A second terminal can change the registry without sending this process an
 // invalidation. Retire obsolete mod servers on the next workspace discovery.
-func retireChangedMods(s scope, entries []entry) {
+func retireChangedMods(ctx context.Context, s scope, entries []entry) error {
 	current := map[string]string{}
 	for _, decl := range entries {
 		if decl.modDir != "" && decl.Status == "configured" {
@@ -79,12 +79,19 @@ func retireChangedMods(s scope, entries []entry) {
 	}
 	connections.Unlock()
 	for _, v := range checked {
-		v.ep.mu.Lock()
-		if len(v.ep.fingerprint) > 65 && v.ep.fingerprint[64] == ':' && current[v.name] != v.ep.fingerprint {
+		digest := v.ep.modDigest.Load()
+		if digest == nil || *digest == current[v.name] {
+			continue
+		}
+		if err := v.ep.lock(ctx); err != nil {
+			return err
+		}
+		if v.ep.modDigest.Load() == digest {
 			v.ep.close()
 		}
-		v.ep.mu.Unlock()
+		v.ep.unlock()
 	}
+	return nil
 }
 
 func msTimeout(v *uint32, fallback time.Duration) time.Duration {

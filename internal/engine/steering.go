@@ -18,6 +18,8 @@ type Followup struct {
 }
 
 var errSteered = errors.New("skipped before execution because the user sent a follow-up; reassess using their latest message")
+var errNextPrompt = errors.New("queued input starts a new turn")
+var ErrSteeringClosed = errors.New("this turn has ended")
 
 // SteeringQueue belongs to a single turn. Its zero value accepts messages,
 // including while the caller is still opening the client.
@@ -26,6 +28,13 @@ type SteeringQueue struct {
 	pending   []Followup
 	closed    bool
 	interrupt context.CancelCauseFunc
+	// Only the turn goroutine owns shells that a follow-up moved to the background.
+	detachedShells []string
+}
+
+// NewSteeringQueue transfers ownership of already accepted follow-ups into a new turn.
+func NewSteeringQueue(pending []Followup) *SteeringQueue {
+	return &SteeringQueue{pending: pending}
 }
 
 func (q *SteeringQueue) Enqueue(text string, imgs []Image) error {
@@ -35,7 +44,7 @@ func (q *SteeringQueue) Enqueue(text string, imgs []Image) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.closed {
-		return errors.New("this turn has ended")
+		return ErrSteeringClosed
 	}
 	q.pending = append(q.pending, Followup{Text: text, Images: slices.Clone(imgs)})
 	if q.interrupt != nil {
@@ -45,7 +54,8 @@ func (q *SteeringQueue) Enqueue(text string, imgs []Image) error {
 }
 
 // CloseAndDrain returns the accepted messages that did not reach the journal.
-// Call after PromptWithSteering returns, or after opening the client fails.
+// After success, start a new turn with the first and transfer the rest to it.
+// Images and bound skills take a fresh turn even during a successful run.
 func (q *SteeringQueue) CloseAndDrain() []Followup {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -97,8 +107,8 @@ func (q *SteeringQueue) close() {
 	}
 }
 
-// Only waiting for a model, permission, or worker report is interruptible.
-// Running tools and already dispatched workers retain the original turn context.
+// Model requests and waits for permission, shell output, or worker reports can
+// yield to a follow-up. Running processes and workers keep their turn context.
 func (q *SteeringQueue) interruptible(parent context.Context) (context.Context, func() bool) {
 	if q == nil {
 		return parent, func() bool { return false }
@@ -165,6 +175,18 @@ func (c *Client) applySteering(ctx context.Context, queue *SteeringQueue, skillI
 		if err := ctx.Err(); err != nil {
 			return ctx, err
 		}
+		if len(f.Images) > 0 {
+			return ctx, errNextPrompt
+		}
+		if c.allowsWorkerTool("skill") && (strings.Contains(f.Text, "$") || strings.HasPrefix(strings.TrimSpace(f.Text), "/")) {
+			catalog, err := skills.ForWorkspace(c.j.Workspace)
+			if err != nil {
+				return ctx, err
+			}
+			if catalog.HasSelection(f.Text) {
+				return ctx, errNextPrompt
+			}
+		}
 		msg, submitted, err := c.submittedPrompt(ctx, f)
 		if err != nil {
 			return ctx, err
@@ -190,10 +212,6 @@ func (c *Client) applySteering(ctx context.Context, queue *SteeringQueue, skillI
 		review := *c.reviewTurn(ctx)
 		review.user += "\n\nUser follow-up:\n" + f.Text
 		ctx = context.WithValue(ctx, reviewKey{}, &review)
-		shown := f.Text
-		if len(f.Images) > 0 {
-			shown += fmt.Sprintf("  [%d image(s)]", len(f.Images))
-		}
-		c.emit(Event{Kind: "steer-applied", Text: shown, MessageID: id})
+		c.emit(Event{Kind: "steer-applied", Text: f.Text, MessageID: id})
 	}
 }

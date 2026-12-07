@@ -174,17 +174,18 @@ func (m *Model) footer(t *thread, budget int) []string {
 	}
 	rows := []string{}
 	if t.busy {
-		hint := "Esc stop"
-		if t.promptActive && m.act.Steer != nil {
-			hint = "Enter steer · Esc stop"
-		}
-		if m.width < 42 {
-			hint = "Esc stop"
-		}
 		now := m.now()
+		hint := "Esc twice to stop"
+		if m.stopGesture.thread == t && !now.After(m.stopGesture.until) {
+			hint = "Esc again to stop"
+		} else if m.width >= 42 && t.promptActive && m.act.Steer != nil {
+			hint = "Enter steer · " + hint
+		}
 		mark := accent.Render(t.work.indicator(now, m.motionEnabled()))
 		activity := "  " + mark + " " + low.Render(crop(line(t.work.label(now)), max(1, m.width-ansi.StringWidth(hint)-8)))
 		rows = append(rows, padBetween(activity, low.Render(hint+"  "), m.width))
+	} else if g := m.stopGesture; g.clear && g.thread == t && !m.now().After(g.until) {
+		rows = append(rows, low.Render("  Esc again to clear draft"))
 	}
 	if n := len(t.steering); n > 0 {
 		d := t.steering[0]
@@ -277,7 +278,7 @@ func (m *Model) panel() []string {
 			" Ctrl+F           Attach an image by path",
 			" Ctrl+X           Remove the last attachment",
 			" PgUp / PgDn      Scroll chat",
-			" Esc              Cancel the active turn",
+			" Esc twice        Stop the active turn",
 			" Ctrl+Q           Quit",
 			"", low.Render(" Esc back"),
 		}

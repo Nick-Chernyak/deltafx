@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -67,10 +68,11 @@ func (s *session) Write(p []byte) (int, error) {
 type Result struct {
 	ID, Output string
 	Done       bool
+	Yielded    bool
 	Err        error
 }
 
-func (s *Set) Run(ctx context.Context, dir, command string, tty, profile bool, yield, limit time.Duration) (Result, error) {
+func (s *Set) Run(ctx context.Context, dir, command string, tty, profile bool, yield, limit time.Duration, earlyYield <-chan struct{}) (Result, error) {
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
 	}
@@ -180,7 +182,12 @@ func (s *Set) Run(ctx context.Context, dir, command string, tty, profile bool, y
 		entry.mu.Unlock()
 		close(entry.done)
 	}()
-	return s.read(ctx, id, entry, yield)
+	result, err := s.read(ctx, id, entry, yield, earlyYield)
+	if err != nil {
+		// The caller never received an ID for this command.
+		_, _ = s.Stop(context.Background(), id)
+	}
+	return result, err
 }
 
 func (s *Set) get(id string) (*session, error) {
@@ -192,24 +199,42 @@ func (s *Set) get(id string) (*session, error) {
 	}
 	return entry, nil
 }
-func (s *Set) read(ctx context.Context, id string, e *session, yield time.Duration) (Result, error) {
+func (s *Set) read(ctx context.Context, id string, e *session, yield time.Duration, earlyYield <-chan struct{}) (Result, error) {
 	timer := time.NewTimer(yield)
 	defer timer.Stop()
+	r := Result{ID: id}
 	select {
 	case <-ctx.Done():
-		e.proc.stop()
-		return Result{}, ctx.Err()
+	case <-earlyYield:
+		r.Yielded = true
 	case <-e.done:
 	case <-timer.C:
 	}
-	r := Result{ID: id}
+	if err := ctx.Err(); err != nil {
+		return Result{}, err
+	}
 	select {
 	case <-e.done:
 		r.Done = true
+		r.Yielded = false
 	default:
 	}
 	e.mu.Lock()
-	text := strings.ToValidUTF8(string(e.pending), "�")
+	pending := e.pending
+	e.pending = nil
+	if !r.Done && len(pending) > 0 {
+		// A yield can land between bytes of a Unicode character. Keep the
+		// incomplete suffix for the next poll.
+		i := len(pending) - 1
+		for i > 0 && len(pending)-i < utf8.UTFMax && !utf8.RuneStart(pending[i]) {
+			i--
+		}
+		if !utf8.FullRune(pending[i:]) {
+			e.pending = append([]byte(nil), pending[i:]...)
+			pending = pending[:i]
+		}
+	}
+	text := strings.ToValidUTF8(string(pending), "�")
 	if e.screen != nil && e.changed {
 		text = strings.TrimRight(e.screen.String(), " \r\n")
 		e.changed = false
@@ -224,7 +249,6 @@ func (s *Set) read(ctx context.Context, id string, e *session, yield time.Durati
 	if e.dropped {
 		r.Output = "[earlier output truncated]\n" + r.Output
 	}
-	e.pending = nil
 	e.dropped = false
 	if r.Done {
 		r.Err = e.err
@@ -257,7 +281,7 @@ func (s *Set) ReviewReceiver(id string) (string, string, string, error) {
 	return e.label, e.cwd, strings.TrimSpace(ansi.Strip(e.screen.String())), nil
 }
 
-func (s *Set) Interact(ctx context.Context, id, chars string, yield time.Duration) (Result, error) {
+func (s *Set) Interact(ctx context.Context, id, chars string, yield time.Duration, earlyYield <-chan struct{}) (Result, error) {
 	e, err := s.get(id)
 	if err != nil {
 		return Result{}, err
@@ -284,7 +308,7 @@ func (s *Set) Interact(ctx context.Context, id, chars string, yield time.Duratio
 			}
 		}
 	}
-	return s.read(ctx, id, e, yield)
+	return s.read(ctx, id, e, yield, earlyYield)
 }
 func (s *Set) Stop(ctx context.Context, id string) (Result, error) {
 	e, err := s.get(id)
@@ -292,7 +316,7 @@ func (s *Set) Stop(ctx context.Context, id string) (Result, error) {
 		return Result{}, err
 	}
 	e.proc.stop()
-	return s.read(ctx, id, e, 5*time.Second)
+	return s.read(ctx, id, e, 5*time.Second, nil)
 }
 func (s *Set) List() []string {
 	s.mu.Lock()

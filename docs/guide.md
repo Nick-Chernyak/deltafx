@@ -47,7 +47,7 @@ Ctrl+click a web link in Windows Terminal to open it. Terminals without hyperlin
 | Scroll back / jump to the latest message | Wheel or PgUp / Ctrl+End |
 | Expand completed tool calls in the transcript | Click a group to toggle it, or press F9 to expand or collapse all groups in this chat. |
 | Inspect tool arguments and results | F7, Ctrl+D, `/details` or click **F7 tools**. ←→ selects a call, ↑↓ and PgUp/PgDn scroll, Esc returns to chat. |
-| Stop a turn | Esc |
+| Stop a turn | Press Esc twice within one second in the message box. |
 | Find and reopen a saved chat | Ctrl+Y or `/history` |
 | Read a long title or description in a history or settings list | F2 shows the full entry. Esc returns to the filtered list. |
 | Close a tab / quit | Ctrl+K / Ctrl+Q |
@@ -56,7 +56,7 @@ Ctrl+click a web link in Windows Terminal to open it. Terminals without hyperlin
 | Pick a model or effort before your first message | Click the model or effort, or enter `/model` or `/effort` |
 | See all bindings | F1, Ctrl+G or click **?** |
 
-While Δf is working, type a correction in the same chat and hit **Enter**. You can include images or send several updates. They join the active conversation in order. A tool that has already started can finish. **Esc** still stops the turn.
+While Δf is working, type a correction in the same chat and hit **Enter**. A text update interrupts a pending model response. A long-running PowerShell command returns control to the chat and keeps its output available through its session ID. Other tools can finish their current call. Updates arrive in order. An update with an image or an explicitly selected skill starts a new turn. If you stop a turn with **Esc** twice, an update that is still queued starts the next turn automatically.
 
 To send two screenshots, use Win+Shift+S, press Ctrl+P in Δf, and repeat before hitting Enter. The composer lists the attachment count and names. You can also copy several pictures in Explorer and press Ctrl+P once. Unsent drafts and images stay with their tabs for the life of the app.
 
@@ -81,6 +81,8 @@ Use `/permissions auto`, `/permissions ask` or `/permissions read-only` for this
 Open `/skills`, select an entry and press Enter to add it to your prompt. Ctrl+N creates a skill, Ctrl+A installs from a folder or Git repo, and Ctrl+D removes one you installed. Δf discovers workspace skills under `.dfx/skills`, `.fx/skills`, `.agents/skills` and other FX-compatible locations. It keeps its managed copies in its own profile. The model can search available skills and read their supporting files on demand.
 
 Open `/mcp`, press **A**, choose stdio or HTTP, enter the command or URL, then press **Ctrl+S**. To enable a project server, press **P**, review the executable or endpoint and confirm with **Y**. Editing the configuration requires approval again. Project configuration lives in `.dfx/mcp.json`; global configuration lives in the Δf profile. HTTP OAuth login is available for servers supporting dynamic client registration. Windows DPAPI protects saved OAuth credentials.
+
+The toolbox lists configured MCP servers by name. Opening a server or searching its tools loads its catalog through the last page returned by the server. The model can page through the results, open an individual tool for its arguments and run it through the usual permission check. A mod that marks its server as required still checks availability before the turn starts.
 
 The same management commands work in PowerShell, for example:
 
@@ -113,7 +115,7 @@ A chat already open in another window shows a saved snapshot. Press **F5** to tr
 
 The twelve names advertised by the reference FX terminal all have execution paths here. Tools share names across the two projects, but some contracts differ. A few examples:
 
-| Area | In Δf 0.7.5 | Remaining differences |
+| Area | In Δf 0.7.6 | Remaining differences |
 | --- | --- | --- |
 | Agent and subscriptions | Go owns the turn, proposals, review, execution, result and replay. Claude Code and Codex both work. | Provider-specific transports, retry rules, token accounting and context packing differ. |
 | Files, shell and workers | Five workspace file tools, scoped `AGENTS.md`, paged grep with match totals, tracked file undo, persistent native PowerShell, monitors and named workers. | File tools edit inside the workspace. The parent chat handles external reads. Workers follow the parent’s review policy and route any human prompt to the owning chat. OS sandbox profiles and idle model turns for monitor output remain open. |

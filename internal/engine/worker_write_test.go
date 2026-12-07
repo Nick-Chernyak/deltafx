@@ -231,7 +231,7 @@ func TestWorkerMessagesArriveAsToolOutput(t *testing.T) {
 		}
 		return conversation.Reply{Text: "final finding"}, nil
 	}
-	if _, err := c.runSubagent(ctx, launch); err != nil {
+	if _, err := c.runSubagent(ctx, launch, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.waitChildren(ctx, "worker"); err != nil {

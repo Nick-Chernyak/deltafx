@@ -49,7 +49,7 @@ func (c *Client) runMonitor(ctx context.Context, call conversation.Call) (string
 	if a.Label == "" {
 		a.Label = clampText(strings.Join(strings.Fields(a.Command), " "), 48)
 	}
-	r, err := g.set.Run(ctx, c.j.Workspace, a.Command, false, false, 2*time.Second, 0)
+	r, err := g.set.Run(ctx, c.j.Workspace, a.Command, false, false, 2*time.Second, 0, nil)
 	if err != nil {
 		return "", err
 	}
@@ -64,7 +64,7 @@ func (c *Client) runMonitor(ctx context.Context, call conversation.Call) (string
 	go func() {
 		defer g.wg.Done()
 		for runCtx.Err() == nil {
-			note, err := g.set.Interact(runCtx, r.ID, "", 10*time.Second)
+			note, err := g.set.Interact(runCtx, r.ID, "", 10*time.Second, nil)
 			if err != nil {
 				return
 			}

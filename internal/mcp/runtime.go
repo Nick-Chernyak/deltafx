@@ -1,11 +1,13 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -23,13 +26,33 @@ import (
 type Tool struct {
 	Name, Description string
 	InputSchema       json.RawMessage
+	fingerprint       string
 }
 type endpoint struct {
-	mu          sync.Mutex
+	gate        chan struct{}
 	fingerprint string
+	modDigest   atomic.Pointer[string]
 	session     *sdk.ClientSession
+	done        chan struct{}
+	changes     atomic.Uint64
+	listedAt    uint64
+	tools       []Tool
 	names       map[string]string
 }
+
+func (e *endpoint) lock(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case e.gate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *endpoint) unlock() { <-e.gate }
 
 var connections = struct {
 	sync.Mutex
@@ -43,7 +66,7 @@ func connection(s scope, name string) *endpoint {
 	if e := connections.items[key]; e != nil {
 		return e
 	}
-	e := &endpoint{}
+	e := &endpoint{gate: make(chan struct{}, 1)}
 	connections.items[key] = e
 	return e
 }
@@ -53,6 +76,8 @@ func (e *endpoint) close() {
 		e.session = nil
 	}
 	e.names = nil
+	e.tools = nil
+	e.modDigest.Store(nil)
 }
 func Close() {
 	Invalidate("")
@@ -79,9 +104,9 @@ func Invalidate(workspace string) {
 	}
 	connections.Unlock()
 	for _, e := range old {
-		e.mu.Lock()
+		_ = e.lock(context.Background())
 		e.close()
-		e.mu.Unlock()
+		e.unlock()
 	}
 }
 func expand(src string) (string, error) {
@@ -104,6 +129,7 @@ type headersTransport struct {
 	endpoint string
 	sse      bool
 	login    func(http.Header) error
+	startup  *atomic.Pointer[context.Context]
 }
 
 func (t headersTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -125,9 +151,36 @@ func (t headersTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 	}
+	// The SDK detaches its long-lived GET from Connect's context. Opening
+	// the stream must still honor cancellation until its headers arrive.
+	if r.Method == http.MethodGet && t.startup != nil {
+		if setup := t.startup.Load(); setup != nil {
+			ctx, cancel := context.WithCancel(r.Context())
+			stop := context.AfterFunc(*setup, cancel)
+			resp, err := http.DefaultTransport.RoundTrip(r.WithContext(ctx))
+			stop()
+			if err != nil {
+				cancel()
+			} else {
+				resp.Body = &streamBody{ReadCloser: resp.Body, cancel: cancel}
+			}
+			return resp, err
+		}
+	}
 	return http.DefaultTransport.RoundTrip(r)
 }
-func transport(s scope, e entry) (sdk.Transport, error) {
+
+type streamBody struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (b *streamBody) Close() error {
+	b.cancel()
+	return b.ReadCloser.Close()
+}
+
+func transport(s scope, e entry, startup *atomic.Pointer[context.Context]) (sdk.Transport, error) {
 	cfg, err := e.modConfig()
 	if err != nil {
 		return nil, err
@@ -176,32 +229,60 @@ func transport(s scope, e entry) (sdk.Transport, error) {
 		}
 		headers.Set(k, v)
 	}
-	client := &http.Client{Transport: headersTransport{headers: headers, endpoint: cfg.URL, sse: e.Transport == "sse", login: func(h http.Header) error { return authHeader(s, e, h) }}, Timeout: 45 * time.Second, CheckRedirect: func(r *http.Request, prev []*http.Request) error { return http.ErrUseLastResponse }}
-	if e.modDir != "" {
-		client.Timeout = 0
-	} // The per-operation context owns mod timeouts.
+	// Discovery and calls have their own deadlines. A notification stream
+	// lasts for the session, including while the chat is idle.
+	client := &http.Client{Transport: headersTransport{headers: headers, endpoint: cfg.URL, sse: e.Transport == "sse", login: func(h http.Header) error { return authHeader(s, e, h) }, startup: startup}, CheckRedirect: func(r *http.Request, prev []*http.Request) error { return http.ErrUseLastResponse }}
 	if e.Transport == "sse" {
-		client.Timeout = 0
 		return &sdk.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: client}, nil
 	}
-	return &sdk.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: client, DisableStandaloneSSE: true, MaxRetries: -1}, nil
+	return &sdk.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: client, MaxRetries: -1}, nil
 }
 func (e *endpoint) connect(ctx context.Context, s scope, decl entry) error {
 	if e.session != nil && e.fingerprint == decl.Fingerprint {
-		return nil
+		select {
+		case <-e.done:
+		default:
+			return nil
+		}
 	}
 	e.close()
-	t, err := transport(s, decl)
+	var startup atomic.Pointer[context.Context]
+	startup.Store(&ctx)
+	defer startup.Store(nil)
+	t, err := transport(s, decl, &startup)
 	if err != nil {
 		return err
 	}
-	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.7.5"}, nil)
+	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.7.6"}, &sdk.ClientOptions{
+		ToolListChangedHandler: func(context.Context, *sdk.ToolListChangedRequest) { e.changes.Add(1) },
+	})
+	// SDK v1.7 opens subscriptions/listen inside Connect. Its response may
+	// remain pending for the session's lifetime, while tools/list and
+	// tools/call must already be usable. Close cancels the listen context.
+	client.AddSendingMiddleware(func(next sdk.MethodHandler) sdk.MethodHandler {
+		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
+			if method == "subscriptions/listen" {
+				go func() { _, _ = next(ctx, method, req) }()
+				return &sdk.SubscriptionsListenResult{}, nil
+			}
+			return next(ctx, method, req)
+		}
+	})
 	session, err := client.Connect(ctx, t, nil)
 	if err != nil {
 		return err
 	}
 	e.session = session
+	done := make(chan struct{})
+	e.done = done
+	go func() {
+		_ = session.Wait()
+		close(done)
+	}()
 	e.fingerprint = decl.Fingerprint
+	if decl.modDir != "" {
+		e.modDigest.Store(&decl.Fingerprint)
+	}
 	return nil
 }
 func toolName(server, tool string) string {
@@ -221,12 +302,6 @@ func toolName(server, tool string) string {
 	return fmt.Sprintf("%s_%x", prefix[:min(47, len(prefix))], h[:8])
 }
 func discover(ctx context.Context, s scope, decl entry) ([]Tool, error) {
-	defaultStartup := 10 * time.Second
-	if decl.modDir != "" {
-		defaultStartup = 30 * time.Second
-	}
-	ctx, cancel := context.WithTimeout(ctx, msTimeout(decl.mod.Startup, defaultStartup))
-	defer cancel()
 	restarts := 0
 	if decl.modDir != "" && decl.Transport == "stdio" {
 		restarts = 1
@@ -252,21 +327,63 @@ func listOnce(ctx context.Context, s scope, decl entry) ([]Tool, error) {
 		return nil, fmt.Errorf("%s is %s", decl.Name, decl.Status)
 	}
 	e := modConnection(ctx, s, decl)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if err := e.connect(ctx, s, decl); err != nil {
+	if err := e.lock(ctx); err != nil {
 		return nil, err
 	}
+	defer e.unlock()
+	defaultStartup := 10 * time.Second
+	if decl.modDir != "" {
+		defaultStartup = 30 * time.Second
+	}
+	startup, cancel := context.WithTimeout(ctx, msTimeout(decl.mod.Startup, defaultStartup))
+	err := e.connect(startup, s, decl)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	return e.list(ctx, decl)
+}
+
+func (decl entry) operationTimeout() time.Duration {
+	timeout := 45 * time.Second
+	if decl.modDir != "" {
+		timeout = 5 * time.Minute
+	}
+	return msTimeout(decl.mod.Timeout, timeout)
+}
+
+func (e *endpoint) list(ctx context.Context, decl entry) ([]Tool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	revision := e.changes.Load()
+	// The modern protocol has per-page TTLs, including zero. Let the SDK
+	// enforce them. Legacy catalogs stay fresh until a change notification.
+	if e.names != nil && e.listedAt == revision && e.session.InitializeResult().ProtocolVersion < "2026-07-28" {
+		return e.tools, nil
+	}
+	e.names, e.tools = nil, nil
 	var tools []Tool
 	names := map[string]string{}
+	seenCursors := map[string]bool{}
 	cursor := ""
-	for i := 0; i < 32; i++ {
-		page, err := e.session.ListTools(ctx, &sdk.ListToolsParams{Cursor: cursor})
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		pageCtx, cancel := context.WithTimeout(ctx, decl.operationTimeout())
+		page, err := e.session.ListTools(pageCtx, &sdk.ListToolsParams{Cursor: cursor})
+		cancel()
 		if err != nil {
-			e.close()
+			if ctx.Err() == nil {
+				e.close()
+			}
 			return nil, err
 		}
 		for _, t := range page.Tools {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if t == nil || t.Name == "" {
 				continue
 			}
@@ -278,24 +395,75 @@ func listOnce(ctx context.Context, s scope, decl entry) ([]Tool, error) {
 			if err != nil || len(schema) > 64<<10 {
 				continue
 			}
-			if len(tools) >= 256 {
-				return nil, errors.New("too many tools on MCP server")
-			}
-			tools = append(tools, Tool{name, t.Description, schema})
+			tools = append(tools, Tool{Name: name, Description: t.Description, InputSchema: schema, fingerprint: decl.Fingerprint})
 			names[name] = t.Name
 		}
 		if page.NextCursor == "" {
-			e.names = names
+			sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
+			e.names, e.tools, e.listedAt = names, tools, revision
 			return tools, nil
 		}
 		cursor = page.NextCursor
+		if seenCursors[cursor] {
+			return nil, errors.New("MCP tools/list returned a repeated cursor")
+		}
+		seenCursors[cursor] = true
 	}
-	return nil, errors.New("too many pages of MCP tools")
 }
 
-// Tools contacts only profile and explicitly approved project declarations.
-// Returns available tools as well as a diagnostic if another server failed.
 var ErrRequiredServer = errors.New("required MCP server is unavailable")
+
+func configuredServers(ctx context.Context, workspace string, allows func(string) bool) (scope, []entry, error) {
+	if err := ctx.Err(); err != nil {
+		return scope{}, nil, err
+	}
+	s, err := resolve(workspace)
+	if err != nil {
+		return scope{}, nil, err
+	}
+	entries, err := s.entries()
+	if err := retireChangedMods(ctx, s, entries); err != nil {
+		return s, nil, err
+	}
+	configured := entries[:0]
+	for _, decl := range entries {
+		if decl.Status == "configured" && (allows == nil || allows(decl.Name)) {
+			configured = append(configured, decl)
+		}
+	}
+	return s, configured, err
+}
+
+// ServersFor lists the names available to this agent without starting optional
+// servers. Mods marked required must still be ready before a turn starts.
+func ServersFor(ctx context.Context, workspace string, allows func(string) bool) ([]string, error) {
+	s, entries, loadErr := configuredServers(ctx, workspace, allows)
+	var names []string
+	reports := []error{loadErr}
+	for _, decl := range entries {
+		if err := ctx.Err(); err != nil {
+			return names, err
+		}
+		if decl.mod.Required {
+			if _, err := discover(ctx, s, decl); err != nil {
+				reports = append(reports, fmt.Errorf("%s: %w", decl.Name, errors.Join(ErrRequiredServer, err)))
+				continue
+			}
+		}
+		names = append(names, decl.Name)
+	}
+	return names, errors.Join(reports...)
+}
+
+// ToolsForServer returns the selected configured server's complete catalog.
+// Callers must treat the returned tool definitions as read-only.
+func ToolsForServer(ctx context.Context, workspace, server string) ([]Tool, error) {
+	s, entries, loadErr := configuredServers(ctx, workspace, func(name string) bool { return name == server })
+	if len(entries) == 0 {
+		return nil, errors.Join(loadErr, fmt.Errorf("MCP server %q is unavailable", server))
+	}
+	return discover(ctx, s, entries[0])
+}
 
 func Tools(ctx context.Context, workspace string) ([]Tool, error) {
 	return ToolsFor(ctx, workspace, nil)
@@ -303,21 +471,10 @@ func Tools(ctx context.Context, workspace string) ([]Tool, error) {
 
 // ToolsFor contacts only the servers admitted by the selected agent profile.
 func ToolsFor(ctx context.Context, workspace string, allows func(string) bool) ([]Tool, error) {
-	s, err := resolve(workspace)
-	if err != nil {
-		return nil, err
-	}
-	entries, loadErr := s.entries()
-	retireChangedMods(s, entries)
+	s, entries, loadErr := configuredServers(ctx, workspace, allows)
 	var tools []Tool
 	reports := []error{loadErr}
 	for _, e := range entries {
-		if allows != nil && !allows(e.Name) {
-			continue
-		}
-		if e.Status != "configured" {
-			continue
-		}
 		if err := ctx.Err(); err != nil {
 			return tools, err
 		}
@@ -338,6 +495,18 @@ func ToolsFor(ctx context.Context, workspace string, allows func(string) bool) (
 // Call must be reached through the harness's normal permission decision.
 // Verify the approved configuration still matches the advertised endpoint.
 func Call(ctx context.Context, workspace, name string, arguments json.RawMessage) (string, error) {
+	return call(ctx, workspace, "", name, nil, arguments)
+}
+
+// CallOnServer executes the exact definition admitted by the caller.
+func CallOnServer(ctx context.Context, workspace, server string, approved Tool, arguments json.RawMessage) (string, error) {
+	if server == "" || approved.fingerprint == "" {
+		return "", errors.New("MCP tool must be discovered and approved before calling")
+	}
+	return call(ctx, workspace, server, approved.Name, &approved, arguments)
+}
+
+func call(ctx context.Context, workspace, server, name string, approved *Tool, arguments json.RawMessage) (string, error) {
 	var args map[string]any
 	if err := json.Unmarshal(arguments, &args); err != nil || args == nil {
 		return "", errors.New("MCP arguments must be a JSON object")
@@ -351,22 +520,37 @@ func Call(ctx context.Context, workspace, name string, arguments json.RawMessage
 		return "", err
 	}
 	for _, decl := range entries {
-		if decl.Status != "configured" {
+		if decl.Status != "configured" || (server != "" && server != decl.Name) {
 			continue
+		}
+		if approved != nil && approved.fingerprint != decl.Fingerprint {
+			return "", errors.New("MCP server configuration changed; review the tool again")
 		}
 		e := modConnection(ctx, s, decl)
-		e.mu.Lock()
-		key, ok := e.names[name]
+		if err := e.lock(ctx); err != nil {
+			return "", err
+		}
+		_, ok := e.names[name]
 		if !ok || e.session == nil || e.fingerprint != decl.Fingerprint {
-			e.mu.Unlock()
+			e.unlock()
 			continue
 		}
-		defer e.mu.Unlock()
-		defaultTimeout := 45 * time.Second
-		if decl.modDir != "" {
-			defaultTimeout = 5 * time.Minute
+		defer e.unlock()
+		catalog, err := e.list(ctx, decl)
+		if err != nil {
+			return "", err
 		}
-		turn, cancel := context.WithTimeout(ctx, msTimeout(decl.mod.Timeout, defaultTimeout))
+		key, ok := e.names[name]
+		if !ok || e.listedAt != e.changes.Load() {
+			return "", errors.New("MCP tool catalog changed; retry discovery")
+		}
+		if approved != nil {
+			i := sort.Search(len(catalog), func(i int) bool { return catalog[i].Name >= name })
+			if i == len(catalog) || catalog[i].Name != name || catalog[i].Description != approved.Description || !bytes.Equal(catalog[i].InputSchema, approved.InputSchema) {
+				return "", errors.New("MCP tool definition changed; review the tool again")
+			}
+		}
+		turn, cancel := context.WithTimeout(ctx, decl.operationTimeout())
 		defer cancel()
 		res, err := e.session.CallTool(turn, &sdk.CallToolParams{Name: key, Arguments: arguments})
 		if err != nil {

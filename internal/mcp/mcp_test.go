@@ -166,7 +166,7 @@ func TestStandaloneWindowsStdioTrustAndStreamableHTTP(t *testing.T) {
 		}
 		handler.ServeHTTP(w, r)
 	}))
-	defer httpServer.Close()
+	t.Cleanup(httpServer.Close) // The MCP client closes its notification stream first.
 	t.Setenv("DFX_TEST_MCP_TOKEN", "test")
 	run("add", "--global", "--header", "Authorization=Bearer ${DFX_TEST_MCP_TOKEN}", "--no-login", "httpfixture", httpServer.URL)
 	if s := list("httpfixture"); s.Source != "profile" || s.Transport != "http" {

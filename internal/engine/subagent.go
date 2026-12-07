@@ -264,7 +264,7 @@ func (c *Client) WorkerSession(name string) (string, error) {
 	return w.id, nil
 }
 
-func (c *Client) runSubagent(ctx context.Context, call conversation.Call) (string, error) {
+func (c *Client) runSubagent(ctx context.Context, call conversation.Call, queue *SteeringQueue) (string, error) {
 	var a workerRequest
 	if err := json.Unmarshal(call.Arguments, &a); err != nil {
 		return "", err
@@ -283,7 +283,13 @@ func (c *Client) runSubagent(ctx context.Context, call conversation.Call) (strin
 	case "list", "status":
 		return c.AgentStatus(a.Agent)
 	case "wait":
-		if err := c.waitChildren(ctx, a.Agent); err != nil {
+		wait, endWait := queue.interruptible(ctx)
+		err := c.waitChildren(wait, a.Agent)
+		steered := endWait()
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if err != nil && !steered {
 			return "", err
 		}
 		return c.AgentStatus(a.Agent)

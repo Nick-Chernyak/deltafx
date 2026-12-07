@@ -51,6 +51,7 @@ type Actions struct {
 	Send            func(chatID, text string, pics []images.Image) error
 	Steer           func(chatID, text string, pics []images.Image) error
 	Cancel          func(chatID string) error
+	CancelRequest   func(chatID, requestID string) error
 	Answer          func(chatID, requestID, optionID string) error
 	Activate        func(chatID string) error
 	Login           func(provider string) *exec.Cmd
@@ -76,6 +77,15 @@ type savedDraft struct {
 	editor editor
 	pics   []images.Image
 }
+
+// Tied to the visible turn so a delayed timer or a switch to another
+// chat cannot confirm cancellation of unrelated work.
+type stopGesture struct {
+	thread *thread
+	until  time.Time
+	clear  bool
+}
+
 type thread struct {
 	approvalSince time.Time
 	mode          string
@@ -177,6 +187,7 @@ type Model struct {
 	themeName       string
 	clock           func() time.Time
 	alarm           *motionAlarm
+	stopGesture     stopGesture
 	reducedMotion   bool
 	blurred         bool
 	reuseTranscript bool
@@ -351,6 +362,10 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		return cmd
 	}
 	switch v := msg.(type) {
+	case stopGesture:
+		if m.stopGesture == v {
+			m.stopGesture = stopGesture{}
+		}
 	case providerOptions:
 		if m.dialog.kind == "provider" && m.dialog.serial == v.serial {
 			if v.err != nil {
@@ -394,6 +409,7 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		m.width, m.height = max(1, v.Width), max(1, v.Height)
 		m.showNavCursor(m.navItems())
 	case tea.BlurMsg:
+		m.stopGesture = stopGesture{}
 		m.blurred = true
 		m.nav.clearRenameClick()
 	case tea.FocusMsg:
@@ -468,6 +484,7 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 			m.dialog.input.insert(plain(v.text))
 		}
 	case tea.MouseMsg:
+		m.stopGesture = stopGesture{}
 		return m.mouse(v)
 	case tea.KeyMsg:
 		return m.key(v)
@@ -479,6 +496,12 @@ func (m *Model) record(ev Event) {
 	t := m.threads[ev.ChatID]
 	if t == nil {
 		return
+	}
+	if m.stopGesture.thread == t {
+		switch ev.Kind {
+		case "done", "reset", "steer-started", "question", "permission", "request-ended", "busy":
+			m.stopGesture = stopGesture{}
+		}
 	}
 	switch ev.Kind {
 	case "mode":
@@ -596,6 +619,16 @@ func (m *Model) record(ev Event) {
 		if d, ok := t.popSteering(); ok && t.restoreDraft(d) {
 			t.status = "Unsent follow-up restored. Enter to send."
 		}
+	case "steer-started":
+		// The engine promoted the oldest accepted input to a fresh turn.
+		// The composer can already contain later, unsubmitted text or images.
+		t.busy, t.promptActive, t.pending, t.question = false, false, nil, nil
+		t.sent = nil
+		d, ok := t.popSteering()
+		if !ok {
+			d.editor.insert(ev.Text)
+		}
+		m.startPrompt(t, d)
 	case "error":
 		t.feedback.failed = true
 		t.feedback.finished = time.Time{}
@@ -907,6 +940,9 @@ func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
 }
 
 func (m *Model) key(k tea.KeyMsg) tea.Cmd {
+	if k.Type != tea.KeyEsc || m.dialog.kind != "" || m.nav.focus || m.selection != nil {
+		m.stopGesture = stopGesture{}
+	}
 	if m.dialog.kind != "" {
 		return m.handleDialog(k)
 	}
@@ -1032,7 +1068,7 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 				t.details = 0
 			}
 		case "esc":
-			return m.cancel(c.ID, t)
+			return m.cancelRequest(c.ID, t, p.RequestID)
 		}
 		return nil
 	}
@@ -1059,7 +1095,16 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		}
 	case "esc":
 		if t.busy {
+			if accepted, cmd := m.pressEscape(t, false); !accepted {
+				return cmd
+			}
 			return m.cancel(c.ID, t)
+		}
+		if t.hasDraft() && t.reading == 0 {
+			if accepted, cmd := m.pressEscape(t, true); !accepted {
+				return cmd
+			}
+			t.draft, t.pics = editor{}, nil
 		}
 		t.status = ""
 		m.status = ""
@@ -1098,22 +1143,9 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 			t.status = err.Error()
 			return nil
 		}
-		display := string(t.draft.text)
-		if len(t.pics) > 0 {
-			var names []string
-			for _, p := range t.pics {
-				names = append(names, p.Name)
-			}
-			display = strings.TrimRight(display, "\n") + "\n▧ " + strings.Join(names, " · ")
-		}
-		t.entries = append(t.entries, entry{Message: Message{"user", strings.TrimSpace(display)}})
-		t.sent = &savedDraft{t.draft, t.pics}
+		m.startPrompt(t, savedDraft{t.draft, t.pics})
 		t.draft = editor{}
 		t.pics = nil
-		t.startActivity(m.now())
-		t.busy, t.promptActive = true, true
-		t.scroll = 0
-		t.status = ""
 		m.status = ""
 		return nil
 	default:
@@ -1136,7 +1168,56 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// Ordinary work requires two presses in one second. Clearing a draft uses
+// the shorter half-second gesture, and can never confirm stopping a turn.
+func (m *Model) pressEscape(t *thread, clear bool) (bool, tea.Cmd) {
+	now := m.now()
+	if g := m.stopGesture; g.thread == t && g.clear == clear && !now.After(g.until) {
+		m.stopGesture = stopGesture{}
+		return true, nil
+	}
+	delay := time.Second
+	if clear {
+		delay /= 2
+	}
+	g := stopGesture{thread: t, until: now.Add(delay), clear: clear}
+	m.stopGesture = g
+	return false, tea.Tick(delay, func(time.Time) tea.Msg { return g })
+}
+
+func (m *Model) cancelRequest(id string, t *thread, request string) tea.Cmd {
+	m.stopGesture = stopGesture{}
+	if m.act.CancelRequest == nil {
+		return m.cancel(id, t)
+	}
+	if err := m.act.CancelRequest(id, request); err != nil {
+		t.status = err.Error()
+		if t.question != nil {
+			t.question.notice = t.status
+		}
+	}
+	return nil
+}
+
+func (m *Model) startPrompt(t *thread, d savedDraft) {
+	display := string(d.editor.text)
+	if len(d.pics) > 0 {
+		var names []string
+		for _, p := range d.pics {
+			names = append(names, p.Name)
+		}
+		display = strings.TrimRight(display, "\n") + "\n▧ " + strings.Join(names, " · ")
+	}
+	t.entries = append(t.entries, entry{Message: Message{"user", strings.TrimSpace(display)}})
+	t.sent = &d
+	t.startActivity(m.now())
+	t.busy, t.promptActive = true, true
+	t.scroll = 0
+	t.status = ""
+}
+
 func (m *Model) cancel(id string, t *thread) tea.Cmd {
+	m.stopGesture = stopGesture{}
 	if m.act.Cancel != nil {
 		if err := m.act.Cancel(id); err != nil {
 			t.status = err.Error()

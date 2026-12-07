@@ -57,7 +57,7 @@ func (r fileChange) beforeDigest() string {
 	return contentDigest(r.Before)
 }
 
-func (c *Client) executeCall(ctx context.Context, call conversation.Call, known map[string]bool) (string, error) {
+func (c *Client) executeCall(ctx context.Context, call conversation.Call, known map[string]bool, queue *SteeringQueue) (string, error) {
 	if !c.allowsWorkerTool(call.Name) || (c.j.ParentID != "" && c.workerAccess() == "read-only" && needsReview(call.Name)) {
 		return "", errors.New("tool unavailable under this worker’s permissions")
 	}
@@ -74,9 +74,9 @@ func (c *Client) executeCall(ctx context.Context, call conversation.Call, known 
 	case "ask_user_question":
 		return c.askQuestions(ctx, call)
 	case "subagent":
-		return c.runSubagent(ctx, call)
+		return c.runSubagent(ctx, call, queue)
 	case "shell", "run_command":
-		return c.runShell(ctx, call.Arguments)
+		return c.runShell(ctx, call.Arguments, queue)
 	case "write_file", "edit_file":
 		return applyWrite(ctx, c.j.Workspace, call, c)
 	default:

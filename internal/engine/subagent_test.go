@@ -135,7 +135,7 @@ func TestSubagentParallelHandoffAndResume(t *testing.T) {
 	if _, err := child.Configure(ctx, "mode", "yolo"); err == nil {
 		t.Fatal("changed worker permissions")
 	}
-	if _, err := child.runSubagent(ctx, workerCall("message", "nested", "task")); err == nil {
+	if _, err := child.runSubagent(ctx, workerCall("message", "nested", "task"), nil); err == nil {
 		t.Fatal("recursive spawn")
 	}
 	child.Close()
@@ -144,7 +144,7 @@ func TestSubagentParallelHandoffAndResume(t *testing.T) {
 	if err != nil || !strings.Contains(sum, "blue-heron") {
 		t.Fatal(sum, err)
 	}
-	if _, err = c.runSubagent(ctx, workerCall("close", "verify", "")); err != nil {
+	if _, err = c.runSubagent(ctx, workerCall("close", "verify", ""), nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = c.WorkerSummary("verify"); err == nil {
@@ -181,7 +181,7 @@ func TestSubagentStopCanBeMonitoredWhileParentBusy(t *testing.T) {
 	if err != nil || !strings.Contains(s, "stopped") {
 		t.Fatal(s, err)
 	}
-	if _, err = c.runSubagent(ctx, workerCall("message", "../other", "Hi")); err == nil {
+	if _, err = c.runSubagent(ctx, workerCall("message", "../other", "Hi"), nil); err == nil {
 		t.Fatal("accepted invalid worker name")
 	}
 	c.Close()

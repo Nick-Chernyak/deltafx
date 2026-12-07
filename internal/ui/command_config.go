@@ -117,7 +117,7 @@ func (m *Model) modelLabels(c *Chat) (model, effort string) {
 
 func (m *Model) configure(id, key, value string) tea.Cmd {
 	if t := m.threads[id]; t != nil && (t.busy || t.loading) {
-		t.status = "Wait for this turn to finish, or press Esc to stop it."
+		t.status = "Wait for this turn to finish, or press Esc twice to stop it."
 		m.dialog = dialog{}
 		return nil
 	}

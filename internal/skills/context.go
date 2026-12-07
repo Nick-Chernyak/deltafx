@@ -208,6 +208,12 @@ func (c Catalog) PromptContext(prompt string) (string, []string, error) {
 // Ignore quoted examples, Markdown code and tokens embedded in another word.
 type reference struct{ name, path string }
 
+// HasSelection uses the same workspace names and quoting rules as PromptContext.
+func (c Catalog) HasSelection(text string) bool {
+	list, _ := c.List()
+	return len(mentioned(text, list)) > 0
+}
+
 func mentioned(prompt string, list []Skill) []reference {
 	s := strings.TrimSpace(prompt)
 	var names []reference

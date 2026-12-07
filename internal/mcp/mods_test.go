@@ -119,4 +119,7 @@ func TestModMCPPrecedenceAndRequired(t *testing.T) {
 	if _, err = Tools(context.Background(), s.workspace); !errors.Is(err, ErrRequiredServer) {
 		t.Fatal(err)
 	}
+	if _, err = ServersFor(context.Background(), s.workspace, nil); !errors.Is(err, ErrRequiredServer) {
+		t.Fatal("required server was advertised without being ready", err)
+	}
 }

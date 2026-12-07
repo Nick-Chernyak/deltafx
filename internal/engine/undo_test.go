@@ -18,7 +18,7 @@ func trackTestFile(t *testing.T, c *Client, name string, args map[string]string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.executeCall(context.Background(), conversation.Call{Name: name, Arguments: raw}, map[string]bool{name: true}); err != nil {
+	if _, err := c.executeCall(context.Background(), conversation.Call{Name: name, Arguments: raw}, map[string]bool{name: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 }

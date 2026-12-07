@@ -82,8 +82,13 @@ func (m *Model) questionKey(chat string, t *thread, key tea.KeyMsg) tea.Cmd {
 	if q.editing {
 		switch key.String() {
 		case "esc":
-			q.editing = false
-			q.notice = ""
+			if len(q.input.text) == 0 {
+				return m.cancelRequest(chat, t, q.request)
+			}
+			if accepted, cmd := m.pressEscape(t, true); !accepted {
+				return cmd
+			}
+			q.input, q.notice = editor{}, ""
 		case "enter":
 			answer(string(q.input.text))
 		case "ctrl+p", "ctrl+v", "f4":
@@ -117,7 +122,7 @@ func (m *Model) questionKey(chat string, t *thread, key tea.KeyMsg) tea.Cmd {
 			q.goTo(q.index - 1)
 		}
 	case "esc":
-		submit("")
+		return m.cancelRequest(chat, t, q.request)
 	case "enter":
 		if q.pick < 0 {
 			return nil
@@ -178,12 +183,18 @@ func (m *Model) questionRows(q *questionPage, height int) []string {
 			lines = append(lines, "   "+accent.Render(uiLabel("┃ "))+s)
 		}
 	}
-	hint := uiLabel("↑↓ choose   Enter answer   Esc skip")
+	hint := uiLabel("↑↓ choose   Enter answer   Esc stop turn")
 	if q.index > 0 {
 		hint += uiLabel("   ← previous")
 	}
 	if q.editing {
-		hint = "Enter answer   Ctrl+J newline   Esc options"
+		hint = "Enter answer   Ctrl+J newline   Esc stop turn"
+		if len(q.input.text) > 0 {
+			hint = "Enter answer   Ctrl+J newline   Esc twice to clear"
+			if g := m.stopGesture; g.clear && g.thread.question == q && !m.now().After(g.until) {
+				hint = "Esc again to clear answer"
+			}
+		}
 	}
 	tail := strings.Split(ansi.Wrap("  "+hint, max(1, m.width-1), ""), "\n")
 	if q.notice != "" {
