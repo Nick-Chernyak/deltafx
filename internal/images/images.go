@@ -1,4 +1,4 @@
-// Package images prepares clipboard and file attachments for FX's ACP input.
+// Package images prepares clipboard and file attachments for the provider adapters.
 package images
 
 import (
@@ -22,8 +22,7 @@ type Image struct {
 
 var ErrNoImage = errors.New("no image on clipboard")
 
-// FX limits each encoded image to 5 MiB and a whole JSON-RPC frame to 8 MiB.
-// Keep space for the non-image fields. The engine checks the complete frame.
+// Bound decoding, memory use and encoded request size for both providers.
 const (
 	maxEncoded = 5 << 20
 	maxFile    = maxEncoded / 4 * 3
@@ -39,12 +38,12 @@ func ValidateBatch(batch []Image) error {
 	size := 0
 	for _, img := range batch {
 		if len(img.Data) > maxEncoded {
-			return fmt.Errorf("%s is too large for FX", img.Name)
+			return fmt.Errorf("%s is too large for this chat", img.Name)
 		}
 		size += len(img.Data)
 	}
 	if size > maxBatch {
-		return errors.New("these images exceed FX's message size limit; use smaller images or send them in separate messages")
+		return errors.New("these images exceed the attachment limit; use smaller images or send them in separate messages")
 	}
 	return nil
 }
@@ -86,18 +85,18 @@ func readFile(path string) (Image, error) {
 		return Image{}, fmt.Errorf("%s is not a regular file", name)
 	}
 	if info.Size() > maxFile {
-		return Image{}, fmt.Errorf("%s exceeds FX's per-image limit of 3.75 MiB; use a smaller copy", name)
+		return Image{}, fmt.Errorf("%s exceeds the per-image limit of 3.75 MiB; use a smaller copy", name)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxFile+1))
 	if err != nil {
 		return Image{}, err
 	}
-	return encode(name, raw)
+	return FromBytes(name, raw)
 }
 
-func encode(name string, raw []byte) (Image, error) {
+func FromBytes(name string, raw []byte) (Image, error) {
 	if len(raw) > maxFile {
-		return Image{}, fmt.Errorf("%s exceeds FX's per-image limit of 3.75 MiB", name)
+		return Image{}, fmt.Errorf("%s exceeds the per-image limit of 3.75 MiB", name)
 	}
 	var width, height int
 	var mime string
@@ -111,12 +110,12 @@ func encode(name string, raw []byte) (Image, error) {
 		width, height, mime = cfg.Width, cfg.Height, "image/"+format
 	}
 	if width <= 0 || height <= 0 || width > maxSide || height > maxSide {
-		return Image{}, fmt.Errorf("%s: FX accepts images up to %d pixels per side", name, maxSide)
+		return Image{}, fmt.Errorf("%s: the chat accepts images up to %d pixels per side", name, maxSide)
 	}
 	return Image{Name: name, MIME: mime, Data: base64.StdEncoding.EncodeToString(raw)}, nil
 }
 
-// Read only the WebP canvas header. The bytes are passed through to FX.
+// Read only the WebP canvas header. The bytes are passed to the provider.
 func webpDimensions(b []byte) (int, int, bool) {
 	if len(b) < 25 || string(b[:4]) != "RIFF" || string(b[8:12]) != "WEBP" {
 		return 0, 0, false
@@ -146,18 +145,18 @@ func webpDimensions(b []byte) (int, int, bool) {
 }
 
 // Encode ordinary screenshots losslessly. A photo-heavy desktop can exceed
-// FX's per-image limit as PNG, in which case JPEG usually fits.
+// the per-image limit as PNG, in which case JPEG usually fits.
 func encodeScreenshot(pixels image.Image) (Image, error) {
 	var out bytes.Buffer
 	if err := png.Encode(&out, pixels); err != nil {
 		return Image{}, err
 	}
 	if out.Len() <= maxFile {
-		return encode("screenshot.png", out.Bytes())
+		return FromBytes("screenshot.png", out.Bytes())
 	}
 	out.Reset()
 	if err := jpeg.Encode(&out, pixels, &jpeg.Options{Quality: 80}); err != nil {
 		return Image{}, err
 	}
-	return encode("screenshot.jpg", out.Bytes())
+	return FromBytes("screenshot.jpg", out.Bytes())
 }

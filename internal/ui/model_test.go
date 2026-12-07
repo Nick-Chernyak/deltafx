@@ -9,7 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
-	"fxnook/internal/images"
+	"deltafx/internal/images"
 )
 
 func testUI(a Actions) *Model {
@@ -69,7 +69,6 @@ func TestPermissionRequiresExplicitSelectionAndTargetsOriginalChat(t *testing.T)
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyShiftTab})
 	m.key(tea.KeyMsg{Type: tea.KeyDown})
-	m.key(tea.KeyMsg{Type: tea.KeyDown})
 	m.key(tea.KeyMsg{Type: tea.KeyEnter})
 	if reply != "one42deny" {
 		t.Fatal(reply)
@@ -84,7 +83,7 @@ func TestEventsMergeAndEscapeTerminalControls(t *testing.T) {
 	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "t", Status: "completed"})
 	m.record(Event{ChatID: "one", Kind: "notice", Text: "one\x1b]0;INJECTED\a\x1b[2Jtwo\x07"})
 	s := ansi.Strip(m.View())
-	if strings.Contains(s, "INJECTED") || strings.ContainsAny(s, "\x07\x1b") || !strings.Contains(s, "onetwo") || !strings.Contains(s, "before after") || strings.Count(s, "tool · completed") != 1 {
+	if strings.Contains(s, "INJECTED") || strings.ContainsAny(s, "\x07\x1b") || !strings.Contains(s, "onetwo") || !strings.Contains(s, "before after") || strings.Count(s, "✓ read") != 1 {
 		t.Fatal(s)
 	}
 }
@@ -150,7 +149,7 @@ func TestCloseConfirmationKeepsDraftOnAbortAndDropsLateEvents(t *testing.T) {
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlK})
 	m.key(tea.KeyMsg{Type: tea.KeyDown})
 	m.key(tea.KeyMsg{Type: tea.KeyEnter})
-	if !strings.Contains(m.View(), "Saved chats stay in FX") {
+	if !strings.Contains(m.View(), "Saved chats stay in history") {
 		t.Fatal(m.View())
 	}
 	cmd := m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})

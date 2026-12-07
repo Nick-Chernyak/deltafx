@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"strings"
 	"sync"
 
-	"fxnook/internal/catalog"
-	"fxnook/internal/engine"
-	"fxnook/internal/images"
-	"fxnook/internal/ui"
+	"deltafx/internal/catalog"
+	"deltafx/internal/engine"
+	"deltafx/internal/images"
+	"deltafx/internal/mcp"
+	"deltafx/internal/providers"
+	"deltafx/internal/ui"
 )
 
 type chatProcess struct {
@@ -57,12 +58,17 @@ func (a *app) actions() ui.Actions {
 		},
 		NewChat: func(w, p string) (ui.State, error) { s, err := a.store.NewChat(w, p); return screenState(s), err },
 		Select:  a.store.Select, Activate: a.activate, Send: a.send, Cancel: a.cancelTurn, Answer: a.answer, CloseTab: a.closeTab,
-		Login: func(provider string) *exec.Cmd {
-			if provider == "claude" {
-				return exec.Command("claude", "auth", "login", "--claudeai")
+		Direct: a.direct, Configure: a.configure, MCPCommand: a.mcpCommand,
+		MCPChanged: func(id string, global bool) {
+			if global {
+				go mcp.Invalidate("")
+				return
 			}
-			return exec.Command(a.exe, "login", "codex")
+			if path, err := a.workspacePath(id); err == nil {
+				go mcp.Invalidate(path)
+			}
 		},
+		History: a.history, Resume: a.resume, Login: providers.Login,
 		Events: a.events,
 	}
 }
@@ -86,9 +92,19 @@ func (a *app) info(id string) (catalog.Workspace, catalog.Chat, error) {
 	return w, c, nil
 }
 
-// open attaches the FX session to this tab before accepting its first prompt.
+// open attaches the saved session to this tab before accepting its first prompt.
 func (a *app) open(w catalog.Workspace, c catalog.Chat) (*engine.Client, error) {
-	client, err := engine.Open(a.ctx, a.exe, c.Provider, w.Path, c.Session, func(raw engine.Event) {
+	if c.Legacy != "" && c.Session == "" {
+		session, err := engine.ImportLegacy(c.Legacy, w.Path, c.Provider, c.Title)
+		if err != nil {
+			return nil, err
+		}
+		if err = a.store.Bind(c.ID, session); err != nil {
+			return nil, err
+		}
+		c.Session = session
+	}
+	client, err := engine.Open(a.ctx, c.Provider, w.Path, c.Session, func(raw engine.Event) {
 		ev := ui.Event{ChatID: c.ID, Kind: raw.Kind, Text: raw.Text, RequestID: raw.RequestID,
 			MessageID: raw.MessageID, ToolID: raw.ToolID, Status: raw.Status}
 		for _, o := range raw.Options {
@@ -102,7 +118,7 @@ func (a *app) open(w catalog.Workspace, c catalog.Chat) (*engine.Client, error) 
 	if c.Session == "" {
 		if err = a.store.Bind(c.ID, client.ID); err != nil {
 			client.Close()
-			return nil, fmt.Errorf("save FX session reference: %w", err)
+			return nil, fmt.Errorf("save session reference: %w", err)
 		}
 	}
 	return client, nil
@@ -118,7 +134,7 @@ func (a *app) activate(id string) error {
 	if err != nil {
 		return err
 	}
-	if c.Session == "" {
+	if c.Session == "" && c.Legacy == "" {
 		return nil
 	}
 	if a.chats[id] != nil {
@@ -134,7 +150,7 @@ func (a *app) activate(id string) error {
 		if err != nil && c.Pending && strings.EqualFold(err.Error(), "session not found") {
 			err = a.store.ForgetPending(id, c.Session)
 			if err == nil {
-				a.emit(ui.Event{ChatID: id, Kind: "notice", Text: "The previous turn ended before FX saved it. This tab is ready for a new message."})
+				a.emit(ui.Event{ChatID: id, Kind: "notice", Text: "The previous turn ended before it was saved. This tab is ready for a new message."})
 			}
 		}
 		a.mu.Lock()
@@ -163,7 +179,7 @@ func (a *app) send(id, text string, pics []images.Image) error {
 		return err
 	}
 	p := a.chats[id]
-	if p == nil && c.Session != "" {
+	if p == nil && (c.Session != "" || c.Legacy != "") {
 		a.mu.Unlock()
 		if err = a.activate(id); err != nil {
 			return err

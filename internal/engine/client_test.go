@@ -1,149 +1,335 @@
 package engine
 
 import (
-	"bufio"
+	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"deltafx/internal/conversation"
+	"deltafx/internal/mcp"
 )
 
-// An ACP peer in a real subprocess. It provides deterministic streaming and
-// permission round-trips without contacting either subscription.
-func TestPeer(t *testing.T) {
-	if os.Getenv("NOOK_ENGINE_TEST_PEER") != "1" {
-		return
-	}
-	writer := json.NewEncoder(os.Stdout)
-	scanner := bufio.NewScanner(os.Stdin)
-	var turnID json.RawMessage
-	for scanner.Scan() {
-		var m packet
-		if err := json.Unmarshal(scanner.Bytes(), &m); err != nil {
-			os.Exit(2)
-		}
-		switch m.Method {
-		case "session/prompt":
-			var p struct {
-				Prompt []struct{ Type, Data, MimeType string }
-			}
-			if json.Unmarshal(m.Params, &p) != nil || len(p.Prompt) != 3 || p.Prompt[1].Data != "AQ==" || p.Prompt[2].MimeType != "image/png" {
-				os.Exit(3)
-			}
-			turnID = m.ID
-			fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"type":"text","text":"hello"}}}}`)
-			fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{"toolCall":{"title":"Read","rawInput":{"path":"a.go"}},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"}]}}`)
-		case "":
-			if !strings.Contains(string(m.Result), `"optionId":"allow_once"`) {
-				continue
-			}
-			_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "id": turnID, "result": map[string]string{"stopReason": "end_turn"}})
-		case "session/cancel":
-			_ = writer.Encode(map[string]any{"jsonrpc": "2.0", "id": turnID, "result": map[string]string{"stopReason": "cancelled"}})
-		}
-	}
-	os.Exit(0)
+func testWorkspace(t *testing.T) string {
+	t.Helper()
+	t.Setenv("DFX_HOME", t.TempDir())
+	return t.TempDir()
 }
 
-func TestStreamingImagesApprovalAndCancel(t *testing.T) {
-	cmd := exec.Command(os.Args[0], "-test.run=^TestPeer$")
-	cmd.Env = append(os.Environ(), "NOOK_ENGINE_TEST_PEER=1")
-	events := make(chan Event, 8)
-	c, err := start(cmd, func(e Event) { events <- e })
+func openTestChat(t *testing.T, workspace, id string, emit func(Event)) *Client {
+	t.Helper()
+	c, err := Open(context.Background(), "codex", workspace, id, emit)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
-	c.ID = "test-chat"
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	for _, mode := range []string{"allow", "cancel", "context", "allow"} {
-		turn, stop := context.WithCancel(ctx)
-		result := make(chan error, 1)
-		go func() { result <- c.Prompt(turn, "compare", []Image{{"AQ==", "image/png"}, {"Ag==", "image/png"}}) }()
-		if e := nextEvent(t, events); e.Kind != "text" || e.MessageID != "m1" || e.Text != "hello" {
-			t.Fatalf("stream: %+v", e)
-		}
-		request := nextEvent(t, events)
-		if request.Kind != "permission" || !strings.Contains(request.Text, "a.go") {
-			t.Fatalf("permission: %+v", request)
-		}
-		if err = c.Answer(request.RequestID, "invented"); err == nil {
-			t.Fatal("unexpected permission accepted")
-		}
-		switch mode {
-		case "cancel":
-			err = c.Cancel()
-		case "context":
-			stop()
-			err = nil
-		default:
-			err = c.Answer(request.RequestID, request.Options[0].ID)
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case err := <-result:
-			if mode != "allow" && err != context.Canceled || mode == "allow" && err != nil {
-				t.Fatal(err)
-			}
-		case <-ctx.Done():
-			t.Fatal("turn did not finish")
-		}
-		stop()
-		if err = c.Answer(request.RequestID, "allow_once"); err == nil {
-			t.Fatal("stale permission accepted")
-		}
-	}
+	t.Cleanup(c.Close)
+	return c
 }
 
-func nextEvent(t *testing.T, events chan Event) Event {
-	t.Helper()
-	select {
-	case e := <-events:
-		return e
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for FX")
-	}
-	return Event{}
-}
-
-// Opt in to probing the installed FX Windows fork without a model request.
-func TestInstalledHandshakeAndLoad(t *testing.T) {
-	exe := os.Getenv("NOOK_TEST_FX")
-	if exe == "" {
-		t.Skip("set NOOK_TEST_FX to a local FX Windows executable")
-	}
-	root, workspace := t.TempDir(), t.TempDir()
-	t.Setenv("FX_HOME", root)
-	const settings = `{"providers":{"claude-code":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:1/v1","auth":{"type":"bearer","env":"FX_LAB_CLAUDE_BRIDGE_KEY"},"model_defaults":{"context_window":200000,"max_output_tokens":16384,"supports_tool_use":true,"supports_vision":true},"model_metadata":{"claude-code":{}}}},"models":{"claude-code":"claude-code"}}`
-	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(settings), 0600); err != nil {
+func TestTurnReviewsEachMutationAndStreamsAnswer(t *testing.T) {
+	dir := testWorkspace(t)
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("Use Go in this workspace."), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, provider := range []string{"claude", "codex"} {
-		t.Run(provider, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			c, err := Open(ctx, exe, provider, workspace, "", nil)
-			if provider == "codex" && err != nil && strings.Contains(err.Error(), "fx login codex") {
-				t.Log("isolated FX profile requires a Codex login")
-				return
+	var client *Client
+	var allowed, denied, streamed bool
+	var states []string
+	client = openTestChat(t, dir, "", func(ev Event) {
+		switch ev.Kind {
+		case "permission":
+			if err := client.Answer("invalid-request", "allow"); err == nil {
+				t.Error("accepted a stale permission ID")
 			}
-			if err != nil {
+			if err := client.Answer(ev.RequestID, "always"); err == nil {
+				t.Error("accepted an unknown permission option")
+			}
+			var choice string
+			switch ev.ToolID {
+			case "w1":
+				denied = true
+				choice = "deny"
+			case "w2":
+				allowed = true
+				choice = "allow"
+			default:
+				t.Fatalf("unexpected permission event for %q", ev.ToolID)
+			}
+			if err := client.Answer(ev.RequestID, choice); err != nil {
 				t.Fatal(err)
 			}
-			defer c.Close()
-			// Until the first model turn an empty session exists only in this process.
-			err = c.call(ctx, "session/load", map[string]any{"cwd": workspace, "sessionId": c.ID, "mcpServers": []any{}}, nil)
-			if err != nil {
-				t.Fatal(err)
+			if err := client.Answer(ev.RequestID, choice); err == nil {
+				t.Error("reused a consumed permission")
 			}
-		})
+		case "tool":
+			states = append(states, ev.ToolID+" "+ev.Status)
+		case "text":
+			if ev.Text == "finished" {
+				streamed = true
+			}
+		}
+	})
+	step := 0
+	client.complete = func(_ context.Context, req conversation.Request, chunk func(string)) (conversation.Reply, error) {
+		step++
+		switch step {
+		case 1:
+			if req.Provider != "codex" || !strings.Contains(req.System, "Use Go in this workspace.") {
+				t.Fatal("missing provider or workspace instructions")
+			}
+			if len(req.Messages) != 1 || req.Messages[0].Role != "user" || len(req.Messages[0].Images) != 2 {
+				t.Fatalf("initial message: %#v", req.Messages)
+			}
+			return conversation.Reply{Calls: []conversation.Call{
+				{ID: "w1", Name: "write_file", Arguments: []byte(`{"path":"denied.txt","content":"denied"}`)},
+				{ID: "w2", Name: "write_file", Arguments: []byte(`{"path":"allowed.txt","content":"allowed"}`)},
+				{ID: "r", Name: "read_file", Arguments: []byte(`{"path":"allowed.txt"}`)},
+			}}, nil
+		case 2:
+			if len(req.Messages) != 5 {
+				t.Fatalf("missing tool results: %#v", req.Messages)
+			}
+			if result := req.Messages[2]; result.CallID != "w1" || !strings.Contains(result.Text, "denied") {
+				t.Fatalf("denied tool result: %#v", result)
+			}
+			if result := req.Messages[4]; result.CallID != "r" || result.Text != "allowed" {
+				t.Fatalf("read tool result: %#v", result)
+			}
+			chunk("finished")
+			return conversation.Reply{}, nil
+		default:
+			t.Fatal("unexpected completion after final reply")
+			return conversation.Reply{}, nil
+		}
+	}
+	if err := client.Prompt(context.Background(), "perform changes", []Image{{Data: "YQ==", MIME: "image/png"}, {Data: "Yg==", MIME: "image/png"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "denied.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("denied write: %v", err)
+	}
+	if !denied || !allowed || !streamed || strings.Join(states, ",") != "w1 running,w1 failed,w2 running,w2 finished,r running,r finished" {
+		t.Fatalf("review=%v/%v streamed=%v tool events=%v", denied, allowed, streamed, states)
+	}
+	j, err := readJournal(client.ID)
+	if err != nil || j.Title != "perform changes" || len(j.Messages) != 6 || j.Messages[5].Text != "finished" {
+		t.Fatalf("saved journal: %#v %v", j, err)
+	}
+}
+
+func TestResumeAndForkKeepIndependentHistories(t *testing.T) {
+	dir := testWorkspace(t)
+	ctx := context.Background()
+	start := openTestChat(t, dir, "", nil)
+	if _, err := start.Configure(ctx, "mode", "read-only"); err != nil {
+		t.Fatal(err)
+	}
+	start.complete = func(_ context.Context, req conversation.Request, _ func(string)) (conversation.Reply, error) {
+		for _, tool := range req.Tools {
+			if needsReview(tool.Name) {
+				t.Fatalf("advertised %s in read-only mode", tool.Name)
+			}
+		}
+		return conversation.Reply{Text: "first answer"}, nil
+	}
+	if err := start.Prompt(ctx, "first turn", nil); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := Open(ctx, "codex", dir, start.ID, nil); err == nil {
+		other.Close()
+		t.Fatal("opened the same journal twice")
+	}
+	branch, err := start.Fork()
+	if err != nil || branch.ID == start.ID {
+		t.Fatalf("fork: %#v %v", branch, err)
+	}
+	start.Close()
+	if other, err := Open(ctx, "claude", dir, start.ID, nil); err == nil {
+		other.Close()
+		t.Fatal("opened journal with different provider")
+	}
+	if other, err := Open(ctx, "codex", t.TempDir(), start.ID, nil); err == nil {
+		other.Close()
+		t.Fatal("opened journal in different workspace")
+	}
+	var replay []string
+	child := openTestChat(t, dir, branch.ID, func(e Event) {
+		if e.Kind == "user" || e.Kind == "text" {
+			replay = append(replay, e.Text)
+		}
+		if e.Kind == "permission" {
+			t.Fatal("read-only mode requested approval")
+		}
+	})
+	if strings.Join(replay, "/") != "first turn/first answer" {
+		t.Fatalf("forked replay: %v", replay)
+	}
+	child.complete = func(_ context.Context, req conversation.Request, _ func(string)) (conversation.Reply, error) {
+		switch last := req.Messages[len(req.Messages)-1]; last.Role {
+		case "user":
+			return conversation.Reply{Calls: []conversation.Call{{ID: "write", Name: "write_file", Arguments: []byte(`{"path":"forbidden.txt","content":"forbidden"}`)}}}, nil
+		case "tool":
+			if !strings.Contains(last.Text, "read-only") {
+				t.Fatalf("missing read-only denial: %#v", last)
+			}
+		default:
+			t.Fatalf("unexpected last message: %#v", last)
+		}
+		return conversation.Reply{Text: "child only"}, nil
+	}
+	if err := child.Prompt(ctx, "child turn", nil); err != nil {
+		t.Fatal(err)
+	}
+	child.Close()
+	if _, err := os.Stat(filepath.Join(dir, "forbidden.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read-only write: %v", err)
+	}
+	replay = nil
+	resumed := openTestChat(t, dir, start.ID, func(e Event) { replay = append(replay, e.Text) })
+	if strings.Join(replay, "/") != "first turn/first answer" {
+		t.Fatalf("parent replay: %v", replay)
+	}
+	if err := DeleteSession(resumed.ID, dir); err == nil {
+		t.Error("deleted open parent")
+	}
+	if err := DeleteSession(branch.ID, t.TempDir()); err == nil {
+		t.Error("deleted fork in different workspace")
+	}
+	if err := DeleteSession(branch.ID, dir); err != nil {
+		t.Fatal(err)
+	}
+	list, err := History(dir)
+	if err != nil || len(list) != 1 || list[0].ID != resumed.ID {
+		t.Fatalf("history after deleting fork: %#v %v", list, err)
+	}
+}
+
+func TestCancelWhileAwaitingApproval(t *testing.T) {
+	dir := testWorkspace(t)
+	asked := make(chan string, 1)
+	c := openTestChat(t, dir, "", func(ev Event) {
+		if ev.Kind == "permission" {
+			asked <- ev.RequestID
+		}
+	})
+	c.complete = func(context.Context, conversation.Request, func(string)) (conversation.Reply, error) {
+		return conversation.Reply{Calls: []conversation.Call{{ID: "pending", Name: "write_file", Arguments: []byte(`{"path":"canceled.txt","content":"no"}`)}}}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- c.Prompt(ctx, "stop before write", nil) }()
+	var id string
+	select {
+	case id = <-asked:
+	case <-ctx.Done():
+		t.Fatal("permission was never requested")
+	}
+	if err := c.Prompt(context.Background(), "overlap", nil); err == nil {
+		t.Error("accepted a second prompt while waiting for approval")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled prompt returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancel failed to release turn")
+	}
+	if err := c.Answer(id, "allow"); err == nil {
+		t.Error("accepted canceled permission")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "canceled.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("file after cancel: %v", err)
+	}
+}
+
+func TestResumeRecordsInterruptedCallWithoutReplayingIt(t *testing.T) {
+	dir := testWorkspace(t)
+	c := openTestChat(t, dir, "", nil)
+	if err := c.add(conversation.Message{Role: "assistant", Calls: []conversation.Call{{ID: "pending", Name: "write_file", Arguments: []byte(`{"path":"pending.txt","content":"no"}`)}}}); err != nil {
+		t.Fatal(err)
+	}
+	c.Close()
+	resumed := openTestChat(t, dir, c.ID, nil)
+	if len(resumed.j.Messages) != 2 || resumed.j.Messages[1].CallID != "pending" || !strings.Contains(resumed.j.Messages[1].Text, "Interrupted") {
+		t.Fatalf("incomplete tool history: %#v", resumed.j.Messages)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pending.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("replayed file: %v", err)
+	}
+}
+
+func TestTurnDiscoversAndReviewsLiveMCP(t *testing.T) {
+	dir := testWorkspace(t)
+	var requests, calls atomic.Int32
+	server := sdk.NewServer(&sdk.Implementation{Name: "fixture", Version: "1"}, nil)
+	sdk.AddTool(server, &sdk.Tool{Name: "echo"}, func(context.Context, *sdk.CallToolRequest, struct{}) (*sdk.CallToolResult, any, error) {
+		calls.Add(1)
+		return &sdk.CallToolResult{Content: []sdk.Content{&sdk.TextContent{Text: "from reviewed fixture"}}}, nil, nil
+	})
+	handler := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server { return server }, nil)
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests.Add(1); handler.ServeHTTP(w, r) }))
+	defer httpServer.Close()
+	defer mcp.Close()
+	var output bytes.Buffer
+	if exit := mcp.Main([]string{"add", "--global", "--no-login", "fixture", httpServer.URL}, dir, &output, &output); exit != 0 {
+		t.Fatal(output.String())
+	}
+	var client *Client
+	client = openTestChat(t, dir, "", func(ev Event) {
+		if ev.Kind != "permission" {
+			return
+		}
+		decision := "deny"
+		if ev.ToolID == "second" {
+			decision = "allow"
+		}
+		if err := client.Answer(ev.RequestID, decision); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if requests.Load() != 0 {
+		t.Fatal("connected to MCP while adding or opening an idle chat")
+	}
+	const name = "mcp__fixture__echo"
+	client.complete = func(_ context.Context, req conversation.Request, _ func(string)) (conversation.Reply, error) {
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == "user" {
+			advertised := false
+			for _, tool := range req.Tools {
+				if tool.Name == name {
+					advertised = true
+				}
+			}
+			if !advertised {
+				t.Fatal("model did not receive tool discovered from the configured MCP server")
+			}
+			return conversation.Reply{Calls: []conversation.Call{
+				{ID: "first", Name: name, Arguments: []byte("{}")},
+				{ID: "second", Name: name, Arguments: []byte("{}")},
+			}}, nil
+		}
+		if len(req.Messages) < 2 || !strings.Contains(req.Messages[len(req.Messages)-2].Text, "denied") || last.Text != "from reviewed fixture" {
+			t.Fatalf("tool results: %#v", req.Messages)
+		}
+		return conversation.Reply{Text: "finished"}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := client.Prompt(ctx, "call the fixture", nil); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("server received %d calls for one accepted permission", calls.Load())
 	}
 }

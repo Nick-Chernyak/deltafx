@@ -1,4 +1,4 @@
-// Package ui renders the workspace and chat views. FX owns session contents.
+// Package ui renders workspace tabs, chat history and interactive tool approvals.
 package ui
 
 import (
@@ -9,7 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"fxnook/internal/images"
+	"deltafx/internal/images"
 )
 
 type Message struct{ Role, Text string }
@@ -27,11 +27,14 @@ type State struct {
 }
 type Option struct{ ID, Name, Kind string }
 type Event struct {
+	State                         *State
 	ChatID, Kind, Text, RequestID string
 	MessageID, ToolID, Status     string
 	Options                       []Option
 }
 type Actions struct {
+	History      func(workspaceID string) ([]HistoryItem, error)
+	Resume       func(workspaceID, sessionID string) (State, error)
 	AddWorkspace func(string) (State, error)
 	NewChat      func(workspaceID, provider string) (State, error)
 	CloseTab     func(workspaceID, chatID string) (State, error)
@@ -41,10 +44,16 @@ type Actions struct {
 	Answer       func(chatID, requestID, optionID string) error
 	Activate     func(chatID string) error
 	Login        func(provider string) *exec.Cmd
+	Direct       func(chatID, name, arg string) (string, error)
+	Configure    func(chatID, key, value string) ([]ConfigOption, error)
+	MCPCommand   func(workspaceID string, args []string) (*exec.Cmd, error)
+	MCPChanged   func(workspaceID string, global bool)
 	Events       <-chan Event
 }
 
 type entry struct {
+	cacheExpanded bool
+	cacheProvider string
 	Message
 	id, status string
 	cacheWidth int
@@ -55,19 +64,21 @@ type savedDraft struct {
 	pics   []images.Image
 }
 type thread struct {
-	draft   editor
-	pics    []images.Image
-	sent    *savedDraft
-	waiting []savedDraft
-	entries []entry
-	pending []Event
-	option  int
-	details int
-	busy    bool
-	loading bool
-	reading int
-	scroll  int
-	status  string
+	expanded     bool
+	commandIndex int
+	draft        editor
+	pics         []images.Image
+	sent         *savedDraft
+	waiting      []savedDraft
+	entries      []entry
+	pending      []Event
+	option       int
+	details      int
+	busy         bool
+	loading      bool
+	reading      int
+	scroll       int
+	status       string
 }
 
 func (t *thread) hasDraft() bool {
@@ -116,6 +127,10 @@ type dialog struct {
 }
 
 type Model struct {
+	historyView   historyPage
+	configView    *optionView
+	mcp           mcpPanel
+	skills        skillPanel
 	state         State
 	act           Actions
 	threads       map[string]*thread
@@ -225,10 +240,28 @@ type pathPaste struct {
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if ok, cmd := m.skillsUpdate(msg); ok {
+		return m, cmd
+	}
+	if ok, cmd := m.mcpUpdate(msg); ok {
+		return m, cmd
+	}
 	switch v := msg.(type) {
+	case historyLoaded:
+		if m.dialog.kind == "history" && m.dialog.serial == v.serial {
+			m.historyView = historyPage{items: v.items, err: v.err}
+		}
+	case commandResult:
+		return m, m.commandReceived(v)
+	case configResult:
+		return m, m.configReceived(v)
 	case tea.WindowSizeMsg:
 		m.width, m.height = max(1, v.Width), max(1, v.Height)
 	case streamEvent:
+		if v.event.Kind == "tabs" && v.event.State != nil {
+			m.apply(*v.event.State)
+			return m, tea.Batch(next(m.act.Events), m.activate())
+		}
 		m.record(v.event)
 		return m, next(m.act.Events)
 	case issue:
@@ -298,6 +331,22 @@ func (m *Model) record(ev Event) {
 	if t == nil {
 		return
 	}
+	// Keep the same transcript lines on screen while the user is reading
+	// earlier output. Only measure the entries changed by this event.
+	rowCount := func(e *entry) int {
+		if t.scroll == 0 {
+			return 0
+		}
+		return len(e.rows(m.width, "", t.expanded))
+	}
+	appendEntry := func(e entry) {
+		t.scroll += rowCount(&e)
+		t.entries = append(t.entries, e)
+	}
+	refresh := func(e *entry, before int) {
+		e.cacheLines = nil
+		t.scroll = max(0, t.scroll+rowCount(e)-before)
+	}
 	switch ev.Kind {
 	case "reset":
 		t.entries, t.pending = nil, nil
@@ -321,6 +370,18 @@ func (m *Model) record(ev Event) {
 			t.option = -1
 			t.details = 0
 		}
+		// A stray Enter does nothing. Make the first explicit choice fail closed.
+		for i, opt := range ev.Options {
+			if opt.ID == "deny" || strings.HasPrefix(opt.Kind, "reject") {
+				if i != 0 {
+					options := make([]Option, 0, len(ev.Options))
+					options = append(options, opt)
+					options = append(options, ev.Options[:i]...)
+					ev.Options = append(options, ev.Options[i+1:]...)
+				}
+				break
+			}
+		}
 		t.pending = append(t.pending, ev)
 	case "busy":
 		t.busy = true
@@ -331,7 +392,7 @@ func (m *Model) record(ev Event) {
 		}
 		t.finish(ev.Status)
 	case "error":
-		t.entries = append(t.entries, entry{Message: Message{"error", ev.Text}})
+		appendEntry(entry{Message: Message{"error", ev.Text}})
 	case "tool":
 		if ev.ToolID != "" {
 			for i := len(t.entries) - 1; i >= 0; i-- {
@@ -339,17 +400,18 @@ func (m *Model) record(ev Event) {
 				if e.Role != "tool" || e.id != ev.ToolID {
 					continue
 				}
+				before := rowCount(e)
 				if ev.Status != "" {
 					e.status = ev.Status
 				}
 				if ev.Text != "" && ev.Text != e.Text {
 					e.Text += "\n" + ev.Text
 				}
-				e.cacheLines = nil
+				refresh(e, before)
 				return
 			}
 		}
-		t.entries = append(t.entries, entry{Message: Message{"tool", ev.Text}, id: ev.ToolID, status: ev.Status})
+		appendEntry(entry{Message: Message{"tool", ev.Text}, id: ev.ToolID, status: ev.Status})
 	case "text", "thought", "user", "notice":
 		if ev.Text == "" {
 			return
@@ -359,17 +421,20 @@ func (m *Model) record(ev Event) {
 			for i := last; i >= 0; i-- {
 				e := &t.entries[i]
 				if e.id == ev.MessageID && e.Role == ev.Kind {
+					before := rowCount(e)
 					e.Text += ev.Text
-					e.cacheLines = nil
+					refresh(e, before)
 					return
 				}
 			}
 		} else if (ev.Kind == "text" || ev.Kind == "thought") && last >= 0 && t.entries[last].Role == ev.Kind && t.entries[last].id == "" {
-			t.entries[last].Text += ev.Text
-			t.entries[last].cacheLines = nil
+			e := &t.entries[last]
+			before := rowCount(e)
+			e.Text += ev.Text
+			refresh(e, before)
 			return
 		}
-		t.entries = append(t.entries, entry{Message: Message{ev.Kind, ev.Text}, id: ev.MessageID})
+		appendEntry(entry{Message: Message{ev.Kind, ev.Text}, id: ev.MessageID})
 	}
 }
 
@@ -435,6 +500,18 @@ func provider(pick int) string {
 
 func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
 	d := &m.dialog
+	if d.kind == "history" {
+		return m.historyKey(k)
+	}
+	if d.kind == "commands" || d.kind == "config-choice" || d.kind == "cmd-output" || d.kind == "cmd-wait" {
+		return m.commandDialog(k)
+	}
+	if strings.HasPrefix(d.kind, "skill-") {
+		return m.skillsKey(k)
+	}
+	if strings.HasPrefix(d.kind, "mcp-") {
+		return m.mcpKey(k)
+	}
 	if d.kind == "working" {
 		return nil
 	}
@@ -558,10 +635,22 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 	if c != nil {
 		t = m.threads[c.ID]
 	}
+	if t != nil && len(t.pending) == 0 {
+		if ok, cmd := m.commandKey(k, t, c); ok {
+			return cmd
+		}
+	}
 	switch k.String() {
 	case "f1", "ctrl+g":
 		m.begin("keys")
 		return nil
+	case "ctrl+y":
+		return m.historyCommand("")
+	case "ctrl+d":
+		if t != nil && len(t.pending) == 0 {
+			t.expanded = !t.expanded
+			return nil
+		}
 	case "ctrl+o":
 		m.begin("workspace")
 		return nil

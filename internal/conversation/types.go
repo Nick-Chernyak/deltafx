@@ -1,0 +1,37 @@
+// Package conversation contains the model-facing contract of the Go harness.
+package conversation
+
+import "encoding/json"
+
+type Image struct {
+	Data string `json:"data"`
+	MIME string `json:"mime"`
+}
+type Call struct {
+	ID        string          `json:"id"`
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+type Tool struct {
+	Name        string
+	Description string
+	InputSchema json.RawMessage
+}
+type Message struct {
+	Outcome string  `json:"outcome,omitempty"`
+	Role    string  `json:"role"`
+	Text    string  `json:"text,omitempty"`
+	Images  []Image `json:"images,omitempty"`
+	Calls   []Call  `json:"calls,omitempty"`
+	CallID  string  `json:"callId,omitempty"`
+	Name    string  `json:"name,omitempty"`
+}
+type Request struct {
+	Provider, Model, Effort, System string
+	Messages                        []Message
+	Tools                           []Tool
+}
+type Reply struct {
+	Text  string
+	Calls []Call
+}

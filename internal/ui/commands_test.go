@@ -1,0 +1,126 @@
+package ui
+
+import (
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"deltafx/internal/engine"
+	"deltafx/internal/images"
+)
+
+func TestCommandInputIsLocalAndSkillsRemainPrompts(t *testing.T) {
+	var sent []string
+	m := testUI(Actions{Send: func(id, s string, _ []images.Image) error { sent = append(sent, s); return nil }})
+	th := m.threads["one"]
+	for _, s := range []string{"/not-a-command", "/undo", "/balance"} {
+		setDraft(th, s)
+		m.key(tea.KeyMsg{Type: tea.KeyEnter})
+		if th.status == "" || len(sent) != 0 {
+			t.Fatal(s, th.status, sent)
+		}
+	}
+	setDraft(th, "$review check the staging area")
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if len(sent) != 1 || !strings.HasPrefix(sent[0], "$review") {
+		t.Fatal(sent)
+	}
+}
+
+func TestCommandCompletionAndPaletteKeepAttachments(t *testing.T) {
+	m := testUI(Actions{})
+	th := m.threads["one"]
+	th.pics = []images.Image{{Name: "screenshot.png"}}
+	setDraft(th, "/im")
+	m.key(tea.KeyMsg{Type: tea.KeyDown})
+	m.key(tea.KeyMsg{Type: tea.KeyTab})
+	if string(th.draft.text) != "/images " {
+		t.Fatal(string(th.draft.text))
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(th.status, "screenshot.png") {
+		t.Fatal(th.status)
+	}
+	setDraft(th, "/help")
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.dialog.kind != "commands" {
+		t.Fatal(m.dialog.kind)
+	}
+	m.commandDialog(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("rename")})
+	m.commandDialog(tea.KeyMsg{Type: tea.KeyEnter})
+	if string(th.draft.text) != "/rename " || len(th.pics) != 1 {
+		t.Fatal(th.draft, th.pics)
+	}
+	if len(filterCommands("undo", true)) != 0 {
+		t.Fatal("unported feature was offered")
+	}
+}
+
+func TestConfigureUsesProviderChoices(t *testing.T) {
+	var applied string
+	m := testUI(Actions{Configure: func(id, key, value string) ([]ConfigOption, error) {
+		if id != "one" || key != "effort" {
+			t.Fatal(id, key)
+		}
+		applied = value
+		return []ConfigOption{{ID: "effort", Name: "Reasoning effort", CurrentValue: "low", Options: []engine.ConfigValue{{Value: "low", Name: "Low"}, {Value: "high", Name: "High"}}}}, nil
+	}})
+	setDraft(m.threads["one"], "/effort")
+	cmd := m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatal("no configure request")
+	}
+	m.Update(cmd())
+	if m.dialog.kind != "config-choice" || applied != "" {
+		t.Fatal(m.dialog.kind, applied)
+	}
+	m.commandDialog(tea.KeyMsg{Type: tea.KeyDown})
+	cmd = m.commandDialog(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(cmd())
+	if applied != "high" {
+		t.Fatal(applied)
+	}
+}
+
+func TestLocalReportAndApprovalPrecedence(t *testing.T) {
+	var command, argument string
+	m := testUI(Actions{Direct: func(id, name, arg string) (string, error) {
+		command, argument = name, arg
+		return "\x1b]0;title\x07ok", nil
+	}})
+	th := m.threads["one"]
+	setDraft(th, "/delete foreign")
+	th.pending = []Event{{Kind: "permission", RequestID: "p"}}
+	if handled, _ := m.commandKey(tea.KeyMsg{Type: tea.KeyEnter}, th, activeChat(m.workspace())); handled {
+		t.Fatal("captured a permission dialog")
+	}
+	th.pending = nil
+	cmd := m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(cmd())
+	if command != "delete" || argument != "foreign" {
+		t.Fatal(command, argument)
+	}
+	if got := strings.Join(m.commandPanel(), "\n"); strings.Contains(got, "\x1b]0;title") || !strings.Contains(got, "ok") {
+		t.Fatal(got)
+	}
+}
+
+func TestResetRequiresExplicitChoiceAndReusesProvider(t *testing.T) {
+	var provider string
+	m := testUI(Actions{NewChat: func(w, p string) (State, error) { provider = p; return State{}, nil }})
+	setDraft(m.threads["one"], "/reset")
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	m.commandDialog(tea.KeyMsg{Type: tea.KeyEnter})
+	if provider != "" {
+		t.Fatal("default choice reset the active chat")
+	}
+	setDraft(m.threads["one"], "/reset")
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	m.commandDialog(tea.KeyMsg{Type: tea.KeyDown})
+	cmd := m.commandDialog(tea.KeyMsg{Type: tea.KeyEnter})
+	_ = cmd()
+	if provider != "claude" {
+		t.Fatal(provider)
+	}
+}

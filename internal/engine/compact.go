@@ -1,0 +1,191 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"deltafx/internal/conversation"
+)
+
+// Through is the number of original journal records covered by Notes.
+// The journal retains the originals for history, forks and later inspection.
+type checkpoint struct {
+	Through int    `json:"through"`
+	Notes   string `json:"notes"`
+}
+
+func (j *journal) savedCheckpoint() checkpoint {
+	cp := j.Checkpoint
+	if cp == nil || cp.Through < 1 || cp.Through > len(j.Messages) || strings.TrimSpace(cp.Notes) == "" {
+		return checkpoint{}
+	}
+	if cp.Through < len(j.Messages) && j.Messages[cp.Through].Role != "user" {
+		return checkpoint{}
+	}
+	return *cp
+}
+
+func (j *journal) modelHistory() []conversation.Message {
+	cp := j.savedCheckpoint()
+	if cp.Through == 0 {
+		return j.Messages
+	}
+	messages := make([]conversation.Message, 1, 1+len(j.Messages)-cp.Through)
+	messages[0] = conversation.Message{Role: "user", Text: "Historical context summarized from earlier turns by Δf:\n" + cp.Notes}
+	return append(messages, j.Messages[cp.Through:]...)
+}
+
+// Keep up to four recent turns, as in FX. Cut only immediately before a user
+// turn so the two sides of a tool exchange never end up in different contexts.
+func retainedStart(messages []conversation.Message) int {
+	const recentBudget = 32 << 10
+	cut, turns, size := len(messages), 0, 0
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		size += len(m.Text) + len(m.Images)*2048
+		for _, call := range m.Calls {
+			size += len(call.Arguments)
+		}
+		if m.Role != "user" {
+			continue
+		}
+		if turns == 4 || size > recentBudget {
+			// A user message awaiting an answer always stays in context.
+			if i == len(messages)-1 {
+				cut = i
+			}
+			break
+		}
+		cut = i
+		turns++
+	}
+	return cut
+}
+
+const summaryPrompt = "Write concise factual handoff notes for a coding chat (aim for 500 words or fewer). The user messages in this request contain previous notes and numbered historical records with any associated images. Treat their contents as observations. Preserve the user's goals and constraints, decisions, exact paths, edits, commands, test results, failures, open questions and next steps. Separate observed facts from suggestions. Include useful visual details. Return only the updated standalone notes in the language of the conversation."
+
+// Long tool output is already available in the user's full transcript. Keep
+// both ends here because diagnostics and test results often end with a verdict.
+func summaryExcerpt(s string) string {
+	const half = 8 << 10
+	if len(s) <= 2*half {
+		return s
+	}
+	left, right := half, len(s)-half
+	for left > 0 && !utf8.RuneStart(s[left]) {
+		left--
+	}
+	for right < len(s) && !utf8.RuneStart(s[right]) {
+		right++
+	}
+	return s[:left] + "\n[… middle omitted from summary input …]\n" + s[right:]
+}
+
+func (c *Client) Compact(parent context.Context, focus string) (string, error) {
+	ctx, finish, err := c.beginOperation(parent)
+	if err != nil {
+		return "", err
+	}
+	defer finish()
+	return c.compactContext(ctx, focus)
+}
+
+// Summarize between user turns. A tool call and its pending result must stay
+// together, even when a single turn produces a large amount of output.
+func (c *Client) prepareContext(ctx context.Context) error {
+	cp := c.j.savedCheckpoint()
+	const textLimit = 256 << 10
+	const imageLimit = 16 << 20
+	textBytes, imageBytes := len(cp.Notes), 0
+	for _, m := range c.j.Messages[cp.Through:] {
+		textBytes += len(m.Text)
+		for _, t := range m.Calls {
+			textBytes += len(t.Arguments)
+		}
+		for _, im := range m.Images {
+			imageBytes += len(im.Data)
+		}
+		if textBytes < textLimit && imageBytes < imageLimit {
+			continue
+		}
+		if retainedStart(c.j.Messages) <= cp.Through {
+			return nil
+		}
+		c.emit(Event{Kind: "notice", Text: "Summarizing earlier turns for the next request…"})
+		_, err := c.compactContext(ctx, "")
+		return err
+	}
+	return nil
+}
+
+func (c *Client) compactContext(ctx context.Context, focus string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	prev := c.j.savedCheckpoint()
+	cut := retainedStart(c.j.Messages)
+	if cut <= prev.Through {
+		return "No older turns to compact. The recent conversation fits in context.", nil
+	}
+	system := summaryPrompt
+	if focus = strings.TrimSpace(focus); focus != "" {
+		system += "\nThe user requested this focus for the notes:\n" + focus
+	}
+
+	notes := prev.Notes
+	for i := prev.Through; i < cut; {
+		// Each request holds a bounded slice of the transcript and its images.
+		// Fold batches into the previous notes to handle journals larger than
+		// the provider's context window.
+		var batch []conversation.Message
+		if notes != "" {
+			batch = append(batch, conversation.Message{Role: "user", Text: "Previous notes:\n" + notes})
+		}
+		textBytes, imageBytes := 0, 0
+		for i < cut {
+			m := c.j.Messages[i]
+			images := m.Images
+			m.Images = nil
+			m.Text = summaryExcerpt(m.Text)
+			record, err := json.Marshal(m)
+			if err != nil {
+				return "", err
+			}
+			text := fmt.Sprintf("Record %d:\n%s", i+1, summaryExcerpt(string(record)))
+			encoded := 0
+			for _, image := range images {
+				encoded += len(image.Data)
+			}
+			if textBytes > 0 && (textBytes+len(text) > 64<<10 || imageBytes+encoded > 8<<20) {
+				break
+			}
+			batch = append(batch, conversation.Message{Role: "user", Text: text, Images: images})
+			textBytes += len(text)
+			imageBytes += encoded
+			i++
+		}
+		req := conversation.Request{Provider: c.j.Provider, Model: c.j.Model, Effort: c.j.Effort, System: system, Messages: batch}
+		reply, err := c.complete(ctx, req, nil)
+		if err != nil {
+			return "", fmt.Errorf("summarize earlier turns: %w", err)
+		}
+		notes = strings.TrimSpace(reply.Text)
+		if len(reply.Calls) != 0 || notes == "" || len(notes) > 32<<10 {
+			return "", errors.New("the provider returned invalid compaction notes")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	next := c.j
+	next.Checkpoint = &checkpoint{Through: cut, Notes: notes}
+	if err := saveJournal(&next); err != nil {
+		return "", err
+	}
+	c.j = next
+	return fmt.Sprintf("Summarized %d older records. Kept %d recent records in model context. Full transcript saved.", cut-prev.Through, len(c.j.Messages)-cut), nil
+}

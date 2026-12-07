@@ -94,7 +94,7 @@ func Clipboard() ([]Image, error) {
 		return ReadFiles(paths)
 	}
 	if raw != nil && len(raw) <= maxFile {
-		img, err := encode("screenshot.png", raw)
+		img, err := FromBytes("screenshot.png", raw)
 		if err != nil {
 			return nil, err
 		}

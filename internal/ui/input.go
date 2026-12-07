@@ -9,7 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 
-	"fxnook/internal/images"
+	"deltafx/internal/images"
 )
 
 // Keep terminal control strings out of user-visible text, including tool output.

@@ -1,0 +1,212 @@
+package engine
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"golang.org/x/sys/windows"
+
+	"deltafx/internal/conversation"
+	"deltafx/internal/profile"
+)
+
+type Summary struct {
+	ID        string    `json:"id"`
+	Provider  string    `json:"provider"`
+	Workspace string    `json:"workspace"`
+	Title     string    `json:"title"`
+	Updated   time.Time `json:"updated"`
+}
+type journal struct {
+	Summary
+	Version    int                    `json:"version"`
+	Model      string                 `json:"model,omitempty"`
+	Effort     string                 `json:"effort,omitempty"`
+	Mode       string                 `json:"mode,omitempty"`
+	Messages   []conversation.Message `json:"messages"`
+	Checkpoint *checkpoint            `json:"checkpoint,omitempty"`
+}
+
+func ProfileDir() (string, error) { return profile.Dir() }
+func makeID() string              { var b [12]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
+func journalPaths(id string) (string, string, error) {
+	if len(id) != 24 {
+		return "", "", errors.New("invalid Δf session ID")
+	}
+	if _, err := hex.DecodeString(id); err != nil {
+		return "", "", errors.New("invalid Δf session ID")
+	}
+	root, err := ProfileDir()
+	if err != nil {
+		return "", "", err
+	}
+	dir := filepath.Join(root, "sessions")
+	return dir, filepath.Join(dir, id+".json"), nil
+}
+func lockJournal(id string) (*os.File, error) {
+	dir, path, err := journalPaths(id)
+	if err != nil {
+		return nil, err
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{}); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("could not lock the chat (it may be open in another window): %w", err)
+	}
+	return f, nil
+}
+func readJournal(id string) (journal, error) {
+	_, p, err := journalPaths(id)
+	if err != nil {
+		return journal{}, err
+	}
+	data, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return journal{}, errors.New("session not found")
+	}
+	if err != nil {
+		return journal{}, err
+	}
+	var j journal
+	if err = json.Unmarshal(data, &j); err != nil {
+		return j, err
+	}
+	if j.Version != 1 || j.ID != id {
+		return j, errors.New("unsupported session file")
+	}
+	return j, nil
+}
+func saveJournal(j *journal) error {
+	dir, p, err := journalPaths(j.ID)
+	if err != nil {
+		return err
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, ".save-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	j.Updated = time.Now().UTC()
+	err = json.NewEncoder(f).Encode(j)
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), p)
+}
+
+// The encoder writes the summary first. Reading just that header keeps the
+// history picker fast even when earlier chats contain many screenshots.
+func readSummary(dir, id string) (Summary, error) {
+	var s Summary
+	name, err := windows.UTF16PtrFromString(filepath.Join(dir, id+".json"))
+	if err != nil {
+		return s, err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return s, err
+	}
+	f := os.NewFile(uintptr(h), id)
+	defer f.Close()
+	d := json.NewDecoder(f)
+	if _, err = d.Token(); err != nil {
+		return s, err
+	}
+	fields := map[string]any{"id": &s.ID, "provider": &s.Provider, "workspace": &s.Workspace, "title": &s.Title, "updated": &s.Updated}
+	for len(fields) > 0 && d.More() {
+		k, err := d.Token()
+		if err != nil {
+			return s, err
+		}
+		key, ok := k.(string)
+		if !ok || key == "messages" {
+			break
+		}
+		v, ok := fields[key]
+		if !ok {
+			var discard json.RawMessage
+			v = &discard
+		}
+		if err = d.Decode(v); err != nil {
+			return s, err
+		}
+		delete(fields, key)
+	}
+	if len(fields) > 0 || s.ID != id {
+		return s, errors.New("invalid session header")
+	}
+	return s, nil
+}
+
+func History(workspace string) ([]Summary, error) {
+	root, err := ProfileDir()
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(root, "sessions")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var result []Summary
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		j, err := readSummary(dir, strings.TrimSuffix(e.Name(), ".json"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read session %s: %w", e.Name(), err)
+		}
+		if workspace == "" || strings.EqualFold(filepath.Clean(j.Workspace), filepath.Clean(workspace)) {
+			result = append(result, j)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Updated.After(result[j].Updated) })
+	return result, nil
+}
+func DeleteSession(id, workspace string) error {
+	l, err := lockJournal(id)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	j, err := readJournal(id)
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(j.Workspace, workspace) {
+		return errors.New("session belongs to a different workspace")
+	}
+	_, p, _ := journalPaths(id)
+	return os.Remove(p)
+}

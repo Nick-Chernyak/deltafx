@@ -1,4 +1,4 @@
-// fx-nook is a keyboard-first workspace for the FX agent on Windows.
+// Δf is a native Windows coding harness and terminal workspace.
 package main
 
 import (
@@ -6,95 +6,89 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"fxnook/internal/catalog"
-	"fxnook/internal/ui"
+	"deltafx/internal/catalog"
+	"deltafx/internal/engine"
+	"deltafx/internal/mcp"
+	"deltafx/internal/ui"
 )
 
 func main() {
 	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, "fx-nook:", err)
+		fmt.Fprintln(os.Stderr, "dfx:", err)
 		os.Exit(1)
 	}
 }
-
 func run() error {
-	flags := flag.NewFlagSet("fx-nook", flag.ContinueOnError)
-	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: fx-nook [--fx PATH] [project-directory]\n\nOpen an FX workspace, or resume your previous tabs. Press Ctrl+G for keys.")
-		flags.PrintDefaults()
+	defer mcp.Close()
+	if len(os.Args) > 1 && (os.Args[1] == "--mcp" || os.Args[1] == "mcp") {
+		wd, err := os.Getwd()
+		if err != nil {
+			return err
+		}
+		if code := mcp.Main(os.Args[2:], wd, os.Stdout, os.Stderr); code != 0 {
+			return errors.New("MCP command failed")
+		}
+		return nil
 	}
-	executable := flags.String("fx", os.Getenv("FX_NOOK_ENGINE"), "Path to the Windows FX fork executable")
+	flags := flag.NewFlagSet("dfx", flag.ContinueOnError)
+	flags.Usage = func() {
+		fmt.Fprintln(flags.Output(), "Usage: dfx [project-directory]\n       dfx mcp <command>\n\nOpen a workspace, or resume your previous tabs. Type /help in a chat.")
+	}
+	version := flags.Bool("version", false, "Show version")
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
+	if *version {
+		fmt.Println("Δf 0.1 · Go harness · Windows")
+		return nil
+	}
 	if flags.NArg() > 1 {
 		return errors.New("pass a single project directory")
 	}
-	exe, err := enginePath(*executable)
+	dir, err := engine.ProfileDir()
 	if err != nil {
 		return err
-	}
-	dir := os.Getenv("FX_NOOK_HOME")
-	if dir == "" {
-		cfg, err := os.UserConfigDir()
-		if err != nil {
-			return err
-		}
-		dir = filepath.Join(cfg, "fx-nook")
 	}
 	store, err := catalog.Open(dir)
 	if err != nil {
 		return err
+	}
+	if os.Getenv("DFX_HOME") == "" {
+		cfg, err := os.UserConfigDir()
+		if err != nil {
+			return err
+		}
+		if err := store.ImportTabs(filepath.Join(cfg, "fx-nook", "tabs.json")); err != nil {
+			return err
+		}
 	}
 	state, err := store.Read()
 	if err != nil {
 		return err
 	}
 	if flags.NArg() == 1 || len(state.Workspaces) == 0 {
-		path := flags.Arg(0)
-		if path == "" {
-			path = "."
+		p := flags.Arg(0)
+		if p == "" {
+			p = "."
 		}
-		state, err = store.Workspace(path, "claude")
+		state, err = store.Workspace(p, "claude")
 		if err != nil {
 			return err
 		}
 	}
-	app := newApp(store, exe)
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	app := newApp(store, self)
 	defer app.close()
-	m := ui.New(screenState(state), app.actions())
-	_, err = tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
+	_, err = tea.NewProgram(ui.New(screenState(state), app.actions()), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
 	return err
-}
-
-func enginePath(configured string) (string, error) {
-	if configured != "" {
-		p, err := filepath.Abs(configured)
-		if err != nil {
-			return "", err
-		}
-		if s, err := os.Stat(p); err != nil || s.IsDir() {
-			return "", fmt.Errorf("could not find FX executable at %s", p)
-		}
-		return p, nil
-	}
-	if path, err := exec.LookPath("fx-win"); err == nil {
-		return filepath.Abs(path)
-	}
-	home, err := os.UserHomeDir()
-	if err == nil {
-		p := filepath.Join(home, ".local", "bin", "fx-win.exe")
-		if s, err := os.Stat(p); err == nil && !s.IsDir() {
-			return p, nil
-		}
-	}
-	return "", errors.New("install the Windows FX fork first, or pass --fx with the path to fx-win.exe")
 }

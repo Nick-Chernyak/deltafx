@@ -1,4 +1,4 @@
-package engine
+package winproc
 
 import (
 	"fmt"
@@ -9,9 +9,9 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// Start suspended so the Claude launcher cannot create a child outside the job.
+// Start suspended so the launched program cannot create a child outside the job.
 // Closing the job (including an unexpected exit of the TUI) ends the whole tree.
-func startTree(cmd *exec.Cmd) (func(), error) {
+func StartTree(cmd *exec.Cmd) (func(), error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, err
@@ -42,7 +42,7 @@ func startTree(cmd *exec.Cmd) (func(), error) {
 		release()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return nil, fmt.Errorf("start FX in a Windows job: %w", err)
+		return nil, fmt.Errorf("start child in a Windows job: %w", err)
 	}
 	return release, nil
 }

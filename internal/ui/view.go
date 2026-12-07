@@ -13,8 +13,9 @@ var (
 	iris   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#6A4490", Dark: "#C0A2EF"})
 	low    = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#536271", Dark: "#98A5B5"})
 	alert  = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9B4B0E", Dark: "#F8BD82"})
-	on     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#182825")).Background(lipgloss.Color("#8FDCC3"))
-	chatOn = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#271F32")).Background(lipgloss.Color("#C4A8EC"))
+	on     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#122D26")).Background(lipgloss.Color("#98DFCA"))
+	chatOn = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#251F38")).Background(lipgloss.Color("#C9B6F5"))
+	rule   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#B0B9BE", Dark: "#45545D"})
 	bold   = lipgloss.NewStyle().Bold(true)
 )
 
@@ -122,20 +123,57 @@ func (m *Model) header() (string, string, []hit) {
 			}
 		}
 	}
-	wbar, wh := m.strip(1, "work", ws, wi, on, "workspace")
+	workspaceLabel, chatLabel := " SPACE", "  CHAT"
+	if m.width < 48 {
+		workspaceLabel, chatLabel = " WS", " CH"
+	}
+	wbar, wh := m.strip(1, workspaceLabel, ws, wi, on, "workspace")
 	action := "provider"
 	if len(ws) == 0 {
 		action = "workspace"
 	}
-	cbar, ch := m.strip(2, "chat", cs, ci, chatOn, action)
+	cbar, ch := m.strip(2, chatLabel, cs, ci, chatOn, action)
 	return wbar, cbar, append(wh, ch...)
 }
 
-func (e *entry) rows(width int, provider string) []string {
-	if e.cacheLines != nil && e.cacheWidth == width {
+func (e *entry) rows(width int, provider string, expanded bool) []string {
+	if e.cacheLines != nil && e.cacheWidth == width && e.cacheExpanded == expanded && e.cacheProvider == provider {
 		return e.cacheLines
 	}
-	text := plain(e.Text)
+	e.cacheProvider = provider
+	var rows []string
+	if e.Role == "tool" || e.Role == "thought" {
+		title, details, _ := strings.Cut(e.Text, "\n")
+		mark := "·"
+		style := low
+		switch e.status {
+		case "running", "in_progress", "pending":
+			mark = "›"
+			style = iris
+		case "completed", "finished":
+			mark = "✓"
+			style = mint
+		case "failed", "cancelled":
+			mark = "!"
+			style = alert
+		}
+		if e.Role == "thought" {
+			title = "Thinking"
+			details = e.Text
+		}
+		title = line(title)
+		if title == "" {
+			title = "Tool"
+		}
+		rows = []string{crop("   "+style.Render(mark)+" "+low.Render(title), width)}
+		if expanded && details != "" {
+			for _, s := range strings.Split(ansi.Wrap(plain(details), max(1, width-8), ""), "\n") {
+				rows = append(rows, "     "+rule.Render("│ ")+s)
+			}
+		}
+		e.cacheWidth, e.cacheExpanded, e.cacheLines = width, expanded, rows
+		return rows
+	}
 	var name string
 	var style lipgloss.Style
 	switch e.Role {
@@ -143,33 +181,31 @@ func (e *entry) rows(width int, provider string) []string {
 		name = "you"
 		style = mint
 	case "assistant", "text":
-		name = "fx · " + line(provider)
+		name = line(provider)
 		style = iris
-	case "thought":
-		name = "thinking"
-		style = low
-	case "tool":
-		name = "tool"
-		if e.status != "" {
-			name += " · " + line(e.status)
-		}
-		style = low
 	case "error":
 		name = "error"
 		style = alert
 	default:
-		name = "fx"
+		name = "Δf"
 		style = low
 	}
-	rows := []string{style.Bold(true).Render(" " + name)}
-	for _, s := range strings.Split(ansi.Wrap(text, max(1, width-3), ""), "\n") {
-		if e.Role == "thought" || e.Role == "tool" || e.Role == "notice" {
+	rows = []string{style.Bold(true).Render(" " + name)}
+	contentWidth := max(1, width-3)
+	var content []string
+	if e.Role == "assistant" || e.Role == "text" {
+		content = markdownRows(e.Text, contentWidth)
+	} else {
+		content = strings.Split(ansi.Wrap(plain(e.Text), contentWidth, ""), "\n")
+	}
+	for _, s := range content {
+		if e.Role == "notice" {
 			s = low.Render(s)
 		}
 		rows = append(rows, "   "+s)
 	}
 	rows = append(rows, "")
-	e.cacheWidth, e.cacheLines = width, rows
+	e.cacheWidth, e.cacheExpanded, e.cacheLines = width, expanded, rows
 	return rows
 }
 
@@ -182,7 +218,7 @@ func history(t *thread, width, height int, provider string) []string {
 	blocks := make([]block, 0, 8)
 	count := 0
 	for i := len(t.entries) - 1; i >= 0 && count < t.scroll+height; i-- {
-		r := t.entries[i].rows(width, provider)
+		r := t.entries[i].rows(width, provider, t.expanded)
 		blocks = append(blocks, block{r})
 		count += len(r)
 	}
@@ -254,16 +290,23 @@ func (m *Model) footer(c *Chat, t *thread) []string {
 	if t.scroll > 0 {
 		state = fmt.Sprintf("↑ %d lines · Ctrl+End for latest", t.scroll)
 	}
-	rows := []string{padBetween(mint.Render(" ╭─ ")+bold.Render(line(c.Provider)), low.Render(state+" "), m.width)}
+	rows := []string{}
+	if len(t.entries) > 0 {
+		rows = append(rows, "")
+	}
 	for _, s := range editLines(t.draft, m.width, min(4, max(1, m.height/6))) {
-		rows = append(rows, mint.Render(" │ ")+s)
+		mark := " │ "
+		if len(rows) == 0 || len(rows) == 1 && rows[0] == "" {
+			mark = " › "
+		}
+		rows = append(rows, mint.Bold(true).Render(mark)+s)
 	}
 	if len(t.pics) > 0 {
 		names := make([]string, 0, len(t.pics))
 		for _, p := range t.pics {
 			names = append(names, "▧ "+line(p.Name))
 		}
-		rows = append(rows, mint.Render(" │ ")+iris.Render(fmt.Sprintf("(%d) ", len(names))+strings.Join(names, " · ")))
+		rows = append(rows, "   "+iris.Render(fmt.Sprintf("(%d) ", len(names))+strings.Join(names, " · ")))
 	}
 	if t.status != "" {
 		rows = append(rows, alert.Render(" ! "+line(t.status)))
@@ -271,17 +314,39 @@ func (m *Model) footer(c *Chat, t *thread) []string {
 	if len(t.waiting) > 0 {
 		rows = append(rows, alert.Render(" Earlier draft available · Ctrl+R to switch"))
 	}
-	if m.width < 68 {
-		rows = append(rows, low.Render(" ^G keys   Enter send   ^P paste   ^F file"))
-	} else {
-		rows = append(rows, low.Render(" Enter send   Ctrl+P paste   Ctrl+F file   Ctrl+T chat   Ctrl+G keys"))
+	hints := m.commandHints(t, min(5, max(0, m.height-10)))
+	rows = append(rows, hints...)
+	status := iris.Render(" "+line(c.Provider)) + low.Render(" · "+state)
+	keys := "/ commands  ·  Ctrl+P paste  ·  Ctrl+G keys "
+	if len(t.entries) > 0 {
+		keys = "/ commands  ·  Ctrl+D details  ·  Ctrl+G keys "
+		if t.expanded {
+			keys = "/ commands  ·  Ctrl+D collapse  ·  Ctrl+G keys "
+		}
 	}
+	if len(hints) > 0 {
+		keys = "↑↓ select  ·  Tab complete  ·  Enter run "
+	}
+	if m.width < 62 {
+		keys = "^G keys "
+	}
+	rows = append(rows, padBetween(status, low.Render(keys), m.width))
 	return rows
 }
 
 func (m *Model) panel() []string {
 	d := m.dialog
+	if strings.HasPrefix(d.kind, "skill-") {
+		return m.skillsPanel()
+	}
+	if strings.HasPrefix(d.kind, "mcp-") {
+		return m.mcpPanel()
+	}
 	switch d.kind {
+	case "history":
+		return m.historyPanel()
+	case "commands", "config-choice", "cmd-output", "cmd-wait":
+		return m.commandPanel()
 	case "keys":
 		return []string{
 			mint.Bold(true).Render(" Keyboard"),
@@ -289,6 +354,8 @@ func (m *Model) panel() []string {
 			" Ctrl+O           Open workspace folder",
 			" Ctrl+B / Alt+←→  Switch workspace",
 			" Ctrl+T           New chat and provider",
+			" Ctrl+Y           Find a saved conversation",
+			" Ctrl+D           Expand or collapse tool results",
 			" Ctrl+K           Close chat or workspace tab",
 			" Tab / Shift+Tab  Switch chat",
 			" Ctrl+L           Sign in to a provider",
@@ -345,7 +412,7 @@ func (m *Model) panel() []string {
 		}
 		if d.kind == "close-confirm" {
 			rows := []string{alert.Bold(true).Render(" Close this tab?"), "", "   " + labels[d.pick]}
-			rows = append(rows, "", " Saved chats stay in FX.")
+			rows = append(rows, "", " Saved chats stay in history.")
 			rows = append(rows, strings.Split(ansi.Wrap(" Unsent drafts in closed tabs are discarded.", m.width, ""), "\n")...)
 			return append(rows, "", low.Render(" Y close   N or Esc back"))
 		}
@@ -362,7 +429,7 @@ func (m *Model) panel() []string {
 		}
 		return append(rows, "", low.Render(" ↑↓ choose   Enter continue   Esc back"))
 	case "quit":
-		return []string{alert.Bold(true).Render(" Quit FX Nook?"), "", " This closes live connections and discards unsent drafts.", "", low.Render(" Y quit   N or Esc back")}
+		return []string{alert.Bold(true).Render(" Quit Δf?"), "", " This closes live connections and discards unsent drafts.", "", low.Render(" Y quit   N or Esc back")}
 	default:
 		return []string{low.Render(" Opening…")}
 	}
@@ -370,18 +437,23 @@ func (m *Model) panel() []string {
 
 func (m *Model) View() string {
 	if m.width < 22 || m.height < 8 {
-		return crop("fx/nook · resize terminal", m.width)
+		return crop("Δf · resize terminal", m.width)
 	}
 	w := m.workspace()
 	c := activeChat(w)
-	head := mint.Bold(true).Render(" fx/nook")
-	if w != nil && m.width > 50 {
-		head += low.Render("   " + crop(line(w.Path), m.width-30))
+	head := mint.Bold(true).Render(" Δf")
+	if w != nil && m.width >= 36 {
+		maxPath := m.width - 18
+		p := line(w.Path)
+		if ansi.StringWidth(p) > maxPath {
+			p = ansi.TruncateLeft(p, ansi.StringWidth(p)-maxPath+1, "…")
+		}
+		head += rule.Render("  /  ") + low.Render(p)
 	}
 	rows := []string{padBetween(head, low.Render("=^.^= "), m.width)}
 	wbar, cbar, _ := m.header()
 	rows = append(rows, wbar, cbar)
-	rows = append(rows, low.Render(strings.Repeat("─", m.width)))
+	rows = append(rows, rule.Render(strings.Repeat("─", m.width)))
 	if m.dialog.kind != "" {
 		panel := m.panel()
 		available := m.height - len(rows)
@@ -410,20 +482,8 @@ func (m *Model) View() string {
 		var body []string
 		if t != nil && len(t.entries) > 0 {
 			body = history(t, m.width, bodyHeight, c.Provider)
-		} else if bodyHeight > 1 {
-			hint := "Ctrl+O  Open a workspace"
-			if w != nil {
-				hint = "Ctrl+T  Start a chat"
-			}
-			if c != nil {
-				hint = "Write a message below"
-			}
-			body = append(body, "", low.Render("   "+hint))
 		}
 		rows = append(rows, body...)
-		for len(rows) < m.height-len(footer) {
-			rows = append(rows, "")
-		}
 		rows = append(rows, footer...)
 	}
 	for i := range rows {
