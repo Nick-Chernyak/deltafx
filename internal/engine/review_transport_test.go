@@ -47,7 +47,7 @@ func TestLocalReviewerOutageAndRecovery(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"review","function":{"name":"permission_decision","arguments":"{\"decision\":\"clear\",\"rationale\":\"Fixture write requested by the user.\"}"}}]}}]}`)
+		fmt.Fprint(w, `{"choices":[{"message":{"tool_calls":[{"id":"review","function":{"name":"permission_decision","arguments":"{\"decision\":\"clear\",\"rationale\":\"Fixture write requested by the user.\"}"}}]}}],"usage":{"prompt_tokens":200,"completion_tokens":12}}`)
 	}))
 	defer server.Close()
 	t.Cleanup(mods.Close)
@@ -94,5 +94,9 @@ func TestLocalReviewerOutageAndRecovery(t *testing.T) {
 	}
 	if b, err := os.ReadFile(path); err != nil || strings.TrimSpace(string(b)) != "test" {
 		t.Fatalf("reviewed shell result: %q, %v", b, err)
+	}
+	last := client.j.Usage[len(client.j.Usage)-1]
+	if last.Purpose != "review" || last.Model != "fixture-reviewer" || last.Input == nil || *last.Input != 200 || last.Output == nil || *last.Output != 12 {
+		t.Fatal("missing reviewer usage", last)
 	}
 }

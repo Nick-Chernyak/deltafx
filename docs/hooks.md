@@ -40,6 +40,8 @@ String commands use Windows PowerShell. Use an argv array such as `["pwsh", "-No
 
 ### What hooks can change
 
+Session hooks receive a `transcript_path`. For a new or migrated chat it points to `sessions/<id>/events.jsonl` in the profile. Read complete lines in sequence. Each line contains the operations committed together in its `events` array. A legacy chat exposes its original JSON transcript until its first write.
+
 | Event | Model or runtime effect |
 |---|---|
 | `SessionStart`, `SubagentStart` | Add stable session instructions at the start of the first turn. |

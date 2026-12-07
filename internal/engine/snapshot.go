@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+
+	"deltafx/internal/conversation"
 )
 
-// The writer atomically replaces the journal. A snapshot observes one committed
-// version without running hooks, repairing tools or touching the writer lock.
+// View a committed journal prefix without hooks, recovery or a writer lock.
 func snapshot(id, workspace, provider string) (journal, error) {
 	j, err := readJournal(id)
 	if err == nil && (!strings.EqualFold(filepath.Clean(workspace), j.Workspace) || provider != j.Provider) {
@@ -84,4 +85,16 @@ func (j *journal) replay(emit func(Event)) {
 			emit(Event{Kind: "tool", Text: m.Text, ToolID: m.CallID, Status: status})
 		}
 	}
+	if j.Draft != "" {
+		emit(Event{Kind: "text", Text: j.Draft, MessageID: fmt.Sprint(len(j.Messages))})
+	}
+}
+
+// Only visible text can survive an interrupted response as chat history.
+// An incomplete model response cannot introduce executable tool proposals.
+func (c *Client) preserveInterruptedReply() error {
+	if c.j.Draft == "" {
+		return nil
+	}
+	return c.add(conversation.Message{Role: "assistant", Text: c.j.Draft, Outcome: "interrupted"})
 }

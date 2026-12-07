@@ -242,12 +242,10 @@ func readCodex(r io.Reader, chunk func(string)) (conversation.Reply, error) {
 			Error                        struct{ Code string }
 			Item                         responseItem
 			Response                     struct {
-				Status    string
-				Model     string
-				Reasoning struct{ Effort string }
-				Usage     struct {
-					InputTokens int `json:"input_tokens"`
-				}
+				Status            string
+				Model             string
+				Reasoning         struct{ Effort string }
+				Usage             wireUsage
 				Error             struct{ Code string }
 				IncompleteDetails struct{ Reason string } `json:"incomplete_details"`
 				Output            []responseItem
@@ -256,6 +254,8 @@ func readCodex(r io.Reader, chunk func(string)) (conversation.Reply, error) {
 		if err := json.Unmarshal(data, &event); err != nil {
 			return conversation.Reply{}, fmt.Errorf("invalid Codex response frame: %w", err)
 		}
+		report := conversation.Reply{Model: event.Response.Model, Effort: event.Response.Reasoning.Effort}
+		event.Response.Usage.apply(&report, "openai-responses")
 		switch event.Type {
 		case "response.output_text.delta", "response.refusal.delta":
 			if stream.Len()+len(event.Delta) > maxEventSize {
@@ -299,19 +299,19 @@ func readCodex(r io.Reader, chunk func(string)) (conversation.Reply, error) {
 		case "error", "response.failed":
 			for _, code := range []string{event.Code, event.Error.Code, event.Response.Error.Code} {
 				if err := codexContextError(code); err != nil {
-					return conversation.Reply{}, err
+					return report, err
 				}
 			}
-			return conversation.Reply{}, fmt.Errorf("Codex did not complete the request (%s)", event.Type)
+			return report, fmt.Errorf("Codex did not complete the request (%s)", event.Type)
 		case "response.incomplete", "response.completed":
 			if event.Type == "response.incomplete" || event.Response.Status == "incomplete" {
 				reason := event.Response.IncompleteDetails.Reason
-				var partial conversation.Reply
+				partial := report
 				switch reason {
 				case "max_output_tokens":
 					partial.Text = stream.String()
 					if len(event.Response.Output) > maxCodexItems {
-						return conversation.Reply{}, errors.New("too many Codex output items")
+						return report, errors.New("too many Codex output items")
 					}
 					// A terminal-only response can contain completed public text
 					// alongside unfinished calls. Only keep the text for recovery.
@@ -319,13 +319,13 @@ func readCodex(r io.Reader, chunk func(string)) (conversation.Reply, error) {
 					for i, item := range event.Response.Output {
 						if item.Type == "message" {
 							if err := messages.capture(&i, item); err != nil {
-								return conversation.Reply{}, err
+								return report, err
 							}
 						}
 					}
 					visible, err := messages.finish(partial.Text, conversation.Reply{})
 					if err != nil {
-						return conversation.Reply{}, err
+						return report, err
 					}
 					partial.Text = visible.Text
 				case "content_filter":
@@ -335,17 +335,21 @@ func readCodex(r io.Reader, chunk func(string)) (conversation.Reply, error) {
 				return partial, &conversation.IncompleteError{Reason: reason}
 			}
 			if event.Response.Status != "" && event.Response.Status != "completed" {
-				return conversation.Reply{}, errors.New("Codex did not complete the request")
+				return report, errors.New("Codex did not complete the request")
 			}
 			if len(event.Response.Output) > maxCodexItems {
-				return conversation.Reply{}, errors.New("too many Codex output items")
+				return report, errors.New("too many Codex output items")
 			}
 			for i, item := range event.Response.Output {
 				if err := output.capture(&i, item); err != nil {
-					return conversation.Reply{}, fmt.Errorf("response.completed output[%d]: %w", i, err)
+					return report, fmt.Errorf("response.completed output[%d]: %w", i, err)
 				}
 			}
-			return output.finish(stream.String(), conversation.Reply{Model: event.Response.Model, Effort: event.Response.Reasoning.Effort, InputTokens: event.Response.Usage.InputTokens})
+			result, err := output.finish(stream.String(), report)
+			if err != nil {
+				return report, err
+			}
+			return result, nil
 		}
 	}
 	if err := scan.Err(); err != nil {

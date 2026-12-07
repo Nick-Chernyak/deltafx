@@ -202,7 +202,7 @@ func oauthLogin(ctx context.Context, s scope, e entry, w io.Writer) error {
 		}
 		headers.Set(k, v)
 	}
-	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.6"}, nil)
+	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.7"}, nil)
 	httpClient := &http.Client{Transport: headersTransport{headers: headers, endpoint: e.Config.URL}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	session, err := client.Connect(ctx, &sdk.StreamableClientTransport{Endpoint: e.Config.URL, OAuthHandler: handler, HTTPClient: httpClient, DisableStandaloneSSE: true}, nil)
 	if err != nil {

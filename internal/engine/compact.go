@@ -227,7 +227,7 @@ func (c *Client) compactBefore(ctx context.Context, cut int, focus, trigger stri
 			batch[len(batch)-1].Text += "\n\nWrite only the updated handoff notes in the user’s language. Preserve goals, exact paths, edits, commands, verification results, open questions and next steps, including relevant details from images. Distinguish observed facts from suggestions."
 		}
 		req := conversation.Request{Provider: c.j.Provider, Model: c.j.Model, Effort: c.j.Effort, System: system, Messages: batch}
-		reply, err := c.complete(ctx, req, nil)
+		reply, err := c.auxiliaryCompletion(ctx, "compaction", req)
 		if err != nil {
 			return "", fmt.Errorf("summarize earlier turns: %w", err)
 		}

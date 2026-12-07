@@ -53,6 +53,12 @@ type stepFunc func(context.Context, conversation.Request) (conversation.Reply, e
 func Review(ctx context.Context, in Input) (Result, error) {
 	return review(ctx, in, providers.ReviewStep)
 }
+
+// ReviewWithStep lets the host account for each independent provider request,
+// including malformed answers and a second opinion.
+func ReviewWithStep(ctx context.Context, in Input, step func(context.Context, conversation.Request) (conversation.Reply, error)) (Result, error) {
+	return review(ctx, in, step)
+}
 func review(ctx context.Context, in Input, step stepFunc) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{}, err

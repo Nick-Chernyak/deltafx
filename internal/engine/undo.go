@@ -24,12 +24,14 @@ const (
 )
 
 type fileChange struct {
-	ID      string `json:"id"`
-	Path    string `json:"path"`
-	Existed bool   `json:"existed,omitempty"`
-	Before  []byte `json:"before,omitempty"`
-	After   string `json:"after"`
-	Phase   string `json:"phase,omitempty"` // writing or undoing while a filesystem change is in flight
+	ID         string `json:"id"`
+	Path       string `json:"path"`
+	Existed    bool   `json:"existed,omitempty"`
+	Before     []byte `json:"before,omitempty"` // inline in legacy v1 journals
+	BeforeBlob string `json:"beforeBlob,omitempty"`
+	BeforeSize int    `json:"beforeSize,omitempty"`
+	After      string `json:"after"`
+	Phase      string `json:"phase,omitempty"` // writing or undoing while a filesystem change is in flight
 }
 
 type UndoPreview struct {
@@ -48,6 +50,9 @@ func fileDigest(f *os.File) (string, error) {
 func (r fileChange) beforeDigest() string {
 	if !r.Existed {
 		return ""
+	}
+	if r.BeforeBlob != "" {
+		return r.BeforeBlob
 	}
 	return contentDigest(r.Before)
 }
@@ -156,14 +161,24 @@ func (c *Client) saveChanges(records []fileChange) error {
 	if err := saveJournal(&j); err != nil {
 		return err
 	}
+	old := c.j.Changes
 	c.j = j
+	// A persisted pop or trim is the first point at which its before-image
+	// can be reclaimed. A cleanup error cannot revert the committed stack.
+	if err := reclaimUndoBlobs(&j, old); err != nil {
+		c.emit(Event{Kind: "notice", Text: "Could not reclaim unused undo data: " + err.Error()})
+	}
 	return nil
 }
 
 func trimChanges(records []fileChange) []fileChange {
 	size := 0
 	for i := len(records) - 1; i >= 0; i-- {
-		size += len(records[i].Before)
+		if records[i].BeforeBlob == "" {
+			size += len(records[i].Before)
+		} else {
+			size += records[i].BeforeSize
+		}
 		if size > maxUndoHistory || len(records)-i > maxUndoEntries {
 			return records[i+1:]
 		}
@@ -227,7 +242,15 @@ func applyWrite(ctx context.Context, workspace string, call conversation.Call, c
 	// Write intent to the locked per-chat journal before publishing any change.
 	var records []fileChange
 	if c != nil {
-		records = append(c.j.Changes, r)
+		dir, err := sessionDir(c.ID)
+		if err != nil {
+			return "", err
+		}
+		r, err = storeChange(dir, r)
+		if err != nil {
+			return "", err
+		}
+		records = append(append([]fileChange(nil), c.j.Changes...), r)
 		if err = c.saveChanges(records); err != nil {
 			return "", err
 		}
@@ -237,6 +260,7 @@ func applyWrite(ctx context.Context, workspace string, call conversation.Call, c
 	}
 	if c != nil {
 		r.Phase = ""
+		records = append([]fileChange(nil), records...)
 		records[len(records)-1] = r
 		if err = c.saveChanges(trimChanges(records)); err != nil {
 			return "", err
@@ -472,13 +496,24 @@ func (c *Client) Undo(ctx context.Context, id string) (string, error) {
 	if err = ctx.Err(); err != nil {
 		return "", err
 	}
+	previous := r.Before
+	if r.BeforeBlob != "" {
+		session, err := sessionDir(c.ID)
+		if err != nil {
+			return "", err
+		}
+		previous, err = readBlob(session, r.BeforeBlob, r.BeforeSize)
+		if err != nil {
+			return "", fmt.Errorf("load undo for %s: %w", r.Path, err)
+		}
+	}
 	next := append([]fileChange(nil), records...)
 	next[i].Phase = "undoing"
 	if err = c.saveChanges(next); err != nil {
 		return "", err
 	}
 	if r.Existed {
-		err = replaceGuarded(ctx, dir, base, r.ID, live, r.Before)
+		err = replaceGuarded(ctx, dir, base, r.ID, live, previous)
 	} else {
 		err = deleteUndoFile(live)
 	}

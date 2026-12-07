@@ -14,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"deltafx/internal/conversation"
 )
 
 type SearchQuery struct {
@@ -89,33 +91,40 @@ func (q SearchQuery) sources(all []SearchSource) []SearchSource {
 }
 
 func WebSearch(parent context.Context, provider, model string, q SearchQuery) ([]SearchSource, error) {
+	sources, _, err := WebSearchWithUsage(parent, provider, model, q)
+	return sources, err
+}
+
+func WebSearchWithUsage(parent context.Context, provider, model string, q SearchQuery) ([]SearchSource, *conversation.Reply, error) {
 	if err := q.validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ctx, cancel := context.WithTimeout(parent, 90*time.Second)
 	defer cancel()
 	var raw []SearchSource
 	var err error
+	report := &conversation.Reply{Model: model}
 	switch provider {
 	case "codex":
-		raw, err = codexSearch(ctx, model, q)
+		raw, err = codexSearch(ctx, model, q, report)
 	case "claude":
-		raw, err = claudeSearch(ctx, model, q)
+		raw, err = claudeSearch(ctx, model, q, report)
 	default:
-		err = errors.New("no public search backend for this provider")
+		return nil, nil, errors.New("no public search backend for this provider")
 	}
 	if err != nil {
-		return nil, err
+		return nil, report, err
 	}
 	filtered := q.sources(raw)
 	if len(filtered) == 0 {
-		return nil, errors.New("the search provider returned no matching source links")
+		return nil, report, errors.New("the search provider returned no matching source links")
 	}
-	return filtered, nil
+	return filtered, report, nil
 }
 
-func codexSearch(ctx context.Context, model string, q SearchQuery) ([]SearchSource, error) {
+func codexSearch(ctx context.Context, model string, q SearchQuery, report *conversation.Reply) ([]SearchSource, error) {
 	body, _, err := openCodexResponse(ctx, model, "", func(s Selection) ([]byte, error) {
+		report.Model = s.Model
 		search := object{"type": "web_search", "external_web_access": true}
 		if len(q.Allowed) > 0 {
 			search["filters"] = object{"allowed_domains": q.Allowed}
@@ -133,7 +142,7 @@ func codexSearch(ctx context.Context, model string, q SearchQuery) ([]SearchSour
 		return nil, fmt.Errorf("Codex web search: %w", err)
 	}
 	defer body.Close()
-	return readCodexSearch(body)
+	return readCodexSearch(body, report)
 }
 
 type searchItem struct {
@@ -146,7 +155,7 @@ type searchItem struct {
 	}
 }
 
-func readCodexSearch(r io.Reader) ([]SearchSource, error) {
+func readCodexSearch(r io.Reader, report *conversation.Reply) ([]SearchSource, error) {
 	var sources []SearchSource
 	searched, complete := false, false
 	observe := func(item searchItem) {
@@ -179,10 +188,22 @@ func readCodexSearch(r io.Reader) ([]SearchSource, error) {
 		var ev struct {
 			Type     string
 			Item     searchItem
-			Response struct{ Output []searchItem }
+			Response struct {
+				Output    []searchItem
+				Model     string
+				Usage     wireUsage
+				Reasoning struct{ Effort string }
+			}
 		}
 		if err := json.Unmarshal(row, &ev); err != nil {
 			return nil, err
+		}
+		if ev.Type == "response.completed" || ev.Type == "response.failed" || ev.Type == "response.incomplete" {
+			ev.Response.Usage.apply(report, "openai-responses")
+			if ev.Response.Model != "" {
+				report.Model = ev.Response.Model
+			}
+			report.Effort = ev.Response.Reasoning.Effort
 		}
 		switch ev.Type {
 		case "response.output_item.done":
@@ -205,7 +226,7 @@ func readCodexSearch(r io.Reader) ([]SearchSource, error) {
 	return sources, nil
 }
 
-func claudeSearch(ctx context.Context, model string, q SearchQuery) ([]SearchSource, error) {
+func claudeSearch(ctx context.Context, model string, q SearchQuery, report *conversation.Reply) ([]SearchSource, error) {
 	if err := checkClaudeConnection(); err != nil {
 		return nil, err
 	}
@@ -246,21 +267,23 @@ func claudeSearch(ctx context.Context, model string, q SearchQuery) ([]SearchSou
 		return nil, err
 	}
 	defer func() { stop(); cmd.Wait() }()
-	sources, err := readClaudeSearch(out)
+	sources, err := readClaudeSearch(out, report)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
 	return sources, err
 }
 
-func readClaudeSearch(r io.Reader) ([]SearchSource, error) {
+func readClaudeSearch(r io.Reader, report *conversation.Reply) ([]SearchSource, error) {
 	s := bufio.NewScanner(io.LimitReader(r, 16<<20))
 	s.Buffer(make([]byte, 16<<10), maxEventSize)
 	ids := map[string]bool{}
 	for s.Scan() {
 		var ev struct {
 			Type    string
+			Usage   wireUsage
 			Message struct {
+				Model   string
 				Content []struct {
 					Type, Name, ID string
 					ToolID         string `json:"tool_use_id"`
@@ -270,6 +293,12 @@ func readClaudeSearch(r io.Reader) ([]SearchSource, error) {
 		}
 		if err := json.Unmarshal(s.Bytes(), &ev); err != nil {
 			return nil, err
+		}
+		if ev.Type == "assistant" && ev.Message.Model != "" {
+			report.Model = ev.Message.Model
+		}
+		if ev.Type == "result" {
+			ev.Usage.apply(report, "anthropic-messages")
 		}
 		for _, p := range ev.Message.Content {
 			if ev.Type == "assistant" && p.Type == "tool_use" && p.Name == "WebSearch" && p.ID != "" {

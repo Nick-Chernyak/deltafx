@@ -129,14 +129,9 @@ func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, er
 		StopReason    string                  `json:"stop_reason"`
 		Incomplete    struct{ Reason string } `json:"incomplete_details"`
 		Error         struct{ Code string }
-		Usage         struct {
-			Input   int `json:"input_tokens"`
-			Prompt  int `json:"prompt_tokens"`
-			Read    int `json:"cache_read_input_tokens"`
-			Created int `json:"cache_creation_input_tokens"`
-		}
-		Output  []responseItem
-		Content []struct {
+		Usage         wireUsage
+		Output        []responseItem
+		Content       []struct {
 			Type, Text, ID, Name string
 			Input                json.RawMessage
 		}
@@ -157,6 +152,7 @@ func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, er
 		return reply, err
 	}
 	reply.Model = data.Model
+	data.Usage.apply(&reply, protocol)
 	// A parseable JSON object in a cut response is still an unconfirmed
 	// call. Only public text may continue on the next step.
 	reason := ""
@@ -196,7 +192,6 @@ func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, er
 	}
 	switch protocol {
 	case "openai-responses":
-		reply.InputTokens = data.Usage.Input
 		if reason == "" && data.Status != "" && data.Status != "completed" {
 			return reply, fmt.Errorf("provider response %s", data.Status)
 		}
@@ -218,7 +213,6 @@ func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, er
 			}
 		}
 	case "anthropic-messages":
-		reply.InputTokens = data.Usage.Input + data.Usage.Read + data.Usage.Created
 		for _, p := range data.Content {
 			switch p.Type {
 			case "text":
@@ -230,7 +224,6 @@ func protocolReply(protocol string, raw json.RawMessage) (conversation.Reply, er
 			}
 		}
 	case "openai-chat-completions":
-		reply.InputTokens = data.Usage.Prompt
 		if len(data.Choices) > 0 {
 			msg := data.Choices[0].Message
 			var s string

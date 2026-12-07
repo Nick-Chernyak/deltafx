@@ -69,6 +69,7 @@ type Request struct {
 	Tools                           []Tool
 }
 type Reply struct {
+	Usage                      TokenUsage
 	ProviderReplay             *ProviderReplay
 	InputTokens, ContextWindow int
 	Model, Effort              string

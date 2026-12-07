@@ -24,8 +24,7 @@ func (c *Client) dispatchHook(ctx context.Context, event string, fields map[stri
 	if fields == nil {
 		fields = map[string]any{}
 	}
-	_, transcript, _ := journalPaths(c.ID)
-	fields["session_id"], fields["transcript_path"], fields["cwd"] = c.ID, transcript, c.j.Workspace
+	fields["session_id"], fields["transcript_path"], fields["cwd"] = c.ID, sessionTranscript(c.ID), c.j.Workspace
 	fields["permission_mode"], fields["hook_event_name"], fields["fx_surface"] = c.j.Mode, event, "interactive"
 	if c.hookState.turnID > 0 {
 		fields["fx_turn_id"] = c.hookState.turnID

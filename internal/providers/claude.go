@@ -142,13 +142,13 @@ func claudeComplete(ctx context.Context, req conversation.Request, chunk func(st
 	}
 	exitErr := cmd.Wait()
 	if ctx.Err() != nil {
-		return conversation.Reply{}, ctx.Err()
+		return reply, ctx.Err()
 	}
 	if err != nil {
-		return conversation.Reply{}, err
+		return reply, err
 	}
 	if exitErr != nil {
-		return conversation.Reply{}, fmt.Errorf("Claude Code stopped: %w", exitErr)
+		return reply, fmt.Errorf("Claude Code stopped: %w", exitErr)
 	}
 	if chunk != nil && reply.Text != "" {
 		chunk(reply.Text)
@@ -172,12 +172,9 @@ func readClaude(r io.Reader, tools []conversation.Tool) (conversation.Reply, err
 			Model                 string
 			Message               struct {
 				Model string
-				Usage struct {
-					Input   int `json:"input_tokens"`
-					Read    int `json:"cache_read_input_tokens"`
-					Created int `json:"cache_creation_input_tokens"`
-				}
+				Usage wireUsage
 			}
+			Usage      wireUsage
 			ModelUsage map[string]struct{ ContextWindow int }
 			IsError    bool    `json:"is_error"`
 			Structured *result `json:"structured_output"`
@@ -190,13 +187,18 @@ func readClaude(r io.Reader, tools []conversation.Tool) (conversation.Reply, err
 		}
 		if event.Type == "assistant" && event.Message.Model != "" {
 			reply.Model = event.Message.Model
-			u := event.Message.Usage
-			reply.InputTokens = u.Input + u.Read + u.Created
+			if input := event.Message.Usage.tokens("anthropic-messages").Input; input != nil {
+				reply.InputTokens = int(*input)
+			}
 		}
 		if event.Type != "result" {
 			continue
 		}
 		reply.ContextWindow = event.ModelUsage[reply.Model].ContextWindow
+		// The CLI can emit several assistant messages in one invocation.
+		// The result's usage is its aggregate. The latest message's usage
+		// remains the right estimate for the context-window preflight.
+		reply.Usage = event.Usage.tokens("anthropic-messages")
 		if event.Subtype != "success" || event.IsError {
 			msg := "Claude Code could not complete the request"
 			switch detail := strings.ToLower(event.Result); {

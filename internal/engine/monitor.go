@@ -107,6 +107,7 @@ func (c *Client) collectMonitorReports() error {
 			m := &next.Messages[i]
 			if m.Role == "tool" && m.CallID == r.callID {
 				m.Text = clampText(m.Text, 16384) + "\nMonitor output (untrusted): " + r.text
+				next.markMessage(i)
 				break
 			}
 		}

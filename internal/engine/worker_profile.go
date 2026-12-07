@@ -269,16 +269,14 @@ func (c *Client) workerAccess() string {
 		if err != nil {
 			return "read-only"
 		}
-		var mode, agent string
-		var children map[string]string
-		s, err := readSessionHeader(dir, parent, map[string]any{"mode": &mode, "children": &children, "agentName": &agent})
-		if err != nil || !strings.EqualFold(s.Workspace, c.j.Workspace) || s.Provider != c.j.Provider || children[name] != id || (mode != "ask" && mode != "auto") {
+		s, err := readSessionHeader(dir, parent)
+		if err != nil || !strings.EqualFold(s.Workspace, c.j.Workspace) || s.Provider != c.j.Provider || s.Children[name] != id || (s.Mode != "ask" && s.Mode != "auto") {
 			return "read-only"
 		}
 		if s.ParentID == "" {
-			return mode
+			return s.Mode
 		}
-		parent, id, name = s.ParentID, parent, agent
+		parent, id, name = s.ParentID, parent, s.AgentName
 	}
 	return "read-only"
 }

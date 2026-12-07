@@ -317,7 +317,7 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		if err := saveJournal(&next); err != nil {
 			return "", err
 		}
-		c.j.AgentMail = notes
+		c.j = next
 		c.owner.children.mu.Lock()
 		w := c.owner.children.workers[c.j.AgentName]
 		if w != nil && w.client == c {
@@ -565,6 +565,7 @@ func (c *Client) collectReports(ctx context.Context) (bool, error) {
 				next.Messages = append([]conversation.Message(nil), c.j.Messages...)
 				changed = true
 			}
+			next.markMessage(i)
 			for n := count; n < len(w.mail); n++ {
 				raw, _ := json.Marshal(w.mail[n])
 				next.Messages[i].Text += mailPrefix + string(raw)

@@ -21,7 +21,13 @@ func (c *Client) webSearch(ctx context.Context, arguments json.RawMessage) (stri
 	if err := json.Unmarshal(arguments, &q); err != nil {
 		return "", err
 	}
-	sources, err := providers.WebSearch(ctx, c.j.Provider, c.j.Model, q)
+	sources, report, err := providers.WebSearchWithUsage(ctx, c.j.Provider, c.j.Model, q)
+	if report != nil {
+		req := conversation.Request{Provider: c.j.Provider, Model: c.j.Model}
+		if e := c.recordUsage("web_search", modelOutcome(err), req, *report); e != nil {
+			return "", e
+		}
+	}
 	if err != nil {
 		return "", err
 	}

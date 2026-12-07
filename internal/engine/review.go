@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"deltafx/internal/conversation"
+	"deltafx/internal/providers"
 	"deltafx/internal/riskreview"
 )
 
@@ -118,10 +119,23 @@ func (c *Client) reviewAction(ctx context.Context, call conversation.Call, a *ca
 	}
 	a.report(c, call, "checking", "Checking this action with the safety reviewer")
 	review := c.review
+	var usageErr error
 	if review == nil {
-		review = riskreview.Review
+		review = func(ctx context.Context, in riskreview.Input) (riskreview.Result, error) {
+			return riskreview.ReviewWithStep(ctx, in, func(ctx context.Context, req conversation.Request) (conversation.Reply, error) {
+				reply, err := providers.ReviewStep(ctx, req)
+				usageErr = c.recordUsage("review", modelOutcome(err), req, reply)
+				if usageErr != nil {
+					return conversation.Reply{}, usageErr
+				}
+				return reply, err
+			})
+		}
 	}
 	result, err := review(ctx, input)
+	if usageErr != nil {
+		return false, usageErr
+	}
 	if ctx.Err() != nil {
 		a.report(c, call, "held", "Safety review interrupted; the action did not run")
 		return false, ctx.Err()

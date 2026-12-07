@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -50,6 +49,11 @@ type journal struct {
 	Checkpoint           *checkpoint            `json:"checkpoint,omitempty"`
 	ReplayOmittedThrough int                    `json:"replayOmittedThrough,omitempty"`
 	Changes              []fileChange           `json:"changes,omitempty"`
+	Usage                []usageRecord          `json:"usage,omitempty"`
+	Draft                string                 `json:"-"`
+	cursor               *journalCursor
+	changedMessages      []int
+	legacyFile           bool
 }
 
 func ProfileDir() (string, error) { return profile.Dir() }
@@ -100,74 +104,23 @@ func openJournalReader(path string) (*os.File, error) {
 	}
 	return os.NewFile(uintptr(h), path), nil
 }
-func readJournal(id string) (journal, error) {
-	_, p, err := journalPaths(id)
-	if err != nil {
-		return journal{}, err
-	}
-	f, err := openJournalReader(p)
-	if errors.Is(err, os.ErrNotExist) {
-		return journal{}, ErrSessionMissing
-	}
-	if err != nil {
-		return journal{}, err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return journal{}, err
-	}
-	var j journal
-	if err = json.Unmarshal(data, &j); err != nil {
-		return j, err
-	}
-	if j.Version != 1 || j.ID != id {
-		return j, errors.New("unsupported session file")
-	}
-	switch j.Mode {
-	case "":
-		// Old journals used manual approval before recording the mode.
-		j.Mode = "ask"
-	case "ask", "auto", "read-only":
-	default:
-		return j, errors.New("unsupported saved permission mode")
-	}
-	return j, nil
-}
-func saveJournal(j *journal) error {
-	dir, p, err := journalPaths(j.ID)
-	if err != nil {
-		return err
-	}
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
-	f, err := os.CreateTemp(dir, ".save-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	j.Updated = time.Now().UTC()
-	err = json.NewEncoder(f).Encode(j)
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return profile.Replace(f.Name(), p)
-}
 
 // The encoder writes the summary first. Reading just that header keeps the
 // history picker fast even when earlier chats contain many screenshots.
 func readSummary(dir, id string) (Summary, error) {
-	return readSessionHeader(dir, id, nil)
+	h, err := readSessionHeader(dir, id)
+	return h.Summary, err
 }
-func readSessionHeader(dir, id string, extra map[string]any) (Summary, error) {
+func readSessionHeader(dir, id string) (sessionHead, error) {
+	h, err := loadSessionHead(id)
+	if !errors.Is(err, ErrSessionMissing) && !errors.Is(err, os.ErrNotExist) {
+		return h, err
+	}
+	h = sessionHead{}
+	h.Summary, err = readLegacySummary(dir, id, map[string]any{"mode": &h.Mode, "agentName": &h.AgentName, "children": &h.Children})
+	return h, err
+}
+func readLegacySummary(dir, id string, extra map[string]any) (Summary, error) {
 	var s Summary
 	f, err := openJournalReader(filepath.Join(dir, id+".json"))
 	if err != nil {
@@ -229,12 +182,24 @@ func History(workspace string) ([]Summary, error) {
 		return nil, err
 	}
 	var result []Summary
+	seen := make(map[string]bool)
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+		id := e.Name()
+		if !e.IsDir() {
+			if !strings.HasSuffix(id, ".json") {
+				continue
+			}
+			id = strings.TrimSuffix(id, ".json")
+		}
+		if len(id) != 24 || seen[id] {
 			continue
 		}
-		j, err := readSummary(dir, strings.TrimSuffix(e.Name(), ".json"))
-		if errors.Is(err, os.ErrNotExist) {
+		if _, err := hex.DecodeString(id); err != nil {
+			continue
+		}
+		seen[id] = true
+		j, err := readSummary(dir, id)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrSessionMissing) {
 			continue
 		}
 		if err != nil {
@@ -279,8 +244,15 @@ func DeleteSession(id, workspace string) error {
 		return err
 	}
 	defer l.Close()
-	j, err := readJournal(id)
+	dir, _, err := journalPaths(id)
 	if err != nil {
+		return err
+	}
+	j, err := readSummary(dir, id)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrSessionMissing
+		}
 		return err
 	}
 	if !strings.EqualFold(j.Workspace, workspace) {
@@ -300,10 +272,6 @@ func DeleteSession(id, workspace string) error {
 				return fmt.Errorf("close worker %s before deleting its parent: %w", s.ID, err)
 			}
 			defer guard.Close()
-			dir, p, err := journalPaths(s.ID)
-			if err != nil {
-				return err
-			}
 			locked, err := readSummary(dir, s.ID)
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -312,17 +280,16 @@ func DeleteSession(id, workspace string) error {
 				return err
 			}
 			if locked.ParentID == s.ParentID && strings.EqualFold(locked.Workspace, workspace) {
-				owned = append(owned, p)
+				owned = append(owned, s.ID)
 			}
 		}
 		// Preflight every lock before removing any files. Keep the parent on
 		// any I/O failure, so an explicit retry can finish the remainder.
 		for i := len(owned) - 1; i >= 0; i-- {
-			if err := os.Remove(owned[i]); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if err := removeSessionFiles(owned[i]); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
 	}
-	_, p, _ := journalPaths(id)
-	return os.Remove(p)
+	return removeSessionFiles(id)
 }

@@ -74,7 +74,7 @@ func (c *Client) vision(ctx context.Context, args json.RawMessage) (string, erro
 		fmt.Fprintf(&prompt, "- image_id=%d media_type=%s\n", i+1, pic.MIME)
 	}
 	prompt.WriteString("Return a JSON object with an images array. Each record contains image_id, status (ok or failed), summary, visible_text (strings) and details (strings).")
-	r, err := c.complete(ctx, conversation.Request{Provider: c.j.Provider, Model: c.j.Model, Effort: c.j.Effort, System: visionPrompt, Messages: []conversation.Message{{Role: "user", Text: prompt.String(), Images: pics}}}, nil)
+	r, err := c.auxiliaryCompletion(ctx, "vision", conversation.Request{Provider: c.j.Provider, Model: c.j.Model, Effort: c.j.Effort, System: visionPrompt, Messages: []conversation.Message{{Role: "user", Text: prompt.String(), Images: pics}}})
 	if err != nil {
 		return "", err
 	}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"deltafx/internal/conversation"
@@ -91,22 +92,34 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 		lock.Close()
 		return nil, err
 	}
+	if err := c.preserveInterruptedReply(); err != nil {
+		lock.Close()
+		return nil, err
+	}
 	if err := c.settleChange(); err != nil {
 		emit(Event{Kind: "notice", Text: "A file change needs attention. Retry /undo after resolving: " + err.Error()})
 	}
 	// A process may have exited after saving a proposed tool call. Do not retry
 	// side effects on resume; record an unknown outcome for each missing result.
-	pending := map[string]conversation.Call{}
+	var batch []conversation.Call
+	pending := make(map[string]int)
 	for _, m := range c.j.Messages {
 		for _, call := range m.Calls {
-			pending[call.ID] = call
+			pending[call.ID] = len(batch)
+			batch = append(batch, call)
 		}
 		if m.Role == "tool" {
 			delete(pending, m.CallID)
+			if len(pending) == 0 {
+				batch = batch[:0]
+			}
 		}
 	}
 	if len(pending) > 0 {
-		for _, call := range pending {
+		for i, call := range batch {
+			if at, ok := pending[call.ID]; !ok || at != i {
+				continue
+			}
 			c.j.Messages = append(c.j.Messages, conversation.Message{Role: "tool", CallID: call.ID, Name: call.Name, Outcome: "cancelled", Text: "Interrupted before the result was saved. Inspect the workspace before retrying."})
 		}
 		if err := saveJournal(&c.j); err != nil {
@@ -359,7 +372,7 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) err
 	return c.PromptWithSteering(parent, text, images, nil)
 }
 
-func (c *Client) PromptWithSteering(parent context.Context, text string, images []Image, queue *SteeringQueue) error {
+func (c *Client) PromptWithSteering(parent context.Context, text string, images []Image, queue *SteeringQueue) (turnErr error) {
 	defer queue.close()
 	if strings.TrimSpace(text) == "" && len(images) == 0 {
 		return errors.New("empty message")
@@ -369,6 +382,11 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		return err
 	}
 	defer finish()
+	defer func() {
+		if turnErr != nil && c.j.Draft != "" {
+			turnErr = errors.Join(turnErr, c.preserveInterruptedReply())
+		}
+	}()
 	ctx = c.startReviewTurn(ctx, text)
 	c.hookState.turnID = len(c.j.Messages) + 1
 	defer func() { c.hookState.turnID = 0 }()
@@ -511,25 +529,47 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		c.observeHook(requestCtx, "PreModelRequest", map[string]any{"provider": c.j.Provider, "model": c.j.Model, "message_count": len(req.Messages)})
 		c.emit(Event{Kind: "phase", Text: "Waiting for model"})
 		step++
-		reply, err := c.complete(requestCtx, req, func(delta string) {
+		modelCtx, stopModel := context.WithCancel(requestCtx)
+		var draftErr error
+		savedBytes := 0
+		var lastSave time.Time
+		flushDraft := func() {
+			if holdOutput || draftErr != nil || savedBytes == streamed.Len() {
+				return
+			}
+			draftErr = appendJournalDraft(&c.j, streamed.String()[savedBytes:])
+			if draftErr != nil {
+				stopModel()
+				return
+			}
+			savedBytes, lastSave = streamed.Len(), time.Now()
+		}
+		reply, err := c.complete(modelCtx, req, func(delta string) {
 			streamed.WriteString(delta)
 			if !holdOutput {
 				c.emit(Event{Kind: "text", MessageID: msgID, Text: delta})
+				if streamed.Len()-savedBytes >= 8<<10 || time.Since(lastSave) >= time.Second {
+					flushDraft()
+				}
 			}
 		})
+		if err != nil || ctx.Err() != nil {
+			flushDraft()
+		}
+		stopModel()
 		steered := endRequest()
-		outcome := "completed"
-		if err != nil {
-			outcome = "failed"
-			if steered && ctx.Err() == nil {
-				outcome = "steered"
-			}
+		if draftErr != nil {
+			return fmt.Errorf("save streamed reply: %w", draftErr)
 		}
-		var inputTokens any
-		if reply.InputTokens > 0 {
-			inputTokens = reply.InputTokens
+		outcome := modelOutcome(err)
+		if err != nil && steered && ctx.Err() == nil {
+			outcome = "steered"
 		}
-		c.observeHook(ctx, "PostModelRequest", map[string]any{"provider": c.j.Provider, "model": reply.Model, "success": err == nil, "outcome": outcome, "input_tokens": inputTokens, "output_tokens": nil})
+		if e := c.recordUsage("turn", outcome, req, reply); e != nil {
+			return e
+		}
+		u := reply.Usage
+		c.observeHook(ctx, "PostModelRequest", map[string]any{"provider": c.j.Provider, "model": reply.Model, "success": err == nil, "outcome": outcome, "input_tokens": u.Input, "output_tokens": u.Output, "cache_read_tokens": u.CacheRead, "cache_write_tokens": u.CacheWrite, "reasoning_tokens": u.Reasoning})
 		if err != nil {
 			if outcome == "steered" {
 				if streamed.Len() > 0 && !holdOutput {
@@ -752,8 +792,13 @@ func (c *Client) Fork() (Summary, error) {
 }
 
 func forkJournal(j journal) (Summary, error) {
+	if j.Draft != "" {
+		j.Messages = append(append([]conversation.Message(nil), j.Messages...), conversation.Message{Role: "assistant", Text: j.Draft, Outcome: "interrupted"})
+		j.Draft = ""
+	}
 	j.ID = makeID()
 	j.Changes = nil
+	j.Usage = nil // a fork starts accounting for its own requests
 	j.WorkerProfile = nil
 	j.AgentInstructions = ""
 	j.AgentMail = nil
@@ -778,17 +823,15 @@ func (c *Client) Stats() string {
 		pics += len(m.Images)
 	}
 	summary := fmt.Sprintf("%d user turns · %d tool calls · %d images", turns, calls, pics)
-	if _, file, err := journalPaths(c.ID); err == nil {
-		if info, err := os.Stat(file); err == nil {
-			size := float64(info.Size())
-			unit := "KiB"
+	if bytes, err := sessionBytes(c.ID); err == nil {
+		size := float64(bytes)
+		unit := "KiB"
+		size /= 1024
+		if size >= 1024 {
 			size /= 1024
-			if size >= 1024 {
-				size /= 1024
-				unit = "MiB"
-			}
-			summary += fmt.Sprintf(" · %.1f %s on disk", size, unit)
+			unit = "MiB"
 		}
+		summary += fmt.Sprintf(" · %.1f %s on disk", size, unit)
 	}
-	return summary
+	return summary + usageStats(c.j.Usage)
 }

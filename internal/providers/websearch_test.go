@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"deltafx/internal/conversation"
 	"os"
 	"strings"
 	"testing"
@@ -34,22 +35,23 @@ func TestSearchQueryValidationAndDomains(t *testing.T) {
 func TestSearchSourcesComeFromProviderTools(t *testing.T) {
 	web := "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\",\"status\":\"completed\",\"action\":{\"sources\":[{\"url\":\"https://go.dev/tour\"}]}}}\n"
 	complete := "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://go.dev/\",\"title\":\"Go\"}]}]}]}}\n"
-	got, err := readCodexSearch(strings.NewReader(web + complete))
+	var report conversation.Reply
+	got, err := readCodexSearch(strings.NewReader(web+complete), &report)
 	if err != nil || len(got) != 2 {
 		t.Fatal(got, err)
 	}
 	for _, partial := range []string{web, complete} {
-		if _, err = readCodexSearch(strings.NewReader(partial)); err == nil {
+		if _, err = readCodexSearch(strings.NewReader(partial), &report); err == nil {
 			t.Fatal("accepted incomplete search")
 		}
 	}
 	assistant := `{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"WebSearch"}]}}` + "\n"
 	result := `{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"Links: [{\"url\":\"https://go.dev/tour\",\"title\":\"Tour\"}]"}]}}` + "\n"
-	got, err = readClaudeSearch(strings.NewReader(assistant + result))
+	got, err = readClaudeSearch(strings.NewReader(assistant+result), &report)
 	if err != nil || len(got) != 1 || got[0].Title != "Tour" {
 		t.Fatal(got, err)
 	}
-	if _, err = readClaudeSearch(strings.NewReader(result)); err == nil {
+	if _, err = readClaudeSearch(strings.NewReader(result), &report); err == nil {
 		t.Fatal("accepted unmatched tool result")
 	}
 }

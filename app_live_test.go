@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"image"
 	"image/color"
 	"image/draw"
@@ -17,7 +16,6 @@ import (
 	"time"
 
 	"deltafx/internal/catalog"
-	"deltafx/internal/conversation"
 	"deltafx/internal/images"
 )
 
@@ -111,36 +109,11 @@ func TestLiveWorkspace(t *testing.T) {
 	if !strings.Contains(replayed, answer) {
 		t.Fatalf("Δf did not replay the saved reply: %q", replayed)
 	}
-	if provider == "codex" {
-		_, chat, err := b.info(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, err := os.ReadFile(filepath.Join(os.Getenv("DFX_HOME"), "sessions", chat.Session+".json"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var saved struct {
-			Messages []conversation.Message
-		}
-		if err := json.Unmarshal(data, &saved); err != nil {
-			t.Fatal(err)
-		}
-		encrypted, beforeTools := 0, 0
-		for _, m := range saved.Messages {
-			if m.ProviderReplay != nil {
-				for _, part := range m.ProviderReplay.Parts {
-					if part.EncryptedContent != "" {
-						encrypted++
-						if len(m.Calls) > 0 {
-							beforeTools++
-						}
-					}
-				}
-			}
-		}
-		t.Logf("Codex returned %d encrypted reasoning items (%d alongside tool calls)", encrypted, beforeTools)
+	stats, err := b.direct(id, "stats", "")
+	if err != nil || !strings.Contains(stats, "model calls") || strings.Contains(stats, "input unknown") {
+		t.Fatalf("reopened chat is missing request usage: %s (%v)", stats, err)
 	}
+	t.Log(stats)
 	t.Logf("%s read the workspace, applied the nested instructions, and replayed the saved turn", provider)
 }
 
