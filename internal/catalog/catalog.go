@@ -1,0 +1,302 @@
+// Package catalog stores tab order and FX session references. FX owns transcripts.
+package catalog
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+)
+
+type Chat struct {
+	ID       string `json:"id"`
+	Provider string `json:"provider"`
+	Title    string `json:"title"`
+	Session  string `json:"session,omitempty"`
+	Pending  bool   `json:"pending,omitempty"`
+}
+
+type Workspace struct {
+	ID         string `json:"id"`
+	Path       string `json:"path"`
+	ActiveChat string `json:"activeChat"`
+	Chats      []Chat `json:"chats"`
+}
+
+type State struct {
+	Version         int         `json:"version"`
+	ActiveWorkspace string      `json:"activeWorkspace"`
+	Workspaces      []Workspace `json:"workspaces"`
+}
+
+func (s State) FindChat(id string) (Workspace, Chat, bool) {
+	for _, w := range s.Workspaces {
+		for _, c := range w.Chats {
+			if c.ID == id {
+				return w, c, true
+			}
+		}
+	}
+	return Workspace{}, Chat{}, false
+}
+
+type Store struct {
+	dir string
+	mu  sync.Mutex
+}
+
+func Open(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	return &Store{dir: dir}, nil
+}
+
+func (s *Store) Read() (State, error) {
+	return s.edit(nil)
+}
+
+func (s *Store) readFile() (State, error) {
+	raw, err := os.ReadFile(filepath.Join(s.dir, "tabs.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return State{Version: 1}, nil
+	}
+	if err != nil {
+		return State{}, err
+	}
+	var state State
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return State{}, fmt.Errorf("read tabs.json: %w", err)
+	}
+	if state.Version != 1 {
+		return State{}, fmt.Errorf("unsupported tabs.json version %d", state.Version)
+	}
+	return state, nil
+}
+
+// Reload under the file lock so separate Nook windows can update different tabs.
+// Readers take the same lock because Windows can reject a rename over an open file.
+func (s *Store) edit(change func(*State) error) (State, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lock, err := os.OpenFile(filepath.Join(s.dir, "tabs.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return State{}, err
+	}
+	defer lock.Close()
+	if err := lockFile(lock); err != nil {
+		return State{}, err
+	}
+	state, err := s.readFile()
+	if err != nil {
+		return State{}, err
+	}
+	if change == nil {
+		return state, nil
+	}
+	if err := change(&state); err != nil {
+		return State{}, err
+	}
+	buf, err := json.MarshalIndent(state, "", "  ")
+	if err != nil {
+		return State{}, err
+	}
+	f, err := os.CreateTemp(s.dir, "tabs-*.tmp")
+	if err != nil {
+		return State{}, err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(append(buf, '\n')); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return State{}, err
+	}
+	if closeErr != nil {
+		return State{}, closeErr
+	}
+	if err = os.Rename(f.Name(), filepath.Join(s.dir, "tabs.json")); err != nil {
+		return State{}, err
+	}
+	return state, nil
+}
+
+func newID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func validProvider(p string) bool { return p == "claude" || p == "codex" }
+
+func (s *Store) Workspace(path, provider string) (State, error) {
+	if !validProvider(provider) {
+		return State{}, errors.New("choose Claude or Codex")
+	}
+	if strings.TrimSpace(path) == "" {
+		return State{}, errors.New("enter a project directory")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return State{}, err
+	}
+	abs, err = filepath.EvalSymlinks(abs)
+	if err != nil {
+		return State{}, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return State{}, err
+	}
+	if !info.IsDir() {
+		return State{}, errors.New("choose a directory for the workspace")
+	}
+	return s.edit(func(st *State) error {
+		for _, w := range st.Workspaces {
+			if w.Path == abs || (runtime.GOOS == "windows" && strings.EqualFold(w.Path, abs)) {
+				st.ActiveWorkspace = w.ID
+				return nil
+			}
+		}
+		chat := Chat{ID: newID(), Provider: provider, Title: "New chat"}
+		w := Workspace{ID: newID(), Path: abs, ActiveChat: chat.ID, Chats: []Chat{chat}}
+		st.Workspaces = append(st.Workspaces, w)
+		st.ActiveWorkspace = w.ID
+		return nil
+	})
+}
+
+func (s *Store) NewChat(workspace, provider string) (State, error) {
+	if !validProvider(provider) {
+		return State{}, errors.New("choose Claude or Codex")
+	}
+	return s.edit(func(st *State) error {
+		for i := range st.Workspaces {
+			w := &st.Workspaces[i]
+			if w.ID == workspace {
+				c := Chat{ID: newID(), Provider: provider, Title: "New chat"}
+				w.Chats = append(w.Chats, c)
+				w.ActiveChat = c.ID
+				st.ActiveWorkspace = w.ID
+				return nil
+			}
+		}
+		return errors.New("workspace not found")
+	})
+}
+
+func (s *Store) Select(workspace, chat string) error {
+	_, err := s.edit(func(st *State) error {
+		for i := range st.Workspaces {
+			w := &st.Workspaces[i]
+			if w.ID != workspace {
+				continue
+			}
+			if chat == "" && len(w.Chats) == 0 {
+				st.ActiveWorkspace = workspace
+				return nil
+			}
+			for _, c := range w.Chats {
+				if c.ID == chat {
+					st.ActiveWorkspace = workspace
+					w.ActiveChat = chat
+					return nil
+				}
+			}
+		}
+		return errors.New("chat not found")
+	})
+	return err
+}
+
+func (s *Store) Bind(id, session string) error {
+	return s.changeChat(id, func(c *Chat) error {
+		if session == "" || (c.Session != "" && c.Session != session) {
+			return errors.New("chat is already open with a different FX session")
+		}
+		c.Session = session
+		c.Pending = true
+		return nil
+	})
+}
+
+// Forget a provisional ID only when FX explicitly says that session never persisted.
+func (s *Store) ForgetPending(id, session string) error {
+	return s.changeChat(id, func(c *Chat) error {
+		if !c.Pending || c.Session != session {
+			return errors.New("saved session reference has changed")
+		}
+		c.Pending = false
+		c.Session = ""
+		return nil
+	})
+}
+
+func (s *Store) Name(id, title string) error {
+	return s.changeChat(id, func(c *Chat) error {
+		c.Pending = false
+		if c.Title == "New chat" {
+			c.Title = title
+		}
+		return nil
+	})
+}
+
+// Close removes local tab references. Transcripts stay in the FX session store.
+func (s *Store) Close(workspace, chat string) (State, error) {
+	return s.edit(func(st *State) error {
+		for i := range st.Workspaces {
+			w := &st.Workspaces[i]
+			if w.ID != workspace {
+				continue
+			}
+			if chat == "" {
+				st.Workspaces = append(st.Workspaces[:i], st.Workspaces[i+1:]...)
+				if st.ActiveWorkspace == workspace {
+					st.ActiveWorkspace = ""
+					if len(st.Workspaces) > 0 {
+						st.ActiveWorkspace = st.Workspaces[min(i, len(st.Workspaces)-1)].ID
+					}
+				}
+				return nil
+			}
+			for j, c := range w.Chats {
+				if c.ID != chat {
+					continue
+				}
+				w.Chats = append(w.Chats[:j], w.Chats[j+1:]...)
+				if w.ActiveChat == chat {
+					w.ActiveChat = ""
+					if len(w.Chats) > 0 {
+						w.ActiveChat = w.Chats[min(j, len(w.Chats)-1)].ID
+					}
+				}
+				return nil
+			}
+			return errors.New("chat not found")
+		}
+		return errors.New("workspace not found")
+	})
+}
+
+func (s *Store) changeChat(id string, change func(*Chat) error) error {
+	_, err := s.edit(func(st *State) error {
+		for i := range st.Workspaces {
+			for j := range st.Workspaces[i].Chats {
+				c := &st.Workspaces[i].Chats[j]
+				if c.ID == id {
+					return change(c)
+				}
+			}
+		}
+		return errors.New("chat not found")
+	})
+	return err
+}

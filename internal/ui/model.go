@@ -1,0 +1,743 @@
+// Package ui renders the workspace and chat views. FX owns session contents.
+package ui
+
+import (
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"fxnook/internal/images"
+)
+
+type Message struct{ Role, Text string }
+type Chat struct {
+	ID, Title, Provider string
+	Messages            []Message
+}
+type Workspace struct {
+	ID, Path, ActiveChat string
+	Chats                []Chat
+}
+type State struct {
+	Workspaces      []Workspace
+	ActiveWorkspace string
+}
+type Option struct{ ID, Name, Kind string }
+type Event struct {
+	ChatID, Kind, Text, RequestID string
+	MessageID, ToolID, Status     string
+	Options                       []Option
+}
+type Actions struct {
+	AddWorkspace func(string) (State, error)
+	NewChat      func(workspaceID, provider string) (State, error)
+	CloseTab     func(workspaceID, chatID string) (State, error)
+	Select       func(workspaceID, chatID string) error
+	Send         func(chatID, text string, pics []images.Image) error
+	Cancel       func(chatID string) error
+	Answer       func(chatID, requestID, optionID string) error
+	Activate     func(chatID string) error
+	Login        func(provider string) *exec.Cmd
+	Events       <-chan Event
+}
+
+type entry struct {
+	Message
+	id, status string
+	cacheWidth int
+	cacheLines []string
+}
+type savedDraft struct {
+	editor editor
+	pics   []images.Image
+}
+type thread struct {
+	draft   editor
+	pics    []images.Image
+	sent    *savedDraft
+	waiting []savedDraft
+	entries []entry
+	pending []Event
+	option  int
+	details int
+	busy    bool
+	loading bool
+	reading int
+	scroll  int
+	status  string
+}
+
+func (t *thread) hasDraft() bool {
+	return len(t.draft.text) > 0 || len(t.pics) > 0
+}
+
+// Keep a newly typed draft in place when an earlier submission fails.
+func (t *thread) finish(status string) {
+	sent := t.sent
+	t.sent = nil
+	if status == "failed" && sent != nil {
+		if !t.hasDraft() && t.reading == 0 {
+			t.draft, t.pics = sent.editor, sent.pics
+			t.status = "Draft restored. Enter to retry."
+		} else {
+			t.waiting = append(t.waiting, *sent)
+		}
+		return
+	}
+	if !t.hasDraft() && t.reading == 0 && len(t.waiting) > 0 {
+		t.switchDraft()
+		t.status = "Previous draft restored."
+	}
+}
+
+func (t *thread) switchDraft() {
+	if len(t.waiting) == 0 {
+		return
+	}
+	next := t.waiting[0]
+	t.waiting[0] = savedDraft{}
+	t.waiting = t.waiting[1:]
+	if t.hasDraft() {
+		t.waiting = append(t.waiting, savedDraft{t.draft, t.pics})
+	}
+	t.draft, t.pics = next.editor, next.pics
+	t.status = ""
+}
+
+type dialog struct {
+	kind   string
+	input  editor
+	pick   int
+	serial int
+	scroll int
+}
+
+type Model struct {
+	state         State
+	act           Actions
+	threads       map[string]*thread
+	dialog        dialog
+	width, height int
+	status        string
+	dialogSerial  int
+}
+
+func New(initial State, actions Actions) *Model {
+	m := &Model{act: actions, threads: map[string]*thread{}, width: 80, height: 24}
+	m.apply(initial)
+	return m
+}
+
+func (m *Model) apply(s State) {
+	m.state = s
+	live := make(map[string]*thread, len(m.threads))
+	for _, w := range s.Workspaces {
+		for _, c := range w.Chats {
+			t := m.threads[c.ID]
+			if t == nil {
+				t = &thread{}
+				for _, item := range c.Messages {
+					t.entries = append(t.entries, entry{Message: item})
+				}
+			}
+			live[c.ID] = t
+		}
+	}
+	m.threads = live
+}
+
+func (m *Model) workspace() *Workspace {
+	for i := range m.state.Workspaces {
+		if m.state.Workspaces[i].ID == m.state.ActiveWorkspace {
+			return &m.state.Workspaces[i]
+		}
+	}
+	return nil
+}
+func activeChat(w *Workspace) *Chat {
+	if w != nil {
+		for i := range w.Chats {
+			if w.Chats[i].ID == w.ActiveChat {
+				return &w.Chats[i]
+			}
+		}
+	}
+	return nil
+}
+
+type streamEvent struct{ event Event }
+
+func next(ch <-chan Event) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		ev, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return streamEvent{ev}
+	}
+}
+
+func (m *Model) Init() tea.Cmd {
+	return tea.Batch(next(m.act.Events), m.activate())
+}
+func (m *Model) activate() tea.Cmd {
+	c := activeChat(m.workspace())
+	if c == nil || m.act.Activate == nil {
+		return nil
+	}
+	id := c.ID
+	return func() tea.Msg {
+		if err := m.act.Activate(id); err != nil {
+			return issue{id, err}
+		}
+		return nil
+	}
+}
+
+type issue struct {
+	id  string
+	err error
+}
+type changed struct {
+	state State
+	err   error
+}
+type signedIn struct {
+	provider string
+	err      error
+}
+type pasted struct {
+	id   string
+	pics []images.Image
+	text string
+	err  error
+}
+type pathPaste struct {
+	serial int
+	text   string
+	err    error
+}
+
+func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch v := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = max(1, v.Width), max(1, v.Height)
+	case streamEvent:
+		m.record(v.event)
+		return m, next(m.act.Events)
+	case issue:
+		if t := m.threads[v.id]; t != nil {
+			t.status = v.err.Error()
+		} else {
+			m.status = v.err.Error()
+		}
+	case changed:
+		m.dialog = dialog{}
+		if v.err != nil {
+			m.status = v.err.Error()
+			break
+		}
+		m.status = ""
+		m.apply(v.state)
+		return m, m.activate()
+	case signedIn:
+		if v.err != nil {
+			m.status = fmt.Sprintf("%s sign-in: %v", v.provider, v.err)
+			break
+		}
+		m.status = v.provider + " sign-in finished"
+		return m, m.activate()
+	case pasted:
+		t := m.threads[v.id]
+		if t == nil {
+			break
+		}
+		t.reading = max(0, t.reading-1)
+		if v.err != nil {
+			t.status = v.err.Error()
+			break
+		}
+		if len(v.pics) > 0 {
+			pics := append(t.pics, v.pics...)
+			if err := images.ValidateBatch(pics); err != nil {
+				t.status = err.Error()
+				break
+			}
+			t.pics = pics
+			t.status = ""
+		} else if v.text != "" {
+			t.draft.insert(plain(v.text))
+		} else {
+			t.status = "Clipboard is empty."
+		}
+	case pathPaste:
+		if m.dialog.serial != v.serial {
+			break
+		}
+		if v.err != nil {
+			m.status = v.err.Error()
+			break
+		}
+		m.dialog.input.insert(plain(v.text))
+	case tea.MouseMsg:
+		return m, m.mouse(v)
+	case tea.KeyMsg:
+		return m, m.key(v)
+	}
+	return m, nil
+}
+
+func (m *Model) record(ev Event) {
+	t := m.threads[ev.ChatID]
+	if t == nil {
+		return
+	}
+	switch ev.Kind {
+	case "reset":
+		t.entries, t.pending = nil, nil
+		t.loading = true
+		t.scroll = 0
+	case "ready":
+		t.loading = false
+		t.status = ""
+	case "title":
+		for i := range m.state.Workspaces {
+			for j := range m.state.Workspaces[i].Chats {
+				c := &m.state.Workspaces[i].Chats[j]
+				if c.ID == ev.ChatID {
+					c.Title = ev.Text
+					return
+				}
+			}
+		}
+	case "permission":
+		if len(t.pending) == 0 {
+			t.option = -1
+			t.details = 0
+		}
+		t.pending = append(t.pending, ev)
+	case "busy":
+		t.busy = true
+	case "done":
+		t.busy, t.pending, t.option = false, nil, 0
+		if t.status == "Stopping turn…" {
+			t.status = ""
+		}
+		t.finish(ev.Status)
+	case "error":
+		t.entries = append(t.entries, entry{Message: Message{"error", ev.Text}})
+	case "tool":
+		if ev.ToolID != "" {
+			for i := len(t.entries) - 1; i >= 0; i-- {
+				e := &t.entries[i]
+				if e.Role != "tool" || e.id != ev.ToolID {
+					continue
+				}
+				if ev.Status != "" {
+					e.status = ev.Status
+				}
+				if ev.Text != "" && ev.Text != e.Text {
+					e.Text += "\n" + ev.Text
+				}
+				e.cacheLines = nil
+				return
+			}
+		}
+		t.entries = append(t.entries, entry{Message: Message{"tool", ev.Text}, id: ev.ToolID, status: ev.Status})
+	case "text", "thought", "user", "notice":
+		if ev.Text == "" {
+			return
+		}
+		last := len(t.entries) - 1
+		if ev.MessageID != "" {
+			for i := last; i >= 0; i-- {
+				e := &t.entries[i]
+				if e.id == ev.MessageID && e.Role == ev.Kind {
+					e.Text += ev.Text
+					e.cacheLines = nil
+					return
+				}
+			}
+		} else if (ev.Kind == "text" || ev.Kind == "thought") && last >= 0 && t.entries[last].Role == ev.Kind && t.entries[last].id == "" {
+			t.entries[last].Text += ev.Text
+			t.entries[last].cacheLines = nil
+			return
+		}
+		t.entries = append(t.entries, entry{Message: Message{ev.Kind, ev.Text}, id: ev.MessageID})
+	}
+}
+
+func (m *Model) choose(wi, ci int) tea.Cmd {
+	if wi < 0 || wi >= len(m.state.Workspaces) {
+		return nil
+	}
+	w := &m.state.Workspaces[wi]
+	id := w.ActiveChat
+	if ci >= 0 && ci < len(w.Chats) {
+		id = w.Chats[ci].ID
+	}
+	if m.state.ActiveWorkspace == w.ID && id == w.ActiveChat {
+		return nil
+	}
+	if m.act.Select != nil {
+		if err := m.act.Select(w.ID, id); err != nil {
+			m.status = err.Error()
+			return nil
+		}
+	}
+	m.state.ActiveWorkspace, w.ActiveChat = w.ID, id
+	m.status = ""
+	return m.activate()
+}
+
+func (m *Model) cycle(workspace bool, delta int) tea.Cmd {
+	ws := m.state.Workspaces
+	for wi, w := range ws {
+		if w.ID != m.state.ActiveWorkspace {
+			continue
+		}
+		if workspace {
+			return m.choose((wi+delta+len(ws))%len(ws), -1)
+		}
+		for ci, c := range w.Chats {
+			if c.ID == w.ActiveChat {
+				return m.choose(wi, (ci+delta+len(w.Chats))%len(w.Chats))
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Model) begin(kind string) {
+	m.dialogSerial++
+	m.dialog = dialog{kind: kind, serial: m.dialogSerial}
+	m.status = ""
+	if c := activeChat(m.workspace()); (kind == "login" || kind == "provider") && c != nil && c.Provider == "codex" {
+		m.dialog.pick = 1
+	}
+	if kind == "close" && activeChat(m.workspace()) == nil {
+		m.dialog.pick = 1
+	}
+}
+
+func provider(pick int) string {
+	if pick == 1 {
+		return "codex"
+	}
+	return "claude"
+}
+
+func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
+	d := &m.dialog
+	if d.kind == "working" {
+		return nil
+	}
+	if k.Type == tea.KeyEsc || ((k.String() == "f1" || k.String() == "ctrl+g") && d.kind == "keys") {
+		m.dialog = dialog{}
+		return nil
+	}
+	switch d.kind {
+	case "keys":
+		step := max(1, m.height-6)
+		switch k.String() {
+		case "pgup", "up":
+			d.scroll = max(0, d.scroll-step)
+		case "pgdown", "down":
+			d.scroll += step
+		}
+		return nil
+	case "quit":
+		if k.String() == "y" {
+			return tea.Quit
+		}
+		if k.String() == "n" {
+			m.dialog = dialog{}
+		}
+	case "close":
+		switch k.String() {
+		case "tab", "shift+tab", "up", "down", "left", "right":
+			if activeChat(m.workspace()) != nil {
+				d.pick = 1 - d.pick
+			}
+		case "enter":
+			d.kind = "close-confirm"
+		}
+	case "close-confirm":
+		if k.String() == "n" {
+			m.dialog = dialog{}
+			return nil
+		}
+		if k.String() != "y" || m.act.CloseTab == nil {
+			return nil
+		}
+		w := m.workspace()
+		if w == nil {
+			m.dialog = dialog{}
+			return nil
+		}
+		wid, id := w.ID, ""
+		if d.pick == 0 {
+			id = w.ActiveChat
+		}
+		m.dialog = dialog{kind: "working"}
+		return func() tea.Msg { s, err := m.act.CloseTab(wid, id); return changed{s, err} }
+	case "provider", "login":
+		switch k.String() {
+		case "tab", "shift+tab", "up", "down", "left", "right":
+			d.pick = 1 - d.pick
+		case "1":
+			d.pick = 0
+		case "2":
+			d.pick = 1
+		case "l", "enter":
+			p := provider(d.pick)
+			if d.kind == "login" || k.String() == "l" {
+				m.dialog = dialog{}
+				if m.act.Login == nil {
+					return nil
+				}
+				cmd := m.act.Login(p)
+				if cmd == nil {
+					m.status = "Sign-in unavailable for " + p
+					return nil
+				}
+				return tea.ExecProcess(cmd, func(err error) tea.Msg { return signedIn{p, err} })
+			}
+			w := m.workspace()
+			if w == nil || m.act.NewChat == nil {
+				return nil
+			}
+			id := w.ID
+			m.dialog = dialog{kind: "working"}
+			return func() tea.Msg { s, err := m.act.NewChat(id, p); return changed{s, err} }
+		}
+	case "workspace", "file":
+		if k.String() == "f4" || k.String() == "ctrl+p" || k.String() == "ctrl+v" {
+			serial := d.serial
+			return func() tea.Msg { s, err := images.ClipboardText(); return pathPaste{serial, s, err} }
+		}
+		if k.Type != tea.KeyEnter || k.Alt {
+			d.input.key(k)
+			return nil
+		}
+		input := strings.TrimSpace(string(d.input.text))
+		if input == "" {
+			return nil
+		}
+		if d.kind == "workspace" && m.act.AddWorkspace != nil {
+			input = strings.Trim(input, "\"")
+			m.dialog = dialog{kind: "working"}
+			return func() tea.Msg { s, err := m.act.AddWorkspace(input); return changed{s, err} }
+		}
+		if d.kind == "file" {
+			w := m.workspace()
+			c := activeChat(w)
+			m.dialog = dialog{}
+			if c != nil {
+				m.threads[c.ID].reading++
+				return loadPaths(c.ID, w.Path, splitPaths(input))
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Model) key(k tea.KeyMsg) tea.Cmd {
+	if m.dialog.kind != "" {
+		return m.handleDialog(k)
+	}
+	w := m.workspace()
+	c := activeChat(w)
+	var t *thread
+	if c != nil {
+		t = m.threads[c.ID]
+	}
+	switch k.String() {
+	case "f1", "ctrl+g":
+		m.begin("keys")
+		return nil
+	case "ctrl+o":
+		m.begin("workspace")
+		return nil
+	case "ctrl+t":
+		if w == nil {
+			m.begin("workspace")
+		} else {
+			m.begin("provider")
+		}
+		return nil
+	case "ctrl+l":
+		m.begin("login")
+		return nil
+	case "ctrl+k":
+		if w != nil && m.act.CloseTab != nil {
+			m.begin("close")
+		}
+		return nil
+	case "ctrl+q", "ctrl+c":
+		for _, other := range m.threads {
+			if other.busy || other.hasDraft() || len(other.waiting) > 0 {
+				m.begin("quit")
+				return nil
+			}
+		}
+		return tea.Quit
+	case "tab":
+		return m.cycle(false, 1)
+	case "shift+tab":
+		return m.cycle(false, -1)
+	case "f6", "alt+right", "ctrl+b":
+		return m.cycle(true, 1)
+	case "alt+left":
+		return m.cycle(true, -1)
+	}
+	if t == nil {
+		return nil
+	}
+	if len(t.pending) > 0 {
+		p := t.pending[0]
+		switch k.String() {
+		case "pgup":
+			t.details = max(0, t.details-max(1, m.height/4))
+		case "pgdown":
+			t.details += max(1, m.height/4)
+		case "left", "up":
+			t.option = max(0, t.option-1)
+		case "right", "down":
+			t.option = min(max(0, len(p.Options)-1), t.option+1)
+		case "enter":
+			if len(p.Options) > 0 && m.act.Answer != nil {
+				if t.option < 0 {
+					return nil
+				}
+				if err := m.act.Answer(c.ID, p.RequestID, p.Options[t.option].ID); err != nil {
+					t.status = err.Error()
+					return nil
+				}
+				t.pending = t.pending[1:]
+				t.option = -1
+				t.details = 0
+			}
+		case "esc":
+			return m.cancel(c.ID, t)
+		}
+		return nil
+	}
+	switch k.String() {
+	case "f4", "ctrl+v", "ctrl+p":
+		t.reading++
+		return pasteClipboard(c.ID)
+	case "f2", "ctrl+f":
+		m.begin("file")
+	case "ctrl+x":
+		if n := len(t.pics); n > 0 {
+			t.pics = t.pics[:n-1]
+			t.status = ""
+		}
+	case "ctrl+r":
+		if t.reading == 0 {
+			t.switchDraft()
+		}
+	case "esc":
+		if t.busy {
+			return m.cancel(c.ID, t)
+		}
+		t.status = ""
+		m.status = ""
+	case "pgup":
+		t.scroll += max(1, m.height/2)
+	case "pgdown":
+		t.scroll = max(0, t.scroll-max(1, m.height/2))
+	case "ctrl+end":
+		t.scroll = 0
+	case "enter":
+		if t.busy || t.reading > 0 || (strings.TrimSpace(string(t.draft.text)) == "" && len(t.pics) == 0) || m.act.Send == nil {
+			return nil
+		}
+		if err := m.act.Send(c.ID, string(t.draft.text), t.pics); err != nil {
+			t.status = err.Error()
+			return nil
+		}
+		display := string(t.draft.text)
+		if len(t.pics) > 0 {
+			var names []string
+			for _, p := range t.pics {
+				names = append(names, p.Name)
+			}
+			display = strings.TrimRight(display, "\n") + "\n▧ " + strings.Join(names, " · ")
+		}
+		t.entries = append(t.entries, entry{Message: Message{"user", strings.TrimSpace(display)}})
+		t.sent = &savedDraft{t.draft, t.pics}
+		t.draft = editor{}
+		t.pics = nil
+		t.busy = true
+		t.scroll = 0
+		t.status = ""
+		m.status = ""
+	default:
+		if k.Paste {
+			if paths := droppedPaths(string(k.Runes)); len(paths) > 0 {
+				t.reading++
+				return loadPaths(c.ID, w.Path, paths)
+			}
+		}
+		t.draft.key(k)
+	}
+	return nil
+}
+
+func (m *Model) cancel(id string, t *thread) tea.Cmd {
+	if m.act.Cancel != nil {
+		if err := m.act.Cancel(id); err != nil {
+			t.status = err.Error()
+		} else {
+			t.status = "Stopping turn…"
+		}
+	}
+	return nil
+}
+
+func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
+	if m.dialog.kind != "" {
+		return nil
+	}
+	if tea.MouseEvent(v).IsWheel() {
+		if c := activeChat(m.workspace()); c != nil {
+			t := m.threads[c.ID]
+			switch v.Button {
+			case tea.MouseButtonWheelUp:
+				t.scroll += 3
+			case tea.MouseButtonWheelDown:
+				t.scroll = max(0, t.scroll-3)
+			}
+		}
+	}
+	if v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress {
+		return nil
+	}
+	_, _, tabs := m.header()
+	for _, tab := range tabs {
+		if v.Y == tab.row && v.X >= tab.x && v.X < tab.end {
+			if tab.action != "" {
+				m.begin(tab.action)
+				return nil
+			}
+			return m.choose(tab.workspace, tab.chat)
+		}
+	}
+	return nil
+}
+
+func workName(path string) string {
+	base := filepath.Base(path)
+	if base == "." || base == string(filepath.Separator) {
+		return path
+	}
+	return base
+}
