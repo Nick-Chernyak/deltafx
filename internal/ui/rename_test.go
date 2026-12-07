@@ -6,7 +6,9 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
 
 func TestRenameInSidebarKeepsTargetFocusAndDraft(t *testing.T) {
@@ -31,7 +33,7 @@ func TestRenameInSidebarKeepsTargetFocusAndDraft(t *testing.T) {
 	key(tea.KeyCtrlN)
 	key(tea.KeyEnd)
 	key(tea.KeyF2)
-	if !strings.Contains(m.View(), "Rename chat") || !m.dialog.rename.selected || string(m.dialog.input.text) != "Three" {
+	if !m.inlineRename() || m.railWidth() != 18 || !strings.Contains(m.View(), "unsent") || !m.dialog.rename.selected || string(m.dialog.input.text) != "Three" {
 		t.Fatal(m.View())
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Paste: true, Runes: []rune("Ёжики 🦔")})
@@ -54,6 +56,63 @@ func TestRenameInSidebarKeepsTargetFocusAndDraft(t *testing.T) {
 	}
 	if string(thread.draft.text) != "unsent" || m.threads["extra"] == nil || !strings.Contains(m.View(), "Ёжики 🦔") {
 		t.Fatal("rename lost concurrent state or draft", m.View())
+	}
+}
+
+func TestInlineNameViewportAndSelection(t *testing.T) {
+	previous := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.Ascii)
+	t.Cleanup(func() { lipgloss.SetColorProfile(previous) })
+	m := testUI(Actions{})
+	m.width, m.height = 41, 16
+	m.threads["two"].draft.insert("unsent")
+	item := navItem{0, 1}
+	m.beginSidebarRename(item.target(m.state))
+	row := func() string { return ansi.Strip(m.sidebarItem(item, m.railWidth(), false)) }
+	if got := row(); !strings.Contains(got, "[Two]") || ansi.StringWidth(got) != 18 || ansi.Cut(got, 16, 17) != "*" {
+		t.Fatal(got)
+	}
+	m.Update(pathPaste{serial: m.dialog.serial, text: "Длинное имя 界e\u0301👩‍💻"})
+	caret := oneCellGlyph("▏", "|")
+	if got := row(); !strings.Contains(got, "界e\u0301👩‍💻"+caret) || strings.Contains(got, "Длинное") || ansi.StringWidth(got) != 18 {
+		t.Fatal(got)
+	}
+	key := func(k tea.KeyType) { m.key(tea.KeyMsg{Type: k}) }
+	key(tea.KeyLeft)
+	if !strings.Contains(row(), "e\u0301"+caret+"👩‍💻") || !strings.HasSuffix(string(m.dialog.input.text[:m.dialog.input.pos]), "e\u0301") {
+		t.Fatal(row(), m.dialog.input)
+	}
+	key(tea.KeyDelete)
+	key(tea.KeyBackspace)
+	if got := string(m.dialog.input.text); got != "Длинное имя 界" {
+		t.Fatalf("editing split a grapheme: %q", got)
+	}
+	key(tea.KeyHome)
+	if got := row(); !strings.Contains(got, caret+"Длинное") || ansi.StringWidth(got) != 18 {
+		t.Fatal(got)
+	}
+	key(tea.KeyCtrlA)
+	key(tea.KeyDelete)
+	key(tea.KeyEnter)
+	m.width = 32
+	if got := ansi.Strip(m.View()); m.railWidth() != m.width || !strings.Contains(got, "Enter a name") || !strings.Contains(got, "Esc cancel") || !strings.Contains(got, caret) {
+		t.Fatal(got)
+	}
+	key(tea.KeyEsc)
+	if !m.nav.focus || m.navItems()[m.nav.cursor] != item || activeChat(m.workspace()).ID != "one" {
+		t.Fatal(m.nav, m.state)
+	}
+}
+
+func TestRemovedInlineTargetAndLateSave(t *testing.T) {
+	m := testUI(Actions{})
+	m.width, m.height = 100, 16
+	m.beginSidebarRename(tabRef{"B", "three"})
+	serial := m.dialog.serial
+	m.apply(State{ActiveWorkspace: "A", Workspaces: m.state.Workspaces[:1]})
+	m.renamed(renameResult{serial: serial, err: errors.New("late save")})
+	if m.inlineRename() || m.dialog.kind != "" || !m.nav.focus || strings.Contains(m.View(), "late save") {
+		t.Fatal(m.View())
 	}
 }
 

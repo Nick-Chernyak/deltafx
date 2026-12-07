@@ -413,7 +413,7 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		return err
 	}
 	c.emit(Event{Kind: "phase", Text: "Loading workspace instructions and skills"})
-	skillText, err := c.promptSkills(skillInputs)
+	messageInstructions, err := c.messageInstructions(skillInputs)
 	if err != nil {
 		return err
 	}
@@ -478,7 +478,7 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		if _, err := c.collectReports(ctx); err != nil {
 			return err
 		}
-		ctx, err = c.applySteering(ctx, queue, &skillInputs, &skillText)
+		ctx, err = c.applySteering(ctx, queue, &skillInputs, &messageInstructions)
 		if err != nil {
 			return err
 		}
@@ -489,7 +489,7 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		holdOutput := c.hasUnreportedWorkers()
 		msgID := fmt.Sprint(len(c.j.Messages))
 		var streamed strings.Builder
-		system := c.workerPrompt(systemPrompt) + runtimeContext(c.j.Workspace, c.j.Mode) + scopedGuidance + instructions + "\n" + skillText
+		system := c.workerPrompt(systemPrompt) + runtimeContext(c.j.Workspace, c.j.Mode) + scopedGuidance + instructions + "\n" + messageInstructions
 		system = joinHookNotes(system, c.hookState.startContext)
 		requestCtx, endRequest := queue.interruptible(ctx)
 		if requestCtx.Err() != nil {

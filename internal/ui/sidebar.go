@@ -3,10 +3,12 @@ package ui
 import (
 	"sort"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
 
 // Leave a useful transcript width before making the navigator a permanent column.
@@ -18,7 +20,15 @@ type sidebar struct {
 	focus, hidden  bool
 	cursor, offset int
 	folded         map[string]bool
+	renameClick    sidebarSelection
 }
+
+type sidebarSelection struct {
+	target tabRef
+	at     time.Time
+}
+
+func (s *sidebar) clearRenameClick() { s.renameClick = sidebarSelection{} }
 
 type navItem struct{ wi, ci int }
 
@@ -32,12 +42,15 @@ func (item navItem) target(s State) tabRef {
 }
 
 func (m *Model) railWidth() int {
-	focused := m.nav.focus && m.dialog.kind == ""
+	focused := m.nav.focus && (m.dialog.kind == "" || m.inlineRename())
 	if m.width < splitAt {
-		if focused {
+		if !focused {
+			return 0
+		}
+		// An 18-cell tree and its divider still leave a usable 22-cell chat.
+		if m.width < 18+1+22 {
 			return m.width
 		}
-		return 0
 	}
 	if m.nav.hidden && !focused {
 		return 0
@@ -133,6 +146,7 @@ func (m *Model) fold(wi int, closed bool) {
 func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 	switch k.String() {
 	case "f3":
+		m.nav.clearRenameClick()
 		if m.width < splitAt {
 			m.nav.focus = !m.nav.focus
 		} else {
@@ -141,6 +155,7 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 		}
 		return true, nil
 	case "ctrl+n":
+		m.nav.clearRenameClick()
 		m.nav.focus = !m.nav.focus
 		if m.nav.focus {
 			m.syncNavigator()
@@ -151,6 +166,7 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 		return false, nil
 	}
 	if k.Paste {
+		m.nav.clearRenameClick()
 		m.nav.focus = false
 		return false, nil
 	}
@@ -158,7 +174,9 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 	m.showNavCursor(items)
 	switch k.String() {
 	case "esc", "tab", "shift+tab":
+		m.nav.clearRenameClick()
 		m.nav.focus = false
+		return true, nil
 	case "up", "k":
 		m.nav.cursor--
 	case "down", "j":
@@ -173,8 +191,9 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 		m.nav.cursor += m.navCapacity()
 	case "f2", "r", "R":
 		if len(items) > 0 {
-			return true, m.beginRename(items[m.nav.cursor].target(m.state), "")
+			return true, m.beginSidebarRename(items[m.nav.cursor].target(m.state))
 		}
+		return true, nil
 	case "i", "I":
 		if len(items) > 0 {
 			item := items[m.nav.cursor]
@@ -184,10 +203,24 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 				details = w.displayName() + "\n" + details
 			}
 			if item.ci >= 0 {
-				details += "\n\n" + navChatTitle(w.Chats[item.ci])
+				c := w.Chats[item.ci]
+				t := m.threads[c.ID]
+				details += "\n\n" + navChatTitle(c)
+				if _, state, _ := chatSidebarState(t).badge(); state != "" {
+					details += "\n" + state
+				}
+				if t != nil && t.openState != "" && t.status != "" {
+					details += "\n" + line(t.status)
+				}
+			} else if m.nav.folded[w.ID] {
+				if state, chat := m.foldedState(w); chat != nil {
+					_, label, _ := state.badge()
+					details += "\n\n" + navChatTitle(*chat) + " · " + label
+				}
 			}
 			m.showOutput("Workspace / chat", details)
 		}
+		return true, nil
 	case "left", "h", "right", "l", "enter":
 		if len(items) == 0 {
 			return true, nil
@@ -196,16 +229,14 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 		switch k.String() {
 		case "left", "h":
 			m.fold(item.wi, item.ci < 0)
-			return true, nil
 		case "right", "l":
 			if item.ci < 0 {
 				m.fold(item.wi, false)
-				return true, nil
 			}
 		case "enter":
-			m.nav.focus = false
-			return true, m.choose(item.wi, item.ci)
+			return true, m.openSidebarItem(item)
 		}
+		items = m.navItems()
 	case "delete":
 		if len(items) > 0 {
 			item := items[m.nav.cursor]
@@ -214,14 +245,31 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 				return true, m.confirmDelete(id)
 			}
 		}
+		return true, nil
 	case "f4", "ctrl+p", "ctrl+v", "alt+v", "shift+insert":
+		m.nav.clearRenameClick()
 		m.nav.focus = false
 		return false, nil
 	case "f7", "ctrl+d", "ctrl+t", "ctrl+o", "ctrl+y", "ctrl+q", "ctrl+c", "ctrl+k", "ctrl+g", "f1":
 		return false, nil
+	default:
+		return true, nil
 	}
 	m.showNavCursor(items)
+	if len(items) > 0 {
+		m.nav.renameClick = sidebarSelection{items[m.nav.cursor].target(m.state), m.now()}
+	}
 	return true, nil
+}
+
+func (m *Model) openSidebarItem(item navItem) tea.Cmd {
+	target := item.target(m.state)
+	m.nav.focus = true
+	cmd := m.choose(item.wi, item.ci)
+	// Choosing a workspace opens its active chat, but its own row stays selected.
+	m.pointNavigator(target)
+	m.nav.renameClick = sidebarSelection{target, m.now()}
+	return cmd
 }
 
 var (
@@ -230,8 +278,65 @@ var (
 	navBrand   = navSurface.Bold(true)
 	navGroup   = navSurface
 	navActive  = navSurface.Bold(true)
-	navCursor  = navSurface.Underline(true)
 )
+
+// Ordering also determines which child's status a folded workspace displays.
+type sidebarState int
+
+const (
+	sidebarIdle sidebarState = iota
+	sidebarDraft
+	sidebarRunning
+	sidebarFailed
+	sidebarInput
+)
+
+func chatSidebarState(t *thread) sidebarState {
+	switch {
+	case t == nil:
+		return sidebarIdle
+	case needsInput(t):
+		return sidebarInput
+	case t.failed || t.openState == "unavailable":
+		return sidebarFailed
+	case t.busy:
+		return sidebarRunning
+	case t.hasDraft():
+		return sidebarDraft
+	default:
+		return sidebarIdle
+	}
+}
+
+func (s sidebarState) badge() (string, string, lipgloss.Style) {
+	switch s {
+	case sidebarInput:
+		return "!", "Awaiting input", alert
+	case sidebarFailed:
+		return oneCellGlyph("×", "x"), "Error", failure
+	case sidebarRunning:
+		return oneCellGlyph("◌", "~"), "Working", accent
+	case sidebarDraft:
+		return "*", "Unsent draft", navMuted
+	default:
+		return " ", "", navSurface
+	}
+}
+
+func (m *Model) foldedState(w Workspace) (sidebarState, *Chat) {
+	var highest sidebarState
+	var source *Chat
+	for i := range w.Chats {
+		c := &w.Chats[i]
+		if state := chatSidebarState(m.threads[c.ID]); state > highest {
+			highest, source = state, c
+			if state == sidebarInput {
+				break
+			}
+		}
+	}
+	return highest, source
+}
 
 func navChatTitle(c Chat) string {
 	if name := strings.TrimSpace(line(c.Title)); name != "" {
@@ -260,6 +365,75 @@ func fill(s string, width int) string {
 	return s + strings.Repeat(" ", max(0, width-ansi.StringWidth(s)))
 }
 
+// Drawing and pointer hit testing share the same truncated label.
+func (m *Model) sidebarName(item navItem, width int) (text string, start, available int) {
+	w := m.state.Workspaces[item.wi]
+	text, start = w.displayName(), 4
+	if item.ci >= 0 {
+		text, start = navChatTitle(w.Chats[item.ci]), 6
+	}
+	available = max(0, width-start-3) // closing gap, status, outer padding
+	ellipsis := "…"
+	if asciiMarkers {
+		ellipsis = "..."
+	}
+	return ansi.Truncate(text, available, ellipsis), start, available
+}
+
+func (m *Model) sidebarNameHit(item navItem, width, x int) bool {
+	name, start, _ := m.sidebarName(item, width)
+	return x >= start && x < start+ansi.StringWidth(name)
+}
+
+func (m *Model) sidebarItem(item navItem, width int, focused bool) string {
+	w := m.state.Workspaces[item.wi]
+	indent := "  "
+	mark := oneCellGlyph("▾", "-")
+	markStyle, nameStyle := navDisclosure, navGroup
+	name, _, nameWidth := m.sidebarName(item, width)
+	state := sidebarIdle
+	plainTerminal := lipgloss.ColorProfile() == termenv.Ascii
+	activeMark := oneCellGlyph("▎", oneCellGlyph("│", "|"))
+	if item.ci < 0 {
+		if m.nav.folded[w.ID] {
+			mark = oneCellGlyph("▸", "+")
+			state, _ = m.foldedState(w)
+			if w.ID == m.state.ActiveWorkspace && activeChat(&w) != nil {
+				nameStyle = accent.Bold(true)
+				if plainTerminal || !m.motionColors() || (focused && navFocusTint == nil) {
+					indent = activeMark + " "
+				}
+			}
+		}
+	} else {
+		c := w.Chats[item.ci]
+		t := m.threads[c.ID]
+		indent, mark = "    ", " "
+		nameStyle, state = navMuted, chatSidebarState(t)
+		if w.ID == m.state.ActiveWorkspace && c.ID == w.ActiveChat {
+			mark, markStyle, nameStyle = activeMark, accent, navActive
+		}
+		if t != nil && t.openState == "unavailable" {
+			nameStyle = navMuted
+		}
+	}
+	// The disclosure/marker, gaps and trailing status keep fixed columns.
+	// On a plain stream without selection attributes, use the gaps for focus.
+	open, close := " ", " "
+	if focused && plainTerminal {
+		open, close = "[", "]"
+	}
+	tag, _, tagStyle := state.badge()
+	span := func(style lipgloss.Style, text string) string {
+		return navRowStyle(style, focused).Render(text)
+	}
+	nameField := span(nameStyle, open+fill(name, nameWidth)+close)
+	if m.inlineRename() && item.target(m.state) == m.dialog.rename.target {
+		nameField = m.inlineNameField(nameWidth)
+	}
+	return span(navSurface, indent) + span(markStyle, mark) + nameField + span(tagStyle, tag) + span(navSurface, " ")
+}
+
 func (m *Model) sidebarRows(width int) []string {
 	rows := make([]string, m.height)
 	for i := range rows {
@@ -275,51 +449,13 @@ func (m *Model) sidebarRows(width int) []string {
 		if row >= capacity {
 			break
 		}
-		item := items[i]
-		w := m.state.Workspaces[item.wi]
-		var name, tag string
-		style := navMuted
-		if item.ci < 0 {
-			arrow := uiLabel("⌄")
-			if m.nav.folded[w.ID] {
-				arrow = uiLabel("▸")
-				for _, c := range w.Chats {
-					if needsInput(m.threads[c.ID]) {
-						tag = "! "
-						break
-					}
-				}
-			}
-			name = "  " + arrow + " " + w.displayName()
-			style = navGroup
-		} else {
-			c := w.Chats[item.ci]
-			active := m.state.ActiveWorkspace == w.ID && w.ActiveChat == c.ID
-			name = navChatTitle(c)
-			if active {
-				style = navActive
-				name = uiLabel("   › ") + name
-			} else {
-				name = "     " + name
-			}
-			if t := m.threads[c.ID]; t != nil && (!active || m.nav.focus) {
-				switch {
-				case needsInput(t):
-					tag = " ! "
-				case t.busy:
-					tag = uiLabel(" ◌ ")
-				case t.hasDraft():
-					tag = " * "
-				}
-			}
-		}
-		if m.nav.focus && i == m.nav.cursor {
-			style = navCursor
-			name = ">" + strings.TrimPrefix(name, " ")
-		}
-		textWidth := width - ansi.StringWidth(tag) - 1
-		left := crop(name, textWidth)
-		rows[sidebarFirstRow+row] = fill(style.Render(left), textWidth) + tag + " "
+		focused := m.nav.focus && m.dialog.kind == "" && !m.blurred && i == m.nav.cursor
+		rows[sidebarFirstRow+row] = m.sidebarItem(items[i], width, focused)
+	}
+	if m.inlineRename() {
+		hints := m.inlineNameHints(width)
+		copy(rows[m.height-3:], hints[:])
+		return rows
 	}
 	if m.nav.focus {
 		hint := "  F2 rename"
@@ -340,6 +476,7 @@ func (m *Model) navMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 	}
 	items := m.navItems()
 	if tea.MouseEvent(v).IsWheel() {
+		m.nav.clearRenameClick()
 		delta := 0
 		switch v.Button {
 		case tea.MouseButtonWheelUp:
@@ -350,7 +487,12 @@ func (m *Model) navMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 		m.nav.offset = min(max(0, m.nav.offset+delta), m.maxNavOffset(items))
 		return true, nil
 	}
-	if v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress {
+	if v.Action != tea.MouseActionPress {
+		return true, nil
+	}
+	previous := m.nav.renameClick
+	m.nav.clearRenameClick()
+	if v.Button != tea.MouseButtonLeft {
 		return true, nil
 	}
 	switch v.Y {
@@ -381,12 +523,18 @@ func (m *Model) navMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 		}
 		item := items[i]
 		w := m.state.Workspaces[item.wi]
+		target := item.target(m.state)
 		if item.ci < 0 && v.X < 4 {
+			m.nav.focus = true
 			m.fold(item.wi, !m.nav.folded[w.ID])
+			m.nav.renameClick = sidebarSelection{target, m.now()}
 			return true, nil
 		}
-		m.nav.focus = false
-		return true, m.choose(item.wi, item.ci)
+		if m.nav.focus && m.nav.cursor == i && previous.target == target &&
+			m.sidebarNameHit(item, width, v.X) && m.now().Sub(previous.at) > doubleClickInterval() {
+			return true, m.beginSidebarRename(target)
+		}
+		return true, m.openSidebarItem(item)
 	}
 	return true, nil
 }

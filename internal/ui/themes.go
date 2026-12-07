@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"os"
 
 	"deltafx/internal/engine"
 	"deltafx/internal/themes"
@@ -13,12 +14,11 @@ import (
 // Bubble Tea applies these styles on its update goroutine, before drawing the
 // next frame. The Markdown cache stores styled rows and follows the same lifetime.
 type themeStyles struct {
-	accent, heading, inline, dim, warning, divider, selected, strong lipgloss.Style
-	surface, muted, brand, group, active, cursor                     lipgloss.Style
+	accent, heading, inline, dim, divider, selected, strong lipgloss.Style
 }
 
 var inlineCode = lipgloss.NewStyle().Underline(true)
-var originalColors = themeStyles{mint, iris, inlineCode, low, alert, rule, chatOn, bold, navSurface, navMuted, navBrand, navGroup, navActive, navCursor}
+var originalColors = themeStyles{mint, iris, inlineCode, low, rule, chatOn, bold}
 
 func (m *Model) setTheme(n string, p themes.Palette) {
 	s := originalColors
@@ -34,19 +34,15 @@ func (m *Model) setTheme(n string, p themes.Palette) {
 		}
 		return s.Background(lipgloss.Color(v))
 	}
-	if n == "off" {
+	if n == "off" || os.Getenv("NO_COLOR") != "" {
 		s = themeStyles{}
 		s.strong = s.strong.Bold(true)
 		s.selected = s.selected.Reverse(true)
-		s.active = s.active.Reverse(true)
-		s.cursor = s.cursor.Underline(true)
-		s.brand = s.brand.Bold(true)
 	} else if n != "fx" {
 		s.accent = fg(s.accent, p.Accent)
 		s.heading = fg(s.heading, p.Heading)
 		s.inline = fg(s.inline, p.Code)
 		s.dim = fg(s.dim, p.Dim)
-		s.warning = fg(s.warning, p.Warning)
 		s.divider = fg(s.divider, p.Rule)
 		s.strong = fg(s.strong, p.Hint)
 		selectBg := p.Selection
@@ -54,15 +50,10 @@ func (m *Model) setTheme(n string, p themes.Palette) {
 			selectBg = p.Panel
 		}
 		s.selected = bg(fg(s.selected, p.SelectedText), selectBg)
-		s.group = fg(s.group, p.Hint)
-		s.muted = fg(s.muted, p.Dim)
-		s.brand = fg(s.brand, p.Accent)
-		s.active = bg(fg(s.active, p.SelectedText), selectBg)
-		s.cursor = bg(fg(s.cursor, p.Heading), selectBg)
 	}
-	mint, iris, inlineCode, low, alert, rule, chatOn, bold = s.accent, s.heading, s.inline, s.dim, s.warning, s.divider, s.selected, s.strong
-	navSurface, navMuted, navBrand, navGroup, navActive, navCursor = s.surface, s.muted, s.brand, s.group, s.active, s.cursor
+	mint, iris, inlineCode, low, rule, chatOn, bold = s.accent, s.heading, s.inline, s.dim, s.divider, s.selected, s.strong
 	m.themeName = n
+	m.applySignature(p)
 	for _, thread := range m.threads {
 		for i := range thread.entries {
 			thread.entries[i].cacheLines = nil
@@ -73,7 +64,7 @@ func (m *Model) restoreTheme() {
 	n, err := themes.Selected()
 	if err == nil {
 		var p themes.Palette
-		p, err = themes.Resolve(n, !lipgloss.HasDarkBackground())
+		p, err = themes.Resolve(n, !darkCanvas())
 		if err == nil {
 			m.setTheme(n, p)
 			return
@@ -94,7 +85,7 @@ type themeResult struct {
 func (m *Model) selectTheme(id, n string) tea.Cmd {
 	m.begin("cmd-wait")
 	serial := m.dialog.serial
-	light := !lipgloss.HasDarkBackground()
+	light := !darkCanvas()
 	return func() tea.Msg {
 		r := themeResult{id: id, name: n, serial: serial}
 		if n == "" {

@@ -16,6 +16,7 @@ var terminalKeyTypes = func() map[string]tea.KeyType {
 		"backspace":    tea.KeyBackspace,
 		"ctrl+space":   tea.KeyNull,
 		"ctrl+i":       tea.KeyTab,
+		"ctrl+enter":   tea.KeyCtrlJ, // same editor action as a terminal line feed
 		"ctrl+m":       tea.KeyEnter,
 		"ctrl+[":       tea.KeyEsc,
 		"ctrl+?":       tea.KeyBackspace,

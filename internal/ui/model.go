@@ -65,6 +65,7 @@ type Actions struct {
 type entry struct {
 	reviewStatus, reviewText, reviewInput string
 	toolName, input                       string
+	timing                                *toolTiming
 	groupOpen                             bool
 	Message
 	id, status string
@@ -76,8 +77,10 @@ type savedDraft struct {
 	pics   []images.Image
 }
 type thread struct {
+	approvalSince time.Time
 	mode          string
 	work          turnActivity
+	feedback      turnFeedback
 	openState     string
 	question      *questionPage
 	model, effort string
@@ -98,6 +101,7 @@ type thread struct {
 	detailsPage   int
 	busy          bool
 	failed        bool
+	cancelled     bool
 	loading       bool
 	reading       int
 	scroll        int
@@ -168,34 +172,38 @@ type dialog struct {
 }
 
 type Model struct {
-	console       *consoleInput
-	themeName     string
-	caretHidden   bool
-	caretInput    time.Time
-	timerRunning  bool
-	nav           sidebar
-	selection     *selection
-	historyView   historyPage
-	configView    *optionView
-	mcp           mcpPanel
-	skills        skillPanel
-	state         State
-	act           Actions
-	threads       map[string]*thread
-	dialog        dialog
-	width, height int
-	status        string
-	dialogSerial  int
+	transcriptCache visibleTranscript
+	console         *consoleInput
+	themeName       string
+	clock           func() time.Time
+	alarm           *motionAlarm
+	reducedMotion   bool
+	blurred         bool
+	reuseTranscript bool
+	nav             sidebar
+	selection       *selection
+	historyView     historyPage
+	configView      *optionView
+	mcp             mcpPanel
+	skills          skillPanel
+	state           State
+	act             Actions
+	threads         map[string]*thread
+	dialog          dialog
+	width, height   int
+	status          string
+	dialogSerial    int
 }
 
 func New(initial State, actions Actions) *Model {
-	m := &Model{act: actions, threads: map[string]*thread{}, width: 80, height: 24}
+	m := &Model{act: actions, threads: map[string]*thread{}, width: 80, height: 24, clock: time.Now, reducedMotion: prefersReducedMotion()}
 	m.apply(initial)
 	m.restoreTheme()
 	return m
 }
 
 func (m *Model) apply(s State) {
+	m.transcriptCache = visibleTranscript{}
 	var keep tabRef
 	if m.nav.focus {
 		items := m.navItems()
@@ -204,6 +212,12 @@ func (m *Model) apply(s State) {
 		}
 	}
 	m.state = s
+	if m.inlineRename() {
+		if field, _ := m.dialog.rename.target.name(s); field == nil {
+			m.dialog = dialog{}
+			m.status = "The item you were renaming is no longer open."
+		}
+	}
 	m.selection = nil
 	live := make(map[string]*thread, len(m.threads))
 	for _, w := range s.Workspaces {
@@ -261,7 +275,14 @@ func next(ch <-chan Event) tea.Cmd {
 }
 
 func (m *Model) Init() tea.Cmd {
-	return tea.Batch(next(m.act.Events), m.activate(), blinkTimer())
+	// Input modes belong to the alternate screen that Bubble Tea has just opened.
+	if m.console != nil {
+		if err := m.console.start(); err != nil {
+			m.console.failed(err)
+			return tea.Quit
+		}
+	}
+	return tea.Batch(next(m.act.Events), m.activate(), m.scheduleMotion())
 }
 func (m *Model) activate() tea.Cmd {
 	c := activeChat(m.workspace())
@@ -306,14 +327,28 @@ type pathPaste struct {
 }
 
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	if tick, ok := msg.(activityTick); ok {
+		if tick.alarm == nil || tick.alarm != m.alarm {
+			return m, nil
+		}
+		m.alarm = nil
+		m.reuseTranscript = true
+		return m, m.scheduleMotion()
+	}
+	m.reuseTranscript = false
+	cmd := m.update(msg)
+	return m, tea.Batch(cmd, m.scheduleMotion())
+}
+
+func (m *Model) update(msg tea.Msg) tea.Cmd {
 	if v, ok := msg.(undoLoaded); ok {
-		return m, m.undoLoaded(v)
+		return m.undoLoaded(v)
 	}
 	if ok, cmd := m.skillsUpdate(msg); ok {
-		return m, cmd
+		return cmd
 	}
 	if ok, cmd := m.mcpUpdate(msg); ok {
-		return m, cmd
+		return cmd
 	}
 	switch v := msg.(type) {
 	case providerOptions:
@@ -338,9 +373,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case themeResult:
 		m.themeReceived(v)
 	case commandResult:
-		return m, m.commandReceived(v)
+		return m.commandReceived(v)
 	case configResult:
-		return m, m.configReceived(v)
+		return m.configReceived(v)
 	case settingsLoaded:
 		m.settingsLoaded(v)
 	case questionPaste:
@@ -358,19 +393,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.width, m.height = max(1, v.Width), max(1, v.Height)
 		m.showNavCursor(m.navItems())
-	case caretTick:
-		m.caretHidden = !m.caretHidden && time.Since(m.caretInput) >= blinkInterval
-		return m, blinkTimer()
-	case activityTick:
-		m.timerRunning = false
-		return m, m.activityTimer()
+	case tea.BlurMsg:
+		m.blurred = true
+		m.nav.clearRenameClick()
+	case tea.FocusMsg:
+		m.blurred = false
 	case streamEvent:
 		if v.event.Kind == "tabs" && v.event.State != nil {
 			m.apply(*v.event.State)
-			return m, tea.Batch(next(m.act.Events), m.activate())
+			return tea.Batch(next(m.act.Events), m.activate())
 		}
 		m.record(v.event)
-		return m, tea.Batch(next(m.act.Events), m.activityTimer())
+		return next(m.act.Events)
 	case issue:
 		if t := m.threads[v.id]; t != nil {
 			t.status = v.err.Error()
@@ -387,14 +421,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.status = ""
 		m.apply(v.state)
-		return m, m.activate()
+		return m.activate()
 	case signedIn:
 		if v.err != nil {
 			m.status = fmt.Sprintf("%s sign-in: %v", v.provider, v.err)
 			break
 		}
 		m.status = v.provider + " sign-in finished"
-		return m, m.activate()
+		return m.activate()
 	case pasted:
 		t := m.threads[v.id]
 		if t == nil {
@@ -434,13 +468,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.dialog.input.insert(plain(v.text))
 		}
 	case tea.MouseMsg:
-		return m, m.mouse(v)
+		return m.mouse(v)
 	case tea.KeyMsg:
-		m.caretHidden = false
-		m.caretInput = time.Now()
-		return m, m.key(v)
+		return m.key(v)
 	}
-	return m, nil
+	return nil
 }
 
 func (m *Model) record(ev Event) {
@@ -461,6 +493,8 @@ func (m *Model) record(ev Event) {
 	case "reset":
 		t.openState = ""
 		t.failed = false
+		t.cancelled = false
+		t.feedback = turnFeedback{}
 		t.question = nil
 		t.entries, t.pending = nil, nil
 		t.loading = true
@@ -505,6 +539,7 @@ func (m *Model) record(ev Event) {
 		}
 	case "permission":
 		if len(t.pending) == 0 {
+			t.approvalSince = m.now()
 			t.option = -1
 			t.details = 0
 		}
@@ -522,7 +557,7 @@ func (m *Model) record(ev Event) {
 		}
 		t.pending = append(t.pending, ev)
 	case "busy":
-		t.startActivity()
+		t.startActivity(m.now())
 		t.busy = true
 	case "phase":
 		if t.busy {
@@ -533,8 +568,10 @@ func (m *Model) record(ev Event) {
 			t.question = newQuestion(ev)
 		}
 	case "done":
+		t.completeFeedback(ev.Status, m.now())
 		t.question = nil
 		t.failed = ev.Status == "failed"
+		t.cancelled = ev.Status == "cancelled"
 		t.busy, t.promptActive, t.pending, t.option = false, false, nil, 0
 		if t.status == "Stopping turn…" {
 			t.status = ""
@@ -560,6 +597,8 @@ func (m *Model) record(ev Event) {
 			t.status = "Unsent follow-up restored. Enter to send."
 		}
 	case "error":
+		t.feedback.failed = true
+		t.feedback.finished = time.Time{}
 		t.entries = append(t.entries, entry{Message: Message{"error", ev.Text}})
 	case "review":
 		for i := len(t.entries) - 1; i >= 0; i-- {
@@ -604,11 +643,18 @@ func (m *Model) record(ev Event) {
 				if ev.Text != "" && (ev.Text != e.Text || ev.Status != "running") {
 					e.Text += "\n" + ev.Text
 				}
+				if t.busy && !t.loading {
+					e.timeTool(ev.Status, m.now())
+				}
 				e.cacheLines = nil
 				return
 			}
 		}
-		t.entries = append(t.entries, entry{Message: Message{"tool", ev.Text}, id: ev.ToolID, status: ev.Status, toolName: ev.ToolName, input: ev.Input})
+		e := entry{Message: Message{"tool", ev.Text}, id: ev.ToolID, status: ev.Status, toolName: ev.ToolName, input: ev.Input}
+		if t.busy && !t.loading {
+			e.timeTool(ev.Status, m.now())
+		}
+		t.entries = append(t.entries, e)
 		m.trackTool(ev.ChatID, len(t.entries)-1)
 	case "text", "thought", "user", "notice":
 		if ev.Kind == "text" && t.busy && !t.loading {
@@ -688,6 +734,7 @@ func (m *Model) cycle(workspace bool, delta int) tea.Cmd {
 }
 
 func (m *Model) begin(kind string) {
+	m.nav.clearRenameClick()
 	m.dialogSerial++
 	m.dialog = dialog{kind: kind, serial: m.dialogSerial}
 	m.status = ""
@@ -1063,12 +1110,12 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		t.sent = &savedDraft{t.draft, t.pics}
 		t.draft = editor{}
 		t.pics = nil
-		t.startActivity()
+		t.startActivity(m.now())
 		t.busy, t.promptActive = true, true
 		t.scroll = 0
 		t.status = ""
 		m.status = ""
-		return m.activityTimer()
+		return nil
 	default:
 		if k.Paste {
 			if len(k.Runes) == 0 {
@@ -1103,6 +1150,9 @@ func (m *Model) cancel(id string, t *thread) tea.Cmd {
 func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 	if m.width < 22 || m.height < 12 {
 		return nil
+	}
+	if v.Action == tea.MouseActionPress && (v.X < 0 || v.X >= m.railWidth()) {
+		m.nav.clearRenameClick()
 	}
 	if m.dialog.kind != "" {
 		if m.dialog.kind == "tool-log" && tea.MouseEvent(v).IsWheel() {

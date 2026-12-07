@@ -35,7 +35,7 @@ func TestASCIIMarkersPreserveTranscriptAndTargets(t *testing.T) {
 		m.record(Event{ChatID: "one", Kind: "tool", ToolID: id, Text: payload, Status: "finished"})
 	}
 	view := ansi.Strip(m.View())
-	for _, want := range []string{"> " + payload, "| " + payload, "> 2 tool calls", "> One", "> |", "v alpha", "-----"} {
+	for _, want := range []string{"> " + payload, "| " + payload, "> 2 tool calls", "| One", "> |", "- alpha", "-----"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %q:\n%s", want, view)
 		}

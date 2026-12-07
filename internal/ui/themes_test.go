@@ -8,6 +8,7 @@ import (
 
 func TestThemePickerPersistsAndRestylesTranscript(t *testing.T) {
 	t.Setenv("DFX_HOME", t.TempDir())
+	t.Setenv("NO_COLOR", "")
 	m := New(State{}, Actions{})
 	defer m.setTheme("fx", themes.Palette{})
 	m.threads["chat"] = &thread{entries: []entry{{cacheLines: []string{"old colors"}}}}
@@ -21,7 +22,7 @@ func TestThemePickerPersistsAndRestylesTranscript(t *testing.T) {
 	if m.themeName != "geist" || m.threads["chat"].entries[0].cacheLines != nil {
 		t.Fatal("theme did not replace cached rendering")
 	}
-	expected, _ := themes.Resolve("geist", !lipgloss.HasDarkBackground())
+	expected, _ := themes.Resolve("geist", !darkCanvas())
 	if inlineCode.GetForeground() != lipgloss.Color(expected.Code) {
 		t.Fatal(inlineCode.GetForeground(), expected)
 	}

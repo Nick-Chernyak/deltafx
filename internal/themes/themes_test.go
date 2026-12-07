@@ -53,9 +53,9 @@ func TestFXThemeModAndProfilePrecedence(t *testing.T) {
 	if _, err := Resolve("ocean", false); err == nil {
 		t.Fatal("ambiguous mod theme")
 	}
-	put(t, home, "themes/ocean.json", `{"colors":{"editor.foreground":"#aabbcc","focusBorder":"#123"},"tokenColors":[]}`)
+	put(t, home, "themes/ocean.json", `{"colors":{"editor.foreground":"#aabbcc","focusBorder":"#123","terminal.ansiGreen":"#456","editorError.foreground":"#987"},"tokenColors":[]}`)
 	p := resolve("ocean")
-	if p.Hint != "#aabbcc" || p.Accent != "#112233" {
+	if p.Hint != "#aabbcc" || p.Accent != "#112233" || p.Success != "#445566" || p.Error != "#998877" {
 		t.Fatal(p)
 	}
 	if err := Save("ocean"); err != nil {

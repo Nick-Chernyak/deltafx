@@ -388,7 +388,7 @@ func (m *Model) mcpPanel() []string {
 			s := p.servers[i]
 			row := fmt.Sprintf("%s   %s · %s · %s", line(s.Name), line(s.Source), line(s.Transport), strings.ReplaceAll(line(s.Status), "_", " "))
 			if i == p.pick {
-				row = mint.Bold(true).Render(uiLabel(" › ") + row)
+				row = " " + focusMarker() + " " + mint.Bold(true).Render(row)
 			} else {
 				row = "   " + row
 			}
@@ -418,11 +418,10 @@ func (m *Model) mcpPanel() []string {
 		fields := []string{"Name       " + line(string(p.name.text)), "Transport  " + transport, "Scope      " + scope, target + strings.Repeat(" ", 11-len(target)) + line(string(p.target.text))}
 		for i, v := range fields {
 			if p.field == i {
-				v = uiLabel(" › ") + v
 				if i == 0 || i == 3 {
 					v += uiLabel("▏")
 				}
-				rows = append(rows, mint.Render(v))
+				rows = append(rows, " "+focusMarker()+" "+mint.Render(v))
 			} else {
 				rows = append(rows, "   "+v)
 			}

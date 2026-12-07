@@ -91,7 +91,7 @@ func List() ([]Choice, error) {
 	return choices, errors.Join(err, modErr)
 }
 
-type Palette struct{ Accent, Heading, Code, Dim, Hint, Warning, Rule, Panel, Selection, SelectedText string }
+type Palette struct{ Accent, Heading, Code, Dim, Hint, Warning, Success, Error, Rule, Panel, Selection, SelectedText string }
 
 func validHex(s string) string {
 	if !strings.HasPrefix(s, "#") {
@@ -144,6 +144,8 @@ func parse(data []byte) (Palette, error) {
 		Dim:          read(false, "dim", "statusline", "editorLineNumber.foreground", "descriptionForeground", "editor.foreground"),
 		Hint:         read(false, "hint", "system_notice_text", "editor.foreground", "foreground"),
 		Warning:      read(false, "warning", "editorWarning.foreground", "terminal.ansiYellow"),
+		Success:      read(false, "success", "task_completed", "green", "terminal.ansiGreen"),
+		Error:        read(false, "error", "red", "editorError.foreground", "terminal.ansiRed"),
 		Rule:         read(false, "rule", "divider", "panel.border", "editorGroup.border", "editorLineNumber.foreground"),
 		Panel:        read(true, "approval_button_inactive", "sideBar.background", "editor.lineHighlightBackground", "editor.background"),
 		Selection:    read(true, "selected_completion", "list.activeSelectionBackground", "editor.selectionBackground"),

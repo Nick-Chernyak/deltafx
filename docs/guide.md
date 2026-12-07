@@ -1,0 +1,128 @@
+# Δf field guide
+
+A Windows coding terminal for the project you have open. The sidebar lists your workspaces and chats. The header shows the current chat and its review mode. Your prompt stays at the bottom, alongside the model, reasoning effort and turn status.
+
+Δf is a staged Go port of [FX](https://github.com/vercel-labs/fx). The Windows starting point was [the Claude Code fork](https://github.com/Nick-Chernyak/fx/tree/fdd249a1d). The comparison checkout for this port is [upstream ee0b345](https://github.com/vercel-labs/fx/tree/ee0b345d67e18ebba17b1a611ab9abf2189c88bd).
+
+## Run it
+
+Open PowerShell in a project and run `dfx .`. Run `dfx` on its own to return to the last workspace. Type `/` to see commands, or `/help` to search them.
+
+Install the native Windows CLI for each subscription you plan to use. Press **Ctrl+L** to sign in through Claude Code or Codex. **Ctrl+T** opens a fresh chat with either one. Existing native CLI sign-ins carry over. The first chat in a new workspace uses Claude.
+
+To build from source, use Windows x64 and Go 1.26 or newer. From this checkout:
+
+```powershell
+go test ./...
+go build -trimpath -o .\bin\dfx.exe .
+.\bin\dfx.exe .
+```
+
+On another PC, put that single `dfx.exe` in a folder on your PATH and sign in to a provider. FX, Zig and WSL are unnecessary. The ordinary tests use a local loopback connection for the MCP fixtures.
+
+## Make yourself comfortable
+
+Set `$env:DFX_ASCII='1'` before launching to use ASCII interface markers. A `TERM=dumb` terminal selects them automatically, and `DFX_ASCII=0` selects Unicode.
+
+In the sidebar, ▎ marks the open chat. The highlighted row follows the keyboard. A folded workspace shows its highest-priority chat status on the right. Press **I** on a row for its full name, path and status. If the detected colors are hard to read, set `$env:DFX_BACKGROUND='light'` or `'dark'` to match your terminal.
+
+The rotating triangle marks a running turn. A pending permission request shows a steady or gently pulsing Δ. After a successful turn, a brief highlight settles on its tool summary or the ready status. A tool group shows elapsed time when Δf observed each call start and finish.
+
+Δf follows the Windows animation setting. Set `$env:DFX_REDUCED_MOTION='1'` for steady indicators, or `'0'` to enable motion when the terminal supports color. `NO_COLOR=1` and `/theme off` also keep the indicators steady.
+
+Ctrl+click a web link in Windows Terminal to open it. Terminals without hyperlink support show the address next to the label. For a screenshot, use Win+Shift+S, then Ctrl+V in the chat. Each pasted image appears below the cursor before you send.
+
+| I want to… | Do this |
+| --- | --- |
+| Open a workspace / cycle workspaces | Ctrl+O / Ctrl+B or F6 |
+| Hide or show the sidebar / focus the workspace list | F3 / Ctrl+N |
+| Open a chat from the list | Click anywhere on its row, or move to it with the arrow keys and press Enter. Focus stays on that row. Press Esc to return to the message box. |
+| Read a full title, workspace path or status | Highlight the row and press I. |
+| Rename a workspace or chat | Select the row, pause, then click its name again. F2 also edits the highlighted name in place. Type to replace it, then press Enter to save or Esc to cancel. Workspace names are labels for project folders. The active chat also supports `/rename` and `/workspace rename`. |
+| Move through the sidebar / fold a workspace | ↑↓ or J/K / ←→ or H/L |
+| Open a chat / cycle chats | Ctrl+T / Tab or Shift+Tab |
+| Paste screenshots, copied image files or clipboard text | Ctrl+V in Windows Terminal. Alt+V, F4 or a click on **F4 paste** also reads the Windows clipboard. Paste again to add another picture. |
+| Attach files by path / remove the last attachment | Ctrl+F / Ctrl+X |
+| Send a message or an update while Δf is working / add a line | Enter sends. Ctrl+Enter or Ctrl+J inserts a line break at the cursor. |
+| Scroll back / jump to the latest message | Wheel or PgUp / Ctrl+End |
+| Expand completed tool calls in the transcript | Click a group to toggle it, or press F9 to expand or collapse all groups in this chat. |
+| Inspect tool arguments and results | F7, Ctrl+D, `/details` or click **F7 tools**. ←→ selects a call, ↑↓ and PgUp/PgDn scroll, Esc returns to chat. |
+| Stop a turn | Esc |
+| Find and reopen a saved chat | Ctrl+Y or `/history` |
+| Read a long title or description in a history or settings list | F2 shows the full entry. Esc returns to the filtered list. |
+| Close a tab / quit | Ctrl+K / Ctrl+Q |
+| Copy selected text / choose a message or the whole chat | Drag and release / F8 or `/copy` |
+| Delete the selected chat | Del in the sidebar, then Y. From the chat, use `/delete` |
+| Pick a model or effort before your first message | Click the model or effort, or enter `/model` or `/effort` |
+| See all bindings | F1, Ctrl+G or click **?** |
+
+While Δf is working, type a correction in the same chat and hit **Enter**. You can include images or send several updates. They join the active conversation in order. A tool that has already started can finish. **Esc** still stops the turn.
+
+To send two screenshots, use Win+Shift+S, press Ctrl+P in Δf, and repeat before hitting Enter. The composer lists the attachment count and names. You can also copy several pictures in Explorer and press Ctrl+P once. Unsent drafts and images stay with their tabs for the life of the app.
+
+## What runs where
+
+`internal/engine` owns the model → tool → result loop, permissions, workspace instructions, tool execution, compaction, session journals, forks and replay. The base instructions come from FX. The [prompt comparison](prompts.md) tracks what changed and which supporting prompts are shared. The TUI uses Bubble Tea and Lip Gloss. Assistant messages render headings, emphasis, lists and fenced code in place. All of this runs in the same Go executable.
+
+Claude Code runs in a temporary directory with its project tools disabled and returns structured tool proposals. The Codex adapter uses the native CLI for ChatGPT subscription authentication and sends turns to the Codex Responses endpoint. This adapter follows the subscription backend used by Codex and may need updates when OpenAI changes it. Go receives both providers’ proposals and chooses whether to ask, execute or deny. A local harness still sends conversation content and attached images to the provider you chose.
+
+Relative file paths stay inside the selected workspace. Reading an absolute path in another local project asks you to approve that exact operation. Workers stay inside their project. PowerShell runs as your Windows user. The transcript shows running calls and failures as they happen. Consecutive successful calls fold into a summary such as `▸ 3 tool calls`. Calls made through the toolbox show the underlying tool. Press F7 for the arguments and output. Model and effort apply per chat and survive a restart. Automatic effort follows the active subscription and model.
+
+## Skills and MCP
+
+### Who approves a tool call?
+
+New chats start in **Auto review**. A normal project edit goes through the file tool and can be undone with `/undo`. Calls such as running a PowerShell command, changing protected configuration or invoking an MCP tool go through a separate risk review on the chat’s provider. These side requests use the same subscription or configured endpoint and can count toward its usage. Press **F7** on a tool call to see its decision. If Δf detects credential material in a protected file change or cannot prepare the review preview, auto mode holds it locally.
+
+A caution holds the action and gives the agent a chance to change its plan. Repeating the same held proposal during that turn reuses the decision. An unavailable reviewer can be tried again. In an interactive chat you can approve or deny the exact action when the review service is unavailable. External file reads and a trusted hook that explicitly asks for a person still open the permission prompt.
+
+Use `/permissions auto`, `/permissions ask` or `/permissions read-only` for this chat. Workers inherit their parent’s mode. Existing chats keep their saved setting after upgrading.
+
+Open `/skills`, select an entry and press Enter to add it to your prompt. Ctrl+N creates a skill, Ctrl+A installs from a folder or Git repo, and Ctrl+D removes one you installed. Δf discovers workspace skills under `.dfx/skills`, `.fx/skills`, `.agents/skills` and other FX-compatible locations. It keeps its managed copies in its own profile. The model can search available skills and read their supporting files on demand.
+
+Open `/mcp`, press **A**, choose stdio or HTTP, enter the command or URL, then press **Ctrl+S**. To enable a project server, press **P**, review the executable or endpoint and confirm with **Y**. Editing the configuration requires approval again. Project configuration lives in `.dfx/mcp.json`; global configuration lives in the Δf profile. HTTP OAuth login is available for servers supporting dynamic client registration. Windows DPAPI protects saved OAuth credentials.
+
+The same management commands work in PowerShell, for example:
+
+```powershell
+dfx mcp list
+dfx mcp add --project notes -- node C:\tools\notes-server.js
+```
+
+## History and compatibility
+
+Tabs, chat journals, sent attachments and managed skills live under `%APPDATA%\deltafx`. Set `DFX_HOME` to use a different profile. Each chat keeps an append-only event log at `sessions/<id>/events.jsonl`. A message, title change, model request or worker update appends a record. Screenshots, saved tool output and undo before-images live in that chat’s `blobs/` directory, keyed by SHA-256. A fork owns its own files. Periodic snapshots make reopening a long chat cheaper. Δf ignores an incomplete trailing record after a crash and preserves any saved visible reply text. It never reruns an interrupted tool automatically.
+
+Type `/stats` to see disk usage and the recorded model calls, including input, output, cache reads and writes, and reasoning tokens. A missing provider counter appears as unknown. Older chats retain their history and migrate on their next write; the original single-file journal is kept as a `.json.v1-backup` next to the chat directory. Closing a tab preserves its history. `/fork` opens an independent copy. `/compact` summarizes older context for later requests and keeps the full transcript. The engine checks the request budget before each model step. Long turns can resume from a checkpoint after completed tool calls. You can look up the saved tool output with `read_tool_result`. `/delete` shows the selected chat title and asks for Y/N. Deleting a parent chat removes its owned workers and keeps independent forks. A chat with a turn in progress must finish or be stopped first.
+
+With the default profile, the first launch copies the previous fx/nook tab list when available. Opening an imported tab reads completed user and assistant messages from its FX v2 journal. Supported inline or verified blob images carry over. An unavailable image gets a placeholder. Imported transcripts omit old tool executions. FX’s original journals remain available in the original app.
+
+A chat already open in another window shows a saved snapshot. Press **F5** to try opening it again, or use `/fork` to continue from the snapshot in a new chat. The model picker uses its local cache immediately and refreshes the catalog in the background.
+
+## More things you can do
+
+- Use `/undo` after a Go file edit. It shows the path and checks that the current file still matches what Δf wrote. Each chat can keep up to 100 changes within a 32 MiB budget. Shell and MCP side effects have their own histories.
+- Use `/shell start`, then `/shell send ID command` and `/shell read ID` to keep a real PowerShell session alive. Commands, terminals and monitors belong to the chat. Closing it ends the processes. A monitor can post new output while you're reading another chat. The model picks up the report during its next step.
+- Ask Δf to delegate a fix or review. Four workers can run concurrently in a chat tree. A worker inherits the permission mode, sends its requests to the owning chat and keeps its own undo history. Use `/agents` for progress, `/agents open <name>` for the transcript and `/agents profiles` for available profiles.
+- Use `/allowlist` to inspect or revoke saved approvals. The permission dialog can remember an exact operation in the workspace. A broader global rule requires an explicit command. Auto mode sends MCP calls and hosted search to the reviewer. Ask mode requests a human decision for each one.
+- Use `/hooks` to review local hook commands, `/hooks trust <shown-token>` to enable that configuration for this workspace, and `/hooks revoke` to disable it. Review files referenced by those commands too. Hooks can rewrite a prompt, edit tool arguments or output, block an action and add context. A changed definition needs a fresh grant. Hooks and approved shell commands run with your Windows account. [Command hooks](hooks.md)
+- Use `/mods` to review installed mods. Enabled mods can add agent profiles, skills, themes, MCP servers and providers. Mod providers use Chat Completions, Responses or Anthropic Messages with a complete JSON response. [Mods and examples](mods.md)
+- The agent can ask a multiple-choice question and you can type your own answer. It can fetch a public URL, request a cited web search through your current subscription, and inspect workspace images. Help uses local sources.
+
+## Where the port stands
+
+The twelve names advertised by the reference FX terminal all have execution paths here. Tools share names across the two projects, but some contracts differ. A few examples:
+
+| Area | In Δf 0.7.5 | Remaining differences |
+| --- | --- | --- |
+| Agent and subscriptions | Go owns the turn, proposals, review, execution, result and replay. Claude Code and Codex both work. | Provider-specific transports, retry rules, token accounting and context packing differ. |
+| Files, shell and workers | Five workspace file tools, scoped `AGENTS.md`, paged grep with match totals, tracked file undo, persistent native PowerShell, monitors and named workers. | File tools edit inside the workspace. The parent chat handles external reads. Workers follow the parent’s review policy and route any human prompt to the owning chat. OS sandbox profiles and idle model turns for monitor output remain open. |
+| Skills, MCP and hooks | Skills, toolbox discovery and install, stdio, Streamable HTTP and legacy SSE MCP, 23 reviewed hook events and local mods. | Legacy SSE supports bearer authentication. MCP elicitation remains open. See the [hooks](hooks.md) and [mods](mods.md) guides for the native contracts. |
+| Sessions, images and tools | History, fork, compact, saved outputs, multiple images and an optional vision request on the current subscription. | The Go session format differs from FX v2. Import covers completed dialogue and supported attachments. |
+| Interface | Native Windows sidebar, per-chat drafts, action details, clipboard selection, model picker and effort picker. | ACP/SDK entry points, gateway credits, trace export, and configurable status-line segments remain open. |
+
+[Explore the original and the Go port in LikeC4](architecture/README.md). Four offline views cover the two systems and the path an edit takes in each.
+
+The opt-in subscription smoke test creates a temporary project and profile. It reads a random marker and an image through the Go harness, applies instructions from the image’s directory, checks two attached images, then reopens the chat and verifies the saved reply. Set `DFX_LIVE_PROVIDER` to `claude` or `codex` and run `go test -v -count=1 -run '^TestLiveWorkspace$' .`. For a two-turn check of encrypted Codex replay, set `DFX_LIVE_CODEX_REPLAY=1` and run `go test -v -count=1 -run '^TestLiveCodexReplay$' ./internal/providers`.
+
+The FX-derived portions use the [Apache 2.0 license](../LICENSE).

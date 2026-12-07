@@ -1,5 +1,13 @@
 # What the agent actually sees
 
+## Your profile and voice
+
+Edit `%APPDATA%\deltafx\PERSONA.md` in Notepad to give Δf a short description of you and your preferred tone across workspaces. If you set `DFX_HOME`, put the file in that directory instead. Save it as UTF-8 (up to 32 KiB). Δf reads it whenever you send a message to a main chat, including a follow-up during a reply. Changes work in open chats. An empty or missing file turns the preference off.
+
+The selected chat provider receives this text as part of the system instructions. Project-specific rules still come from the workspace's `AGENTS.md`.
+
+## Base prompt
+
 The starting point is the FX system prompt at `ee0b345`. Both files have 37 bullet instructions in the same order. A line-by-line comparison gives 33 exact matches. Two more differ only in the product name. Four lines differ in total. [Pinned FX prompt](https://github.com/vercel-labs/fx/blob/ee0b345d67e18ebba17b1a611ab9abf2189c88bd/src/builtins/system_prompt.md) · [Embedded Δf prompt](../internal/engine/system_prompt.md)
 
 | Where | What changed |

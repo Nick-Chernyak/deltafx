@@ -26,6 +26,7 @@ func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 		return m.startUndo(c.ID, t, arg)
 	case "clear":
 		t.entries = nil
+		t.feedback = turnFeedback{}
 		t.scroll = 0
 		t.status = "View cleared. The saved conversation and model context are intact."
 	case "reset":

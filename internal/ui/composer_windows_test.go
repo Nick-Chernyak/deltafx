@@ -7,7 +7,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 
 	"deltafx/internal/images"
 	tea "github.com/charmbracelet/bubbletea"
@@ -72,13 +71,12 @@ func TestClipboardToComposer(t *testing.T) {
 func TestCaretActivityAndToolInspector(t *testing.T) {
 	m := testUI(Actions{Send: func(string, string, []images.Image) error { return nil }})
 	m.Update(tea.WindowSizeMsg{Width: 85, Height: 26})
-	m.Update(caretTick(time.Now()))
-	if !m.caretHidden {
-		t.Fatal("no blink")
+	if m.alarm != nil || !strings.Contains(ansi.Strip(m.View()), uiLabel("› ▏")) {
+		t.Fatal("the idle prompt should have a steady caret")
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("hi")})
-	if m.caretHidden {
-		t.Fatal("typing should show caret")
+	if m.alarm != nil || !strings.Contains(ansi.Strip(m.View()), "hi"+uiLabel("▏")) {
+		t.Fatal("typing should keep the caret visible")
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyEnter})
 	has := func(s string) {

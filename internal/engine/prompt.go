@@ -2,6 +2,7 @@ package engine
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -11,6 +12,34 @@ import (
 
 //go:embed system_prompt.md
 var systemPrompt string
+
+func readPersona() (string, error) {
+	dir, err := ProfileDir()
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	return readProfileText(root, "PERSONA.md", 32<<10)
+}
+
+func (c *Client) personaInstructions() string {
+	if c.j.ParentID != "" {
+		return ""
+	}
+	body, err := readPersona()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		c.emit(Event{Kind: "notice", Text: "Skipped PERSONA.md: " + err.Error()})
+	}
+	body = strings.TrimSpace(strings.TrimPrefix(body, "\uFEFF"))
+	if body == "" {
+		return ""
+	}
+	return "User profile and communication preferences (PERSONA.md). Follow the user's current request if it differs.\n" + body + "\n\n"
+}
 
 func runtimeContext(workspace, mode string) string {
 	info := fmt.Sprintf("\nRuntime context\nWorkspace: %s\nOS: Windows\nShell: PowerShell\nDate: %s\nPermission mode: %s", workspace, time.Now().Format("2006-01-02"), mode)

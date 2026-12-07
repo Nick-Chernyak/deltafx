@@ -10,14 +10,17 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
+	"golang.org/x/sys/windows"
 )
 
-// Run keeps Windows Terminal's paste boundaries, including the empty packet
-// it sends for an image. Bubble Tea v1's console reader drops these boundaries.
+// The terminal reader preserves modified Enter keys and bracketed paste,
+// including the empty paste packet Windows Terminal sends for an image.
 func Run(m *Model) error {
-	options := []tea.ProgramOption{tea.WithAltScreen(), tea.WithMouseCellMotion()}
-	if !term.IsTerminal(os.Stdin.Fd()) || (os.Getenv("WT_SESSION") == "" && os.Getenv("TERM_PROGRAM") != "vscode") {
+	defer m.stopMotion()
+	options := []tea.ProgramOption{tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithReportFocus()}
+	if !term.IsTerminal(os.Stdin.Fd()) {
 		_, err := tea.NewProgram(m, options...).Run()
 		return err
 	}
@@ -29,9 +32,6 @@ func Run(m *Model) error {
 	defer shutdown()
 	input := &consoleInput{program: program, lifetime: ctx, failure: make(chan error, 1)}
 	m.console = input
-	if err := input.start(); err != nil {
-		return err
-	}
 	_, err := program.Run()
 	shutdown()
 	input.stop()
@@ -54,6 +54,28 @@ type consoleInput struct {
 	failure  chan error
 }
 
+// Request key records with their modifier bits. Some hosts otherwise reduce
+// Ctrl+Return to the same carriage return as Enter. Bubble Tea may already
+// have restored the shell's output mode by the time we send the reset.
+func writeKeyboardMode(sequence string) error {
+	if !term.IsTerminal(os.Stdout.Fd()) {
+		return nil
+	}
+	output := windows.Handle(os.Stdout.Fd())
+	var mode uint32
+	if err := windows.GetConsoleMode(output, &mode); err != nil {
+		return err
+	}
+	if mode&windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING == 0 {
+		if err := windows.SetConsoleMode(output, mode|windows.ENABLE_VIRTUAL_TERMINAL_PROCESSING); err != nil {
+			return err
+		}
+		defer windows.SetConsoleMode(output, mode)
+	}
+	_, err := os.Stdout.WriteString(sequence)
+	return err
+}
+
 func (c *consoleInput) start() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -63,6 +85,10 @@ func (c *consoleInput) start() error {
 	raw, err := uv.NewCancelReader(os.Stdin)
 	if err != nil {
 		return fmt.Errorf("open terminal input: %w", err)
+	}
+	if err := writeKeyboardMode(ansi.SetModeWin32Input); err != nil {
+		_ = raw.Close()
+		return fmt.Errorf("enable modified terminal keys: %w", err)
 	}
 	reader := uv.NewTerminalReader(raw, os.Getenv("TERM"))
 	mouse := uv.MouseModeDrag
@@ -90,6 +116,9 @@ func (c *consoleInput) start() error {
 		cancel()
 		raw.Cancel()
 		<-done
+		if err := writeKeyboardMode(ansi.ResetModeWin32Input); err != nil {
+			c.failed(err)
+		}
 		_ = raw.Close() // restores the console mode before handing it to a child
 	}
 	return nil

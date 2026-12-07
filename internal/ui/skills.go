@@ -277,7 +277,7 @@ func (m *Model) skillsPanel() []string {
 		}
 		rows = append(rows, " "+strings.ToUpper(p.action[:1])+p.action[1:], " "+label)
 		for _, s := range editLines(d.input, m.width, 3) {
-			rows = append(rows, uiLabel(" › ")+s)
+			rows = append(rows, " "+focusMarker()+" "+s)
 		}
 		return append(rows, low.Render(" Enter continue   Ctrl+P paste   Esc back"))
 	}
@@ -292,7 +292,7 @@ func (m *Model) skillsPanel() []string {
 		s := found[i]
 		label := " " + line(s.Name) + "  ·  " + line(s.Source)
 		if i == p.cursor {
-			label = chatOn.Render(uiLabel(" ›") + label + " ")
+			label = " " + focusMarker() + chatOn.Render(label+" ")
 		}
 		rows = append(rows, label)
 	}

@@ -296,7 +296,7 @@ func pickerRow(label, meta string, selected bool, width int) string {
 	}
 	left := crop(label, max(1, width-4-ansi.StringWidth(meta)))
 	if selected {
-		left = bold.Render(uiLabel(" › ") + left)
+		left = " " + focusMarker() + " " + bold.Render(left)
 	} else {
 		left = "   " + left
 	}

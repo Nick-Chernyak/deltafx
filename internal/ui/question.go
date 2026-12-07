@@ -160,7 +160,7 @@ func (m *Model) questionRows(q *questionPage, height int) []string {
 		style := low
 		if i == q.pick {
 			pickAt = len(lines)
-			prefix = uiLabel("   › ")
+			prefix = "   " + focusMarker() + " "
 			style = mint.Bold(true)
 		}
 		for _, s := range strings.Split(ansi.Wrap(line(label), textWidth, ""), "\n") {
@@ -175,7 +175,7 @@ func (m *Model) questionRows(q *questionPage, height int) []string {
 	}
 	if q.editing {
 		for _, s := range editLines(q.input, m.width-3, 3) {
-			lines = append(lines, "   "+mint.Render(uiLabel("┃ "))+s)
+			lines = append(lines, "   "+accent.Render(uiLabel("┃ "))+s)
 		}
 	}
 	hint := uiLabel("↑↓ choose   Enter answer   Esc skip")

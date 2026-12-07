@@ -2,8 +2,12 @@ package ui
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 
 	"deltafx/internal/images"
 )
@@ -42,6 +46,8 @@ func (target tabRef) name(s State) (field *string, displayed string) {
 type renameForm struct {
 	target           tabRef
 	selected, saving bool
+	inline           bool
+	scroll           int // terminal cells to the left of the inline name field
 }
 
 type renameResult struct {
@@ -51,18 +57,42 @@ type renameResult struct {
 }
 
 func (m *Model) beginRename(target tabRef, title string) tea.Cmd {
-	field, current := target.name(m.state)
-	if field == nil {
-		return nil
-	}
-	m.begin("rename")
-	m.dialog.rename = renameForm{target: target, selected: true}
-	m.dialog.input.insert(current)
-	if title == "" {
+	if !m.startRename(target, false) || title == "" {
 		return nil
 	}
 	m.insertName(title)
 	return m.saveName()
+}
+
+func (m *Model) startRename(target tabRef, inline bool) bool {
+	field, current := target.name(m.state)
+	if field == nil {
+		return false
+	}
+	m.begin("rename")
+	m.dialog.rename = renameForm{target: target, selected: true, inline: inline}
+	m.dialog.input.insert(current)
+	return true
+}
+
+func (m *Model) beginSidebarRename(target tabRef) tea.Cmd {
+	if m.startRename(target, true) {
+		m.nav.focus = true
+		m.pointNavigator(target)
+	}
+	return nil
+}
+
+func (m *Model) inlineRename() bool {
+	return m.dialog.kind == "rename" && m.dialog.rename.inline
+}
+
+func (m *Model) finishRename() {
+	if m.inlineRename() {
+		m.nav.focus = true
+		m.pointNavigator(m.dialog.rename.target)
+	}
+	m.status, m.dialog = "", dialog{}
 }
 
 func (m *Model) insertName(text string) {
@@ -72,6 +102,7 @@ func (m *Model) insertName(text string) {
 	}
 	d := &m.dialog
 	if d.rename.selected {
+		d.rename.scroll = 0
 		d.input = editor{}
 		d.rename.selected = false
 	}
@@ -90,7 +121,7 @@ func (m *Model) renameKey(k tea.KeyMsg) tea.Cmd {
 	case k.String() == "enter":
 		return m.saveName()
 	case k.String() == "esc":
-		m.status, m.dialog = "", dialog{}
+		m.finishRename()
 	case k.Type == tea.KeyRunes:
 		m.insertName(string(k.Runes))
 	case k.Type == tea.KeySpace:
@@ -114,7 +145,7 @@ func (m *Model) renameKey(k tea.KeyMsg) tea.Cmd {
 				default:
 					d.input = editor{}
 				}
-			} else {
+			} else if !d.rename.inline || !editNameCluster(&d.input, k.String()) {
 				d.input.key(k)
 			}
 			m.status = ""
@@ -132,7 +163,7 @@ func (m *Model) saveName() tea.Cmd {
 	}
 	target := d.rename.target
 	if _, current := target.name(m.state); current == title {
-		m.status, m.dialog = "", dialog{}
+		m.finishRename()
 		return nil
 	}
 	if m.act.Rename == nil {
@@ -162,10 +193,86 @@ func (m *Model) renamed(v renameResult) {
 	target := d.rename.target
 	old, _ := target.name(m.state)
 	saved, _ := target.name(v.state)
-	m.status, m.dialog = "", dialog{}
+	m.finishRename()
 	if old != nil && saved != nil {
 		*old = *saved
 	}
+}
+
+// Treat a combined accent or a joined emoji as one character under the caret.
+func editNameCluster(e *editor, key string) bool {
+	forward := key == "right" || key == "delete"
+	if !forward && key != "left" && key != "backspace" && key != "ctrl+h" {
+		return false
+	}
+	to := 0
+	for rest := string(e.text); rest != ""; {
+		cluster, _ := ansi.FirstGraphemeCluster(rest, ansi.GraphemeWidth)
+		next := to + utf8.RuneCountInString(cluster)
+		if !forward && next >= e.pos {
+			break
+		}
+		to = next
+		if forward && to > e.pos {
+			break
+		}
+		rest = rest[len(cluster):]
+	}
+	if key == "delete" || key == "backspace" || key == "ctrl+h" {
+		start, end := min(e.pos, to), max(e.pos, to)
+		e.text = append(e.text[:start], e.text[end:]...)
+		to = start
+	}
+	e.pos = to
+	return true
+}
+
+// Include both fixed gaps around the label. They double as selection
+// delimiters on output devices which cannot draw reverse video.
+func (m *Model) inlineNameField(width int) string {
+	d := &m.dialog
+	if d.rename.selected {
+		text := ansi.Truncate(string(d.input.text), width, "")
+		pad := strings.Repeat(" ", width-ansi.StringWidth(text))
+		if lipgloss.ColorProfile() == termenv.Ascii {
+			return "[" + text + "]" + pad
+		}
+		return " " + navSurface.Reverse(true).Render(text) + pad + " "
+	}
+	before, after := string(d.input.text[:d.input.pos]), string(d.input.text[d.input.pos:])
+	left := ansi.StringWidth(before)
+	maxScroll := max(0, left+ansi.StringWidth(after)+1-width)
+	offset := min(left, maxScroll, max(d.rename.scroll, left+1-width))
+	d.rename.scroll = 0
+	for d.rename.scroll < offset && before != "" {
+		cluster, cells := ansi.FirstGraphemeCluster(before, ansi.GraphemeWidth)
+		before = before[len(cluster):]
+		d.rename.scroll += cells
+	}
+	caret := accent.Render(oneCellGlyph("▏", "|"))
+	after = ansi.Truncate(after, max(0, width-1-ansi.StringWidth(before)), "")
+	return " " + fill(before+caret+after, width) + " "
+}
+
+func (m *Model) inlineNameHints(width int) [3]string {
+	label := "Rename workspace"
+	if m.dialog.rename.target.chat != "" {
+		label = "Rename chat"
+	}
+	hints := [3]string{"  " + label, "  Enter save", "  Esc cancel"}
+	if m.dialog.rename.saving {
+		hints = [3]string{"  " + label, "  Saving", ""}
+	}
+	for i := range hints {
+		hints[i] = fill(navMuted.Render(hints[i]), width)
+	}
+	if m.status != "" {
+		rows := strings.Split(ansi.Wrap("! "+line(m.status), width-2, ""), "\n")
+		for i := range min(len(rows), len(hints)) {
+			hints[i] = fill(alert.Render("  "+rows[i]), width)
+		}
+	}
+	return hints
 }
 
 func (m *Model) renamePanel() []string {
@@ -183,7 +290,7 @@ func (m *Model) renamePanel() []string {
 		if d.rename.selected {
 			row = chatOn.Reverse(true).Render(row)
 		}
-		rows = append(rows, uiLabel(" › ")+row)
+		rows = append(rows, " "+focusMarker()+" "+row)
 	}
 	if m.status != "" {
 		rows = append(rows, alert.Render(" ! "+line(m.status)))

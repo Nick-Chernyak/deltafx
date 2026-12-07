@@ -60,7 +60,8 @@ func (t *thread) blockBefore(end, width int) transcriptBlock {
 		if first.groupOpen {
 			mark = uiLabel("⌄")
 		}
-		b.rows = []string{low.Render(fmt.Sprintf("  %s %d tool calls", mark, end-start))}
+		duration := toolDuration(t.entries[start:end])
+		b.rows = []string{crop(low.Render(fmt.Sprintf("  %s %d tool calls%s", mark, end-start, duration)), width)}
 		if first.groupOpen {
 			for i := start; i < end; i++ {
 				b.rows = append(b.rows, "  "+t.entries[i].rows(width - 2)[0])
@@ -117,8 +118,15 @@ func (b transcriptBlock) rowAt(a transcriptAnchor, open bool) int {
 // Follow mode only visits the tail needed to paint the viewport, regardless
 // of the size of the saved conversation.
 func history(t *thread, width, height int) []string {
+	rows, _ := visibleHistory(t, width, height, 0)
+	return rows
+}
+
+// Return the visible row of the requested completed call (or its summary)
+// alongside the static rows, so a motion tick only repaints that one row.
+func visibleHistory(t *thread, width, height, tool int) ([]string, int) {
 	if height <= 0 {
-		return nil
+		return nil, -1
 	}
 	anchored := t.scroll > 0 && t.scroll == t.anchor.scroll && t.anchor.entry < len(t.entries)
 	var blocks []transcriptBlock
@@ -137,6 +145,7 @@ func history(t *thread, width, height int) []string {
 	t.scroll = min(t.scroll, max(0, count-height))
 	skip := max(0, count-height-t.scroll)
 	out := make([]string, 0, height)
+	toolRow := -1
 	for _, b := range slices.Backward(blocks) {
 		if skip >= len(b.rows) {
 			skip -= len(b.rows)
@@ -146,11 +155,14 @@ func history(t *thread, width, height int) []string {
 			t.anchor = b.anchorAt(skip, t.scroll)
 		}
 		n := min(len(b.rows)-skip, height-len(out))
+		if skip == 0 && b.start < tool && tool <= b.end {
+			toolRow = len(out)
+		}
 		out = append(out, b.rows[skip:skip+n]...)
 		skip = 0
 		if len(out) == height {
 			break
 		}
 	}
-	return out
+	return out, toolRow
 }

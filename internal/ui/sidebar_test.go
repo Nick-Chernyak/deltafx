@@ -28,14 +28,18 @@ func TestLeftNavigatorMouseKeyboardAndNarrowDrawer(t *testing.T) {
 			t.Fatalf("missing navigation item %q", item)
 		}
 	}
-	if !strings.Contains(view[sidebarFirstRow+1], "› One") || strings.TrimSpace(ansi.Cut(view[sidebarFirstRow+3], 0, width)) != "" {
+	if !strings.Contains(view[sidebarFirstRow+1], "▎ One") || strings.TrimSpace(ansi.Cut(view[sidebarFirstRow+3], 0, width)) != "" {
 		t.Fatal("expected current chat marker and space between workspaces", view)
 	}
 	m.mouse(tea.MouseMsg{X: 5, Y: sidebarFirstRow + 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	if c := activeChat(m.workspace()); c == nil || c.ID != "three" {
-		t.Fatal("sidebar click did not select chat")
+	if c := activeChat(m.workspace()); c == nil || c.ID != "three" || !m.nav.focus {
+		t.Fatal("sidebar click did not select and focus the chat")
 	}
 	m.Update(tea.WindowSizeMsg{Width: 40, Height: 16})
+	if m.railWidth() != 40 {
+		t.Fatal("resizing closed the focused drawer")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyEsc})
 	if m.railWidth() != 0 {
 		t.Fatal("narrow composer obscured")
 	}
@@ -46,8 +50,12 @@ func TestLeftNavigatorMouseKeyboardAndNarrowDrawer(t *testing.T) {
 	m.key(tea.KeyMsg{Type: tea.KeyHome})
 	m.key(tea.KeyMsg{Type: tea.KeyDown})
 	m.key(tea.KeyMsg{Type: tea.KeyEnter})
-	if c := activeChat(m.workspace()); c == nil || c.ID != "one" || m.nav.focus {
-		t.Fatal("narrow drawer failed to select and return to chat")
+	if c := activeChat(m.workspace()); c == nil || c.ID != "one" || !m.nav.focus || m.railWidth() != 40 {
+		t.Fatal("opening the chat should keep the selected row in the drawer")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.railWidth() != 0 || !strings.Contains(m.View(), "One") {
+		t.Fatal("Esc should show the selected chat")
 	}
 }
 
@@ -99,8 +107,12 @@ func TestHiddenNavigatorCanInspectAndOpenChatWithoutLosingDraft(t *testing.T) {
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyDown})
 	m.key(tea.KeyMsg{Type: tea.KeyEnter})
-	if activeChat(m.workspace()).ID != "two" || m.railWidth() != 0 || string(m.threads["one"].draft.text) != "черновик" {
-		t.Fatal("temporary navigator failed to switch chat and restore layout")
+	if activeChat(m.workspace()).ID != "two" || !m.nav.focus || m.railWidth() == 0 || string(m.threads["one"].draft.text) != "черновик" {
+		t.Fatal("temporary navigator lost focus or draft while switching chat")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.railWidth() != 0 {
+		t.Fatal("Esc did not dismiss the temporary navigator")
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyF3})
 	if m.railWidth() == 0 || m.nav.focus {

@@ -52,14 +52,25 @@ func (m *Model) statusBar(c *Chat, t *thread) statusBar {
 	bar.add("model", low.Render(model))
 	bar.add("", dot)
 	bar.add("effort", low.Render(effort))
+	statusMark := dot
+	statusIndent := "  "
+	if status == "ready" {
+		if glyph, style := m.readyFeedback(t); glyph != "" {
+			mark := style.Render(glyph)
+			statusMark = " " + mark + " "
+			statusIndent = mark + " "
+		}
+	}
 	if splitStatus {
-		bar.rows = append(bar.rows, "  ")
+		bar.rows = append(bar.rows, statusIndent)
 	} else {
-		bar.add("", dot)
+		bar.add("", statusMark)
 	}
 	statusStyle := low
-	if t.failed || len(t.pending) > 0 || t.question != nil || t.openState == "unavailable" {
+	if len(t.pending) > 0 || t.question != nil {
 		statusStyle = alert
+	} else if t.failed || t.openState == "unavailable" {
+		statusStyle = failure
 	}
 	bar.add("", statusStyle.Render(status))
 	if len(t.pending) > 0 || t.question != nil {

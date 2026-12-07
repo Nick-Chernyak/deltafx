@@ -140,9 +140,10 @@ func (c *Client) submittedPrompt(ctx context.Context, f Followup) (conversation.
 	return m, text, nil
 }
 
-func (c *Client) promptSkills(text string) (string, error) {
+func (c *Client) messageInstructions(text string) (string, error) {
+	persona := c.personaInstructions()
 	if !c.allowsWorkerTool("skill") {
-		return "", nil
+		return persona, nil
 	}
 	catalog, err := skills.ForWorkspace(c.j.Workspace)
 	if err != nil {
@@ -152,10 +153,10 @@ func (c *Client) promptSkills(text string) (string, error) {
 	for _, n := range notices {
 		c.emit(Event{Kind: "notice", Text: n})
 	}
-	return body, err
+	return persona + body, err
 }
 
-func (c *Client) applySteering(ctx context.Context, queue *SteeringQueue, skillInputs, skillText *string) (context.Context, error) {
+func (c *Client) applySteering(ctx context.Context, queue *SteeringQueue, skillInputs, messageInstructions *string) (context.Context, error) {
 	for {
 		f, ok := queue.peek()
 		if !ok {
@@ -169,7 +170,7 @@ func (c *Client) applySteering(ctx context.Context, queue *SteeringQueue, skillI
 			return ctx, err
 		}
 		inputs := *skillInputs + "\n" + submitted
-		body, err := c.promptSkills(inputs)
+		body, err := c.messageInstructions(inputs)
 		if err != nil {
 			return ctx, err
 		}
@@ -183,7 +184,7 @@ func (c *Client) applySteering(ctx context.Context, queue *SteeringQueue, skillI
 		}
 		queue.applied()
 		c.hookState.nextContext = ""
-		*skillInputs, *skillText = inputs, body
+		*skillInputs, *messageInstructions = inputs, body
 		// Workers can still be reading the old root request on another goroutine.
 		// Keep their snapshot immutable. The new view retains this turn's holds.
 		review := *c.reviewTurn(ctx)
