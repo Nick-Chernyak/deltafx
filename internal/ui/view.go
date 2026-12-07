@@ -9,11 +9,11 @@ import (
 )
 
 var (
-	mint   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#08675B", Dark: "#87DDC7"})
-	iris   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#6A4490", Dark: "#C0A2EF"})
+	mint   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#206658", Dark: "#96CDBB"})
+	iris   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#42525B", Dark: "#C2CDCF"})
 	low    = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#536271", Dark: "#98A5B5"})
 	alert  = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#9B4B0E", Dark: "#F8BD82"})
-	chatOn = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#251F38")).Background(lipgloss.Color("#C9B6F5"))
+	chatOn = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#194A3D", Dark: "#CCE8DE"}).Background(lipgloss.AdaptiveColor{Light: "#D6E8DF", Dark: "#30423C"})
 	rule   = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#B0B9BE", Dark: "#45545D"})
 	bold   = lipgloss.NewStyle().Bold(true)
 )
@@ -44,10 +44,9 @@ func (e *entry) rows(width int, expanded bool) []string {
 		switch e.status {
 		case "running", "in_progress", "pending":
 			mark = "›"
-			style = iris
+			style = mint
 		case "completed", "finished":
 			mark = "✓"
-			style = mint
 		case "failed", "cancelled":
 			mark = "!"
 			style = alert
@@ -60,10 +59,10 @@ func (e *entry) rows(width int, expanded bool) []string {
 		if title == "" {
 			title = "Tool"
 		}
-		row := "   " + style.Render(mark) + " " + low.Render(title)
+		row := "  " + style.Render(mark) + " " + low.Render(title)
 		switch e.reviewStatus {
 		case "checking":
-			row += iris.Render(" · reviewing")
+			row += mint.Render(" · reviewing")
 		case "held", "cached":
 			row += alert.Render(" · held by review")
 		case "unavailable":
@@ -89,7 +88,7 @@ func (e *entry) rows(width int, expanded bool) []string {
 		style := low
 		switch e.Role {
 		case "user":
-			prefix = "  " + iris.Render("┃ ")
+			prefix = "  " + low.Render("┃ ")
 			style = bold
 		case "error":
 			prefix = "  " + alert.Render("! ")
@@ -182,13 +181,25 @@ func (m *Model) footer(c *Chat, t *thread) []string {
 	if t.busy {
 		rows = append(rows, "  "+mint.Render(t.work.indicator())+" "+low.Render(crop(line(t.work.label()), max(1, m.width-7))))
 	}
+	if n := len(t.steering); n > 0 {
+		d := t.steering[0]
+		label := fmt.Sprintf("  ↳ Queued (%d) · ", n) + line(string(d.editor.text))
+		if len(d.pics) > 0 {
+			label += fmt.Sprintf(" [%d image(s)]", len(d.pics))
+		}
+		rows = append(rows, iris.Render(crop(label, m.width)))
+	}
 	caret := "▏"
 	if m.caretHidden || m.nav.focus {
 		caret = " "
 	}
 	for _, s := range renderEditor(t.draft, m.width-2, min(4, max(1, m.height/6)), caret) {
 		if len(t.draft.text) == 0 && len(t.pics) == 0 {
-			s += " Message Δf…"
+			if t.promptActive && m.act.Steer != nil {
+				s += " Add a follow-up…"
+			} else {
+				s += " Message Δf…"
+			}
 		}
 		rows = append(rows, "  "+mint.Bold(true).Render("┃")+promptFill.Render(fill(" "+s, max(1, m.width-5))))
 	}
@@ -200,7 +211,7 @@ func (m *Model) footer(c *Chat, t *thread) []string {
 		for _, p := range t.pics {
 			names = append(names, "▧ "+line(p.Name))
 		}
-		rows = append(rows, "   "+iris.Render(fmt.Sprintf("(%d) ", len(names))+strings.Join(names, " · ")))
+		rows = append(rows, "    "+low.Render(fmt.Sprintf("(%d) ", len(names))+strings.Join(names, " · ")))
 	}
 	if t.status != "" {
 		rows = append(rows, alert.Render(" ! "+line(t.status)))
@@ -210,7 +221,7 @@ func (m *Model) footer(c *Chat, t *thread) []string {
 	}
 	hints := m.commandHints(t, min(5, max(0, m.height-10)))
 	rows = append(rows, hints...)
-	return append(rows, composerActions())
+	return rows
 }
 
 func (m *Model) panel() []string {
@@ -245,7 +256,7 @@ func (m *Model) panel() []string {
 			" Tab / Shift+Tab  Switch chat",
 			" Ctrl+L           Sign in to a provider",
 			"",
-			" Enter            Send message and attachments",
+			" Enter            Send, or steer the current turn",
 			" Ctrl+J           Add a line to the message",
 			" Mouse drag       Select text, then Ctrl+C to copy",
 			" F8               Choose text to copy from chat",
@@ -328,7 +339,7 @@ func (m *Model) panel() []string {
 	}
 }
 
-var promptFill = lipgloss.NewStyle().Background(lipgloss.AdaptiveColor{Light: "#E8F0EC", Dark: "#202A2A"})
+var promptFill = lipgloss.NewStyle().Background(lipgloss.AdaptiveColor{Light: "#EBF2EF", Dark: "#202927"})
 
 func (m *Model) settingLine(c *Chat, width int) (string, int, int) {
 	model, effort := m.modelLabels(c)
@@ -341,13 +352,13 @@ func (m *Model) settingLine(c *Chat, width int) (string, int, int) {
 	effort = crop(line(effort), max(3, min(15, width/3)))
 	right := low.Render(effortPrefix) + iris.Render(effort)
 	model = crop(line(model), max(1, width-ansi.StringWidth(right)-len(modelPrefix)-7))
-	left := "  " + low.Render(modelPrefix) + mint.Render(model)
+	left := "  " + low.Render(modelPrefix) + iris.Render(model)
 	split := ansi.StringWidth(left) + 3
 	row := left + rule.Render("  ·  ") + right
 	return row, split, ansi.StringWidth(row)
 }
 
-func activeStatus(t *thread) string {
+func activeStatus(t *thread, showActivity bool) string {
 	if t == nil {
 		return ""
 	}
@@ -365,6 +376,10 @@ func activeStatus(t *thread) string {
 	case t.reading > 0:
 		return "◌ attaching"
 	case t.busy:
+		if showActivity {
+			// The inline activity row names the operation and shows elapsed time.
+			return ""
+		}
 		return "● working"
 	case t.scroll > 0:
 		return fmt.Sprintf("↑ %d lines", t.scroll)
@@ -396,14 +411,17 @@ func (m *Model) paneRows(compact bool) []string {
 			name = "New chat"
 		}
 	}
-	status := activeStatus(t)
+	status := activeStatus(t, m.dialog.kind == "")
 	statusStyle := low
 	if t != nil && len(t.pending) > 0 {
 		statusStyle = alert
 	} else if t != nil && t.busy {
 		statusStyle = mint
 	}
-	trailer := statusStyle.Render(status + "  ")
+	var trailer string
+	if status != "" {
+		trailer = statusStyle.Render(status)
+	}
 	if t != nil && m.width >= 48 {
 		var mode string
 		switch t.mode {
@@ -415,8 +433,14 @@ func (m *Model) paneRows(compact bool) []string {
 			mode = "Read only"
 		}
 		if mode != "" {
-			trailer = low.Render(mode+" · ") + trailer
+			if trailer != "" {
+				trailer = low.Render(" · ") + trailer
+			}
+			trailer = low.Render(mode) + trailer
 		}
+	}
+	if trailer != "" {
+		trailer += "  "
 	}
 	lead := "  "
 	if compact {
@@ -430,7 +454,7 @@ func (m *Model) paneRows(compact bool) []string {
 	} else {
 		rows = append(rows, "")
 	}
-	rows = append(rows, "  "+mint.Render("━━")+rule.Render(strings.Repeat("─", max(0, m.width-6))))
+	rows = append(rows, rule.Render(strings.Repeat("─", m.width)))
 	available := m.height - len(rows) - 1
 	if m.dialog.kind != "" {
 		panel := m.panel()
@@ -465,16 +489,7 @@ func (m *Model) paneRows(compact bool) []string {
 	for len(rows) < m.height-1 {
 		rows = append(rows, "")
 	}
-	hints := "  F3 navigator   / commands   Ctrl+P attach   Ctrl+G keys"
-	if t != nil && len(t.entries) > 0 {
-		hints = "  F3 navigator   / commands   F7 tool calls   Ctrl+G keys"
-	}
-	if t != nil && t.busy {
-		hints = "  Esc stop   Ctrl+D details   F3 navigator"
-	}
-	if t != nil && t.scroll > 0 {
-		hints = "  PgUp/PgDn scroll   Ctrl+End latest"
-	}
+	hints, _ := m.chatShortcuts(t, m.width)
 	if m.selection != nil {
 		hints = "  Ctrl+C copy selection   Esc clear"
 	} else if m.dialog.kind != "" {
@@ -520,7 +535,14 @@ func (m *Model) View() string {
 	for i, row := range rows {
 		rows[i] = crop(row, pane.width)
 		if railWidth > 0 {
-			rows[i] = rail[i] + rule.Render("│") + rows[i]
+			junction := "│"
+			switch i {
+			case 2:
+				junction = "┼"
+			case m.height - 3:
+				junction = "┤"
+			}
+			rows[i] = rail[i] + rule.Render(junction) + rows[i]
 		}
 	}
 	return strings.Join(rows, "\n")

@@ -30,7 +30,7 @@ On another PC, put that single `dfx.exe` in a folder on your PATH and sign in to
 | Open a chat / cycle chats | Ctrl+T / Tab or Shift+Tab |
 | Paste screenshots, copied image files or clipboard text | F4, Ctrl+P or click **Paste** |
 | Attach files by path / remove the last attachment | Ctrl+F / Ctrl+X |
-| Send / add a line | Enter / Ctrl+J |
+| Send a message or an update while Δf is working / add a line | Enter / Ctrl+J |
 | Scroll back / jump to the latest message | Wheel or PgUp / Ctrl+End |
 | Inspect tool arguments and results | F7, Ctrl+D, `/details` or click **Tool calls**. ←→ selects a call, ↑↓ and PgUp/PgDn scroll, Esc returns to chat. |
 | Stop a turn | Esc |
@@ -40,6 +40,8 @@ On another PC, put that single `dfx.exe` in a folder on your PATH and sign in to
 | Delete the selected chat | Del in the sidebar, then Y. From the chat, use `/delete` |
 | Pick a model or effort before your first message | Click the model or effort, or enter `/model` or `/effort` |
 | See all bindings | Ctrl+G |
+
+While Δf is working, type a correction in the same chat and hit **Enter**. You can include images or send several updates. They join the active conversation in order. A tool that has already started can finish. **Esc** still stops the turn.
 
 To send two screenshots, use Win+Shift+S, press Ctrl+P in Δf, and repeat before hitting Enter. The composer lists the attachment count and names. You can also copy several pictures in Explorer and press Ctrl+P once. Unsent drafts and images stay with their tabs for the life of the app.
 
@@ -94,7 +96,7 @@ A chat already open in another window shows a saved snapshot. Press **F5** to tr
 
 The twelve names advertised by the reference FX terminal all have execution paths here. Tools share names across the two projects, but some contracts differ. A few examples:
 
-| Area | In Δf 0.4 | Remaining differences |
+| Area | In Δf 0.5 | Remaining differences |
 | --- | --- | --- |
 | Agent and subscriptions | Go owns the turn, proposals, review, execution, result and replay. Claude Code and Codex both work. | Provider-specific transports, retry rules, token accounting and context packing differ. |
 | Files, shell and workers | Five workspace file tools, tracked file undo, persistent native PowerShell, monitors and named workers. | File tools edit inside the workspace. The parent chat handles external reads. Workers follow the parent’s review policy and route any human prompt to the owning chat. OS sandbox profiles and idle model turns for monitor output remain open. |

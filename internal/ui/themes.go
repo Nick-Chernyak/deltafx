@@ -17,7 +17,7 @@ type themeStyles struct {
 	surface, muted, brand, group, active, cursor                             lipgloss.Style
 }
 
-var inlineCode = mint
+var inlineCode = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#354E52", Dark: "#B5C8C9"})
 var originalColors = themeStyles{mint, iris, inlineCode, low, alert, rule, chatOn, bold, promptFill, navSurface, navMuted, navBrand, navGroup, navActive, navCursor}
 
 func (m *Model) setTheme(n string, p themes.Palette) {

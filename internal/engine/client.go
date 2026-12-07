@@ -16,7 +16,6 @@ import (
 	"deltafx/internal/hooks"
 	"deltafx/internal/mcp"
 	"deltafx/internal/providers"
-	"deltafx/internal/skills"
 	"deltafx/internal/terminal"
 )
 
@@ -356,7 +355,12 @@ func (c *Client) beginOperation(parent context.Context) (context.Context, func()
 	return ctx, finish, nil
 }
 
-func (c *Client) Prompt(parent context.Context, text string, images []Image) (turnErr error) {
+func (c *Client) Prompt(parent context.Context, text string, images []Image) error {
+	return c.PromptWithSteering(parent, text, images, nil)
+}
+
+func (c *Client) PromptWithSteering(parent context.Context, text string, images []Image, queue *SteeringQueue) error {
+	defer queue.close()
 	if strings.TrimSpace(text) == "" && len(images) == 0 {
 		return errors.New("empty message")
 	}
@@ -385,35 +389,17 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 		c.hookState.started = true
 	}
 	c.hookState.deniedRetries = 0
-	originalText := text
-	submit, err := c.dispatchHook(ctx, "UserPromptSubmit", map[string]any{"prompt": text})
-	if err == nil {
-		err = submit.Blocked()
-	}
+	user, skillInputs, err := c.submittedPrompt(ctx, Followup{Text: text, Images: images})
 	if err != nil {
 		return err
-	}
-	if submit.Prompt != nil {
-		text = *submit.Prompt
 	}
 	if err := c.prepareContext(ctx); err != nil {
 		return fmt.Errorf("prepare conversation context: %w", err)
 	}
 	c.emit(Event{Kind: "phase", Text: "Loading workspace instructions and skills"})
-	var skillText string
-	if c.allowsWorkerTool("skill") {
-		catalog, err := skills.ForWorkspace(c.j.Workspace)
-		if err != nil {
-			return err
-		}
-		var notices []string
-		skillText, notices, err = catalog.PromptContext(text)
-		if err != nil {
-			return err
-		}
-		for _, n := range notices {
-			c.emit(Event{Kind: "notice", Text: n})
-		}
+	skillText, err := c.promptSkills(skillInputs)
+	if err != nil {
+		return err
 	}
 	tools := append(builtins(), subagentTool())
 	if c.j.Mode != "read-only" {
@@ -455,11 +441,6 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 		}
 	}
 
-	user := conversation.Message{Role: "user", Text: originalText, Images: images}
-	modelText := joinHookNotes(text, joinHookNotes(c.hookState.nextContext, hookNote("UserPromptSubmit", "", submit.Context)))
-	if modelText != originalText {
-		user.ModelText = &modelText
-	}
 	if err := c.add(user); err != nil {
 		return err
 	}
@@ -467,7 +448,7 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 	continuations := 0
 	silentSteps := 0
 	nudged := false
-	for step := 0; step < 40; step++ {
+	for step := 0; step < 40; {
 		if err := c.collectMonitorReports(); err != nil {
 			return err
 		}
@@ -475,6 +456,10 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 			return err
 		}
 		if _, err := c.collectReports(ctx); err != nil {
+			return err
+		}
+		ctx, err = c.applySteering(ctx, queue, &skillInputs, &skillText)
+		if err != nil {
 			return err
 		}
 		if !known["read_tool_result"] && c.allowsWorkerTool("read_tool_result") && c.j.needsRecall() {
@@ -488,21 +473,46 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 		system = joinHookNotes(system, c.hookState.startContext)
 		c.observeHook(ctx, "PreModelRequest", map[string]any{"provider": c.j.Provider, "model": c.j.Model, "message_count": len(c.j.modelHistory())})
 		c.emit(Event{Kind: "phase", Text: "Waiting for model"})
-		reply, err := c.complete(ctx, conversation.Request{Provider: c.j.Provider, Model: c.j.Model, Effort: c.j.Effort, System: system, Tools: tools, Messages: c.j.modelHistory()}, func(delta string) {
+		requestCtx, endRequest := queue.interruptible(ctx)
+		if requestCtx.Err() != nil {
+			endRequest()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			continue
+		}
+		step++
+		reply, err := c.complete(requestCtx, conversation.Request{Provider: c.j.Provider, Model: c.j.Model, Effort: c.j.Effort, System: system, Tools: tools, Messages: c.j.modelHistory()}, func(delta string) {
 			streamed.WriteString(delta)
 			if !holdOutput {
 				c.emit(Event{Kind: "text", MessageID: msgID, Text: delta})
 			}
 		})
+		steered := endRequest()
 		outcome := "completed"
 		if err != nil {
 			outcome = "failed"
+			if steered && ctx.Err() == nil {
+				outcome = "steered"
+			}
 		}
 		c.observeHook(ctx, "PostModelRequest", map[string]any{"provider": c.j.Provider, "model": reply.Model, "success": err == nil, "outcome": outcome, "input_tokens": nil, "output_tokens": nil})
 		if err != nil {
+			if outcome == "steered" {
+				if streamed.Len() > 0 && !holdOutput {
+					if err := c.add(conversation.Message{Role: "assistant", Text: streamed.String()}); err != nil {
+						return err
+					}
+				}
+				nudged, silentSteps = false, 0
+				continue
+			}
 			if ctx.Err() == nil {
 				c.observeHook(ctx, "StopFailure", map[string]any{"error": err.Error(), "status": nil})
 			}
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if reply.Text == "" {
@@ -520,6 +530,9 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 			}
 		}
 		if strings.TrimSpace(reply.Text) == "" && len(reply.Calls) == 0 {
+			if _, pending := queue.peek(); pending {
+				continue
+			}
 			if nudged {
 				return errors.New("provider returned two empty replies")
 			}
@@ -540,7 +553,12 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 			silentSteps = 0
 		}
 		if holdOutput && len(reply.Calls) == 0 {
-			if err := c.waitChildren(ctx, ""); err != nil {
+			waitCtx, endWait := queue.interruptible(ctx)
+			err := c.waitChildren(waitCtx, "")
+			if endWait() && ctx.Err() == nil {
+				continue
+			}
+			if err != nil {
 				return err
 			}
 			delivered, err := c.collectReports(ctx)
@@ -558,6 +576,9 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 			c.emit(Event{Kind: "text", Text: reply.Text, MessageID: msgID})
 		}
 		if len(reply.Calls) == 0 {
+			if _, pending := queue.peek(); pending {
+				continue
+			}
 			if note := c.stopContinuation(ctx, continuations, reply.Text); note != "" {
 				continuations++
 				if err := c.add(conversation.Message{Role: "user", Recovery: true, Text: note}); err != nil {
@@ -565,8 +586,11 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 				}
 				continue
 			}
+			if !queue.closeIfIdle() {
+				continue
+			}
 			if c.j.Title == "New chat" {
-				c.j.Title = clampText(strings.Join(strings.Fields(originalText), " "), 54)
+				c.j.Title = clampText(strings.Join(strings.Fields(text), " "), 54)
 				if c.j.Title == "" {
 					c.j.Title = "Image chat"
 				}
@@ -582,7 +606,7 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 			var output toolOutput
 			var toolErr error
 			if stopReason == "" {
-				output, toolErr = c.performTool(ctx, call, known, tools)
+				output, toolErr = c.performToolWithSteering(ctx, call, known, tools, queue)
 				stopReason = output.stop
 			} else {
 				toolErr = fmt.Errorf("hook stopped the turn: %s", stopReason)
@@ -591,6 +615,9 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 			status := "finished"
 			if toolErr != nil {
 				status = "failed"
+				if errors.Is(toolErr, errSteered) {
+					status = "cancelled"
+				}
 				result = strings.TrimSpace(result + "\n" + toolErr.Error())
 			}
 			saved := ""
@@ -664,7 +691,7 @@ func (c *Client) Stats() string {
 	}
 	var turns, calls, pics int
 	for _, m := range c.j.Messages {
-		if m.Role == "user" && !m.Recovery {
+		if m.StartsTurn() {
 			turns++
 		}
 		calls += len(m.Calls)

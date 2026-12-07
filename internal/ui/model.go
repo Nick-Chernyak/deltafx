@@ -48,6 +48,7 @@ type Actions struct {
 	CloseTab        func(workspaceID, chatID string) (State, error)
 	Select          func(workspaceID, chatID string) error
 	Send            func(chatID, text string, pics []images.Image) error
+	Steer           func(chatID, text string, pics []images.Image) error
 	Cancel          func(chatID string) error
 	Answer          func(chatID, requestID, optionID string) error
 	Activate        func(chatID string) error
@@ -85,7 +86,9 @@ type thread struct {
 	commandIndex  int
 	draft         editor
 	pics          []images.Image
+	promptActive  bool
 	sent          *savedDraft
+	steering      []savedDraft
 	waiting       []savedDraft
 	entries       []entry
 	pending       []Event
@@ -102,16 +105,32 @@ func (t *thread) hasDraft() bool {
 	return len(t.draft.text) > 0 || len(t.pics) > 0
 }
 
-// Keep a newly typed draft in place when an earlier submission fails.
+// Keep a newly typed draft in place when an earlier submission is returned.
+func (t *thread) restoreDraft(d savedDraft) bool {
+	if t.hasDraft() || t.reading > 0 {
+		t.waiting = append(t.waiting, d)
+		return false
+	}
+	t.draft, t.pics = d.editor, d.pics
+	return true
+}
+
+func (t *thread) popSteering() (savedDraft, bool) {
+	if len(t.steering) == 0 {
+		return savedDraft{}, false
+	}
+	d := t.steering[0]
+	t.steering[0] = savedDraft{}
+	t.steering = t.steering[1:]
+	return d, true
+}
+
 func (t *thread) finish(status string) {
 	sent := t.sent
 	t.sent = nil
 	if status == "failed" && sent != nil {
-		if !t.hasDraft() && t.reading == 0 {
-			t.draft, t.pics = sent.editor, sent.pics
+		if t.restoreDraft(*sent) {
 			t.status = "Draft restored. Enter to retry."
-		} else {
-			t.waiting = append(t.waiting, *sent)
 		}
 		return
 	}
@@ -504,11 +523,30 @@ func (m *Model) record(ev Event) {
 		}
 	case "done":
 		t.question = nil
-		t.busy, t.pending, t.option = false, nil, 0
+		t.busy, t.promptActive, t.pending, t.option = false, false, nil, 0
 		if t.status == "Stopping turn…" {
 			t.status = ""
 		}
 		t.finish(ev.Status)
+	case "steer-applied":
+		// Only the journalled event enters history, at its actual position
+		// between assistant steps. Replay emits the same text as a user row.
+		if ev.MessageID != "" {
+			for i := len(t.entries) - 1; i >= 0; i-- {
+				if e := &t.entries[i]; e.Role == "user" && e.id == ev.MessageID {
+					return
+				}
+			}
+		}
+		t.popSteering()
+		// The engine saved this follow-up, and thus also the original user
+		// message. A later provider error must not offer that old prompt again.
+		t.sent = nil
+		appendEntry(entry{Message: Message{"user", ev.Text}, id: ev.MessageID})
+	case "steer-returned":
+		if d, ok := t.popSteering(); ok && t.restoreDraft(d) {
+			t.status = "Unsent follow-up restored. Enter to send."
+		}
 	case "error":
 		appendEntry(entry{Message: Message{"error", ev.Text}})
 	case "review":
@@ -958,11 +996,28 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 	case "ctrl+end":
 		t.scroll = 0
 	case "enter":
-		if t.busy || t.reading > 0 || (strings.TrimSpace(string(t.draft.text)) == "" && len(t.pics) == 0) || m.act.Send == nil {
+		if t.reading > 0 || (strings.TrimSpace(string(t.draft.text)) == "" && len(t.pics) == 0) {
 			return nil
 		}
 		if t.openState != "" {
 			t.status = "F5 to reopen this chat, /fork for an independent copy. Draft kept."
+			return nil
+		}
+		if t.busy {
+			if !t.promptActive || m.act.Steer == nil {
+				t.status = "Wait for this operation to finish, then press Enter. Draft kept."
+				return nil
+			}
+			if err := m.act.Steer(c.ID, string(t.draft.text), t.pics); err != nil {
+				t.status = err.Error()
+				return nil
+			}
+			t.steering = append(t.steering, savedDraft{t.draft, t.pics})
+			t.draft, t.pics = editor{}, nil
+			t.status, m.status = "", ""
+			return nil
+		}
+		if m.act.Send == nil {
 			return nil
 		}
 		if err := m.act.Send(c.ID, string(t.draft.text), t.pics); err != nil {
@@ -982,7 +1037,7 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		t.draft = editor{}
 		t.pics = nil
 		t.startActivity()
-		t.busy = true
+		t.busy, t.promptActive = true, true
 		t.scroll = 0
 		t.status = ""
 		m.status = ""

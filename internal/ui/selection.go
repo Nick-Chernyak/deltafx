@@ -85,7 +85,7 @@ func newSelection(id string, t *thread, width int) *selection {
 			case "user", "error":
 				prefix = 4
 			case "tool", "thought":
-				prefix = 3
+				prefix = 4
 				if strings.HasPrefix(ansi.Strip(row), "     │ ") {
 					prefix = 7
 				}

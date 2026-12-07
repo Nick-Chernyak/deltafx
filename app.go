@@ -16,10 +16,11 @@ import (
 )
 
 type chatProcess struct {
-	client  *engine.Client
-	loading bool
-	working bool
-	cancel  context.CancelFunc
+	client   *engine.Client
+	loading  bool
+	working  bool
+	cancel   context.CancelFunc
+	steering *engine.SteeringQueue
 }
 
 type app struct {
@@ -67,7 +68,7 @@ func (a *app) actions() ui.Actions {
 			return screenState(s), err
 		},
 		NewChat: func(w, p string) (ui.State, error) { s, err := a.store.NewChat(w, p); return screenState(s), err },
-		Select:  a.store.Select, Activate: a.activate, Send: a.send, Cancel: a.cancelTurn, Answer: a.answer, CloseTab: a.closeTab,
+		Select:  a.store.Select, Activate: a.activate, Send: a.send, Steer: a.steer, Cancel: a.cancelTurn, Answer: a.answer, CloseTab: a.closeTab,
 		Direct: a.direct, Configure: a.configure, CachedSettings: a.cachedSettings, InspectSettings: a.inspectSettings, MCPCommand: a.mcpCommand,
 		MCPChanged: func(id string, global bool) {
 			if global {
@@ -229,14 +230,12 @@ func (a *app) send(id, text string, pics []images.Image) error {
 		return errors.New("this chat is busy; your draft is still here")
 	}
 	turnCtx, cancel := context.WithCancel(a.ctx)
-	p.working, p.cancel = true, cancel
+	queue := &engine.SteeringQueue{}
+	p.working, p.cancel, p.steering = true, cancel, queue
 	client := p.client
 	a.wg.Add(1)
 	a.mu.Unlock()
-	attachments := make([]engine.Image, 0, len(pics))
-	for _, pic := range pics {
-		attachments = append(attachments, engine.Image{Data: pic.Data, MIME: pic.MIME})
-	}
+	attachments := engineImages(pics)
 	go func() {
 		defer a.wg.Done()
 		defer cancel()
@@ -251,7 +250,12 @@ func (a *app) send(id, text string, pics []images.Image) error {
 			turnErr = turnCtx.Err()
 		}
 		if turnErr == nil {
-			turnErr = client.Prompt(turnCtx, text, attachments)
+			turnErr = client.PromptWithSteering(turnCtx, text, attachments, queue)
+		}
+		// Once the engine exits no pending update can be consumed. Return each
+		// unsent draft before signalling done, even if opening the chat failed.
+		for _, update := range queue.CloseAndDrain() {
+			a.emit(ui.Event{ChatID: id, Kind: "steer-returned", Text: update.Text})
 		}
 		if turnErr == nil && c.Title == "New chat" {
 			title := chatTitle(text, len(pics))
@@ -261,14 +265,18 @@ func (a *app) send(id, text string, pics []images.Image) error {
 				a.emit(ui.Event{ChatID: id, Kind: "title", Text: title})
 			}
 		}
-		// A rejected or interrupted prompt may leave the provider offline. A new
-		// connection will replay durable history the next time this tab is used.
+		// Reopening settles any tool batch interrupted before its last result.
+		// Complete that recovery before showing ready so the next Enter sends.
 		if turnErr != nil && client != nil {
 			client.Close()
+			client = nil
+			if turnCtx.Err() != nil && a.ctx.Err() == nil && c.Session != "" {
+				client = a.reopenCancelled(w, &c)
+			}
 		}
 		a.mu.Lock()
-		p.working, p.cancel = false, nil
-		if turnErr != nil {
+		p.client, p.working, p.cancel, p.steering = client, false, nil, nil
+		if client == nil {
 			delete(a.chats, id)
 		}
 		a.mu.Unlock()
@@ -295,6 +303,44 @@ func (a *app) send(id, text string, pics []images.Image) error {
 	return nil
 }
 
+func (a *app) reopenCancelled(w catalog.Workspace, chat *catalog.Chat) *engine.Client {
+	a.emit(ui.Event{ChatID: chat.ID, Kind: "reset"})
+	client, err := a.open(w, chat)
+	switch {
+	case err == nil:
+		a.emit(ui.Event{ChatID: chat.ID, Kind: "ready"})
+	case errors.Is(err, engine.ErrSessionInUse):
+		if err = engine.ViewSnapshot(chat.Session, w.Path, chat.Provider, a.chatEmitter(chat.ID)); err == nil {
+			a.emit(ui.Event{ChatID: chat.ID, Kind: "viewing"})
+		}
+	}
+	if err != nil {
+		a.emit(ui.Event{ChatID: chat.ID, Kind: "open-error", Text: err.Error()})
+	}
+	return client
+}
+
+func engineImages(pics []images.Image) []engine.Image {
+	attachments := make([]engine.Image, 0, len(pics))
+	for _, pic := range pics {
+		attachments = append(attachments, engine.Image{Data: pic.Data, MIME: pic.MIME})
+	}
+	return attachments
+}
+
+func (a *app) steer(id, text string, pics []images.Image) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.ctx.Err(); err != nil {
+		return err
+	}
+	p := a.chats[id]
+	if p == nil || p.steering == nil {
+		return errors.New("no active turn to update; your draft is still here")
+	}
+	return p.steering.Enqueue(text, engineImages(pics))
+}
+
 func chatTitle(text string, count int) string {
 	s := []rune(strings.Join(strings.Fields(text), " "))
 	if len(s) == 0 {
@@ -313,6 +359,7 @@ func (a *app) cancelTurn(id string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if p := a.chats[id]; p != nil && p.cancel != nil {
+		p.steering = nil
 		p.cancel()
 		return nil
 	}

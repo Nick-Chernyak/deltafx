@@ -23,20 +23,24 @@ func (j *journal) savedCheckpoint() checkpoint {
 	if cp == nil || cp.Through < 1 || cp.Through > len(j.Messages) || strings.TrimSpace(cp.Notes) == "" {
 		return checkpoint{}
 	}
-	if cp.Through < len(j.Messages) && (j.Messages[cp.Through].Role != "user" || j.Messages[cp.Through].Recovery) {
+	if cp.Through < len(j.Messages) && !j.Messages[cp.Through].StartsTurn() {
 		return checkpoint{}
 	}
 	return *cp
 }
 
-func hookHistory(history []conversation.Message) []conversation.Message {
+func modelFacingHistory(history []conversation.Message) []conversation.Message {
 	for i, m := range history {
-		if m.ModelText != nil {
+		if m.ModelText != nil || m.Steering {
 			result := append([]conversation.Message(nil), history...)
 			for k := i; k < len(result); k++ {
 				if result[k].ModelText != nil {
 					result[k].Text = *result[k].ModelText
 					result[k].ModelText = nil
+				}
+				if result[k].Steering {
+					// FX's execution_memory.steeringMessage. Keep the saved and displayed text verbatim.
+					result[k].Text = "<user_steering>\nApply this live user update to the current task. Continue working unless the user asks you to stop, the task is complete, or a genuine blocker prevents progress.\n\n" + result[k].Text + "\n</user_steering>"
 				}
 			}
 			return result
@@ -48,11 +52,11 @@ func hookHistory(history []conversation.Message) []conversation.Message {
 func (j *journal) modelHistory() []conversation.Message {
 	cp := j.savedCheckpoint()
 	if cp.Through == 0 {
-		return hookHistory(j.Messages)
+		return modelFacingHistory(j.Messages)
 	}
 	messages := make([]conversation.Message, 1, 1+len(j.Messages)-cp.Through)
 	messages[0] = conversation.Message{Role: "user", Text: "Historical context summarized from earlier turns by Δf. Use read_tool_result with search to find the original records.\n" + cp.Notes}
-	return append(messages, hookHistory(j.Messages[cp.Through:])...)
+	return append(messages, modelFacingHistory(j.Messages[cp.Through:])...)
 }
 
 // Keep up to four recent turns, as in FX. Cut only immediately before a user
@@ -66,12 +70,13 @@ func retainedStart(messages []conversation.Message) int {
 		for _, call := range m.Calls {
 			size += len(call.Arguments)
 		}
-		if m.Role != "user" || m.Recovery {
+		if !m.StartsTurn() {
 			continue
 		}
 		if turns == 4 || size > recentBudget {
 			// A user message awaiting an answer always stays in context.
-			if i == len(messages)-1 {
+			last := messages[len(messages)-1]
+			if turns == 0 && last.Role == "user" && !last.Recovery {
 				cut = i
 			}
 			break
@@ -222,7 +227,7 @@ func (c *Client) compactContext(ctx context.Context, focus, trigger string) (str
 	c.j = next
 	removed := 0
 	for _, m := range c.j.Messages[prev.Through:cut] {
-		if m.Role == "user" && !m.Recovery {
+		if m.StartsTurn() {
 			removed++
 		}
 	}

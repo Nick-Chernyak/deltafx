@@ -2,16 +2,41 @@ package ui
 
 import (
 	"fmt"
+	"strings"
+
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
-	"strings"
 )
 
 const pasteButton = "F4 Paste"
 const toolsButton = "F7 Tool calls"
 
-func composerActions() string {
-	return "   " + mint.Render(pasteButton) + "   " + iris.Render(toolsButton)
+// Chat actions share the last row with the current keyboard hint. Return the
+// actual button offset so a resized or replaced hint never leaves a hidden hit target.
+func (m *Model) chatShortcuts(t *thread, width int) (string, int) {
+	const actions = "  " + pasteButton + "   " + toolsButton
+	hint := "F3 sidebar   / commands   F1 keys"
+	switch {
+	case t == nil || t.question != nil || len(t.pending) > 0:
+		return "", -1
+	case t.scroll > 0:
+		hint = "PgUp/PgDn scroll   Ctrl+End latest"
+	case t.busy:
+		hint = "Esc stop"
+		if t.promptActive && m.act.Steer != nil {
+			hint = "Enter steer   Esc stop"
+		}
+	}
+	if len(actions)+3+len(hint) > width {
+		if t.busy || t.scroll > 0 {
+			return "  " + hint, -1
+		}
+		hint = "F1 keys"
+	}
+	if len(actions)+3+len(hint) > width {
+		return actions, 2
+	}
+	return padBetween(actions, hint+"  ", width), 2
 }
 func (m *Model) composerClick(v tea.MouseMsg) (bool, tea.Cmd) {
 	if v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress {
@@ -22,25 +47,20 @@ func (m *Model) composerClick(v tea.MouseMsg) (bool, tea.Cmd) {
 		return false, nil
 	}
 	t := m.threads[c.ID]
-	if t == nil || t.question != nil || len(t.pending) > 0 {
+	if m.nav.focus || m.selection != nil || v.Y != m.height-1 {
 		return false, nil
 	}
 	x := v.X
 	if rail := m.railWidth(); rail > 0 {
 		x -= rail + 1
 	}
-	if x < 0 || v.Y < 3 {
+	if x < 0 || x >= m.chatWidth() {
 		return false, nil
 	}
-	pane := *m
-	pane.width = m.chatWidth()
-	footer := pane.composer(c, t)
-	height := max(0, m.height-4-len(footer))
-	y := 3 + len(history(t, pane.width, height)) + len(footer) - 1
-	if v.Y != y || y >= m.height-1 {
+	_, start := m.chatShortcuts(t, m.chatWidth())
+	if start < 0 {
 		return false, nil
 	}
-	start := 3
 	end := start + len(pasteButton)
 	if x >= start && x < end {
 		m.selection = nil

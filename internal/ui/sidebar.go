@@ -27,7 +27,7 @@ func (m *Model) railWidth() int {
 		}
 		return 0
 	}
-	return min(31, max(21, m.width/4))
+	return min(28, max(21, m.width/4))
 }
 
 func (m *Model) chatWidth() int {
@@ -153,13 +153,13 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 }
 
 var (
-	navBackground = lipgloss.AdaptiveColor{Light: "#F1F4F4", Dark: "#171C24"}
+	navBackground = lipgloss.AdaptiveColor{Light: "#F2F5F4", Dark: "#181E21"}
 	navSurface    = lipgloss.NewStyle().Background(navBackground)
 	navMuted      = navSurface.Foreground(lipgloss.AdaptiveColor{Light: "#59666F", Dark: "#9AA9B3"})
-	navBrand      = navSurface.Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#1B604E", Dark: "#B6F3CE"})
+	navBrand      = navSurface.Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#246054", Dark: "#A6D3C7"})
 	navGroup      = navSurface.Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#333F46", Dark: "#CFD9DB"})
-	navActive     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#174C40", Dark: "#BAEFD8"}).Background(lipgloss.AdaptiveColor{Light: "#D3E7DF", Dark: "#273D37"})
-	navCursor     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#4A365F", Dark: "#EEE0FC"}).Background(lipgloss.AdaptiveColor{Light: "#E5DCF1", Dark: "#3B3248"})
+	navActive     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#214C43", Dark: "#CFDFDA"}).Background(lipgloss.AdaptiveColor{Light: "#DDEBE5", Dark: "#293834"})
+	navCursor     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#123D34", Dark: "#D7F2E9"}).Background(lipgloss.AdaptiveColor{Light: "#C9DFD6", Dark: "#344D46"})
 )
 
 func fill(s string, width int) string {
@@ -172,9 +172,10 @@ func (m *Model) sidebarRows(width int) []string {
 	for i := range rows {
 		rows[i] = navSurface.Render(strings.Repeat(" ", width))
 	}
-	rows[0] = navBrand.Render(fill(padBetween("  Δf", "=^.^=  ", width), width))
-	rows[1] = rule.Background(navSurface.GetBackground()).Render(strings.Repeat("─", width))
-	rows[2] = navMuted.Render(fill(padBetween("  WORKSPACES", "+  ", width), width))
+	divider := rule.Background(navSurface.GetBackground()).Render(strings.Repeat("─", width))
+	rows[0] = navBrand.Render(fill("  Δf", width-7)) + navMuted.Render("=^.^=  ")
+	rows[1] = navMuted.Render(fill(padBetween("  WORKSPACES", "+  ", width), width))
+	rows[2] = divider
 	items := m.navItems()
 	capacity := m.navCapacity()
 	offset := min(m.nav.offset, max(0, len(items)-capacity))
@@ -199,11 +200,11 @@ func (m *Model) sidebarRows(width int) []string {
 			}
 			if active {
 				style = navActive
-				name = " ┃ " + name
+				name = "  ┃  " + name
 			} else {
-				name = "   · " + name
+				name = "     " + name
 			}
-			if t := m.threads[c.ID]; t != nil {
+			if t := m.threads[c.ID]; t != nil && (!active || m.nav.focus) {
 				switch {
 				case len(t.pending) > 0 || t.question != nil:
 					tag = " ! "
@@ -221,8 +222,8 @@ func (m *Model) sidebarRows(width int) []string {
 		left := fill(name, max(0, width-ansi.StringWidth(tag)))
 		rows[sidebarFirstRow+i-offset] = style.Render(left + tag)
 	}
-	rows[m.height-3] = rule.Background(navSurface.GetBackground()).Render(strings.Repeat("─", width))
-	rows[m.height-2] = navGroup.Render(fill(padBetween("  + New chat", "Ctrl+T  ", width), width))
+	rows[m.height-3] = divider
+	rows[m.height-2] = navMuted.Render(fill(padBetween("  New chat", "Ctrl+T  ", width), width))
 	rows[m.height-1] = navMuted.Render(fill(padBetween("  History", "Ctrl+Y  ", width), width))
 	return rows
 }
@@ -248,7 +249,7 @@ func (m *Model) navMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 		return true, nil
 	}
 	switch v.Y {
-	case 2:
+	case 1:
 		if v.X >= width-4 {
 			m.nav.focus = false
 			m.begin("workspace")

@@ -190,7 +190,7 @@ search:
 				}
 			}
 		}
-		if m.Role == "user" && !m.Recovery {
+		if m.StartsTurn() {
 			break
 		}
 	}
@@ -201,7 +201,7 @@ search:
 	size, omitted := 0, 0
 	for i := end - 1; i >= 0; i-- {
 		m := history[i]
-		if m.Role == "user" && !m.Recovery {
+		if m.StartsTurn() {
 			break
 		}
 		if m.Role != "tool" || m.Name == "" || m.CallID == "" || m.Text == "" || m.Name == "ask_user_question" || m.Outcome == "cancelled" || m.Outcome == "denied" || m.Outcome == "review_denied" || m.Outcome == "review_unavailable" || m.Outcome == "review_incomplete" || reviewFeedback(m.Review) {

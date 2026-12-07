@@ -29,6 +29,13 @@ type toolboxRequest struct {
 // Resolve a toolbox call before checking permissions so that dispatch, approval
 // labels, read-only mode and file undo all see the same effective operation.
 func (c *Client) performTool(ctx context.Context, outer conversation.Call, known map[string]bool, tools []conversation.Tool) (output toolOutput, runErr error) {
+	return c.performToolWithSteering(ctx, outer, known, tools, nil)
+}
+
+func (c *Client) performToolWithSteering(ctx context.Context, outer conversation.Call, known map[string]bool, tools []conversation.Tool, queue *SteeringQueue) (output toolOutput, runErr error) {
+	if _, pending := queue.peek(); pending {
+		return toolOutput{}, errSteered
+	}
 	call := outer
 	var inspect *toolboxRequest
 	if !c.allowsWorkerTool(call.Name) {
@@ -125,7 +132,12 @@ func (c *Client) performTool(ctx context.Context, outer conversation.Call, known
 		admission := callAdmission{outside: outside, schema: c.lookupTool(tools, call.Name), rewritten: pre.Input}
 		initialMode := c.workerAccess()
 		defer func() { output.review = admission.review }()
-		if err := c.approveTool(ctx, call, pre.Decision, mandatory, &admission); err != nil {
+		reviewCtx, endReview := queue.interruptible(ctx)
+		err := c.approveTool(reviewCtx, call, pre.Decision, mandatory, &admission)
+		if endReview() && ctx.Err() == nil {
+			return toolOutput{}, errSteered
+		}
+		if err != nil {
 			return toolOutput{}, err
 		}
 		if initialMode == "auto" && c.workerAccess() != "auto" {
@@ -137,6 +149,9 @@ func (c *Client) performTool(ctx context.Context, outer conversation.Call, known
 	}
 	if ctx.Err() != nil {
 		return toolOutput{}, ctx.Err()
+	}
+	if _, pending := queue.peek(); pending {
+		return toolOutput{}, errSteered
 	}
 	if needsReview(call.Name) && c.workerAccess() == "read-only" {
 		return toolOutput{}, errors.New("worker permission changed to read-only")

@@ -29,6 +29,7 @@ type Message struct {
 	ModelText   *string     `json:"modelText,omitempty"`
 	SavedOutput string      `json:"savedOutput,omitempty"`
 	Recovery    bool        `json:"recovery,omitempty"`
+	Steering    bool        `json:"steering,omitempty"`
 	Outcome     string      `json:"outcome,omitempty"`
 	Role        string      `json:"role"`
 	Text        string      `json:"text,omitempty"`
@@ -37,6 +38,11 @@ type Message struct {
 	CallID      string      `json:"callId,omitempty"`
 	Name        string      `json:"name,omitempty"`
 }
+
+func (m Message) StartsTurn() bool {
+	return m.Role == "user" && !m.Recovery && !m.Steering
+}
+
 type Request struct {
 	Provider, Model, Effort, System string
 	Messages                        []Message

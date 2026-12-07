@@ -37,6 +37,43 @@ func TestComposerFollowsTranscriptAndCompactToolExpands(t *testing.T) {
 	}
 }
 
+func TestSidebarRuleAndActionBarAlignAcrossWidths(t *testing.T) {
+	m := testUI(Actions{})
+	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "read", Text: "read_file · file.go", Status: "finished"})
+	for _, w := range []int{24, 42, 68, 96, 124} {
+		m.Update(tea.WindowSizeMsg{Width: w, Height: 16})
+		rows := strings.Split(ansi.Strip(m.View()), "\n")
+		if len(rows) != 16 || !strings.Contains(rows[3], "✓ read_file · file.go") {
+			t.Fatalf("width %d: call must remain visible, %q", w, rows)
+		}
+		for _, row := range rows {
+			if ansi.StringWidth(row) > w {
+				t.Fatalf("width %d: overflow in %q", w, row)
+			}
+		}
+		if rail := m.railWidth(); rail > 0 {
+			if ansi.Cut(rows[2], rail-1, rail+2) != "─┼─" || !strings.Contains(rows[1], "WORKSPACES") {
+				t.Fatalf("width %d: header rules failed to meet: %q", w, rows[:3])
+			}
+		}
+		if w >= 42 {
+			if strings.Count(strings.Join(rows, "\n"), toolsButton) != 1 || !strings.Contains(rows[len(rows)-1], toolsButton) {
+				t.Fatalf("width %d: duplicate or missing tool inspector shortcut", w)
+			}
+			before, _, _ := strings.Cut(rows[len(rows)-1], toolsButton)
+			m.mouse(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, X: ansi.StringWidth(before) + 1, Y: len(rows) - 1})
+			if m.dialog.kind != "tool-log" {
+				t.Fatalf("width %d: inspector shortcut did not respond", w)
+			}
+			m.key(tea.KeyMsg{Type: tea.KeyEsc})
+		}
+	}
+	m.mouse(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, X: m.railWidth() - 3, Y: 1})
+	if m.dialog.kind != "workspace" {
+		t.Fatal("workspace add target did not move with its label")
+	}
+}
+
 func TestReadingEarlierRowsWhileStreamGrows(t *testing.T) {
 	m := testUI(Actions{})
 	m.Update(tea.WindowSizeMsg{Width: 52, Height: 16})

@@ -17,7 +17,7 @@ import (
 	"deltafx/internal/ui"
 )
 
-const versionBanner = "Δf 0.4 · Go harness · Windows"
+const versionBanner = "Δf 0.5 · Go harness · Windows"
 
 func main() {
 	if err := run(); err != nil {

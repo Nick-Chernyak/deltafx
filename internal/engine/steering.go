@@ -1,0 +1,198 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+
+	"deltafx/internal/conversation"
+	"deltafx/internal/skills"
+)
+
+type Followup struct {
+	Text   string
+	Images []Image
+}
+
+var errSteered = errors.New("skipped before execution because the user sent a follow-up; reassess using their latest message")
+
+// SteeringQueue belongs to a single turn. Its zero value accepts messages,
+// including while the caller is still opening the client.
+type SteeringQueue struct {
+	mu        sync.Mutex
+	pending   []Followup
+	closed    bool
+	interrupt context.CancelCauseFunc
+}
+
+func (q *SteeringQueue) Enqueue(text string, imgs []Image) error {
+	if strings.TrimSpace(text) == "" && len(imgs) == 0 {
+		return errors.New("empty message")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return errors.New("this turn has ended")
+	}
+	q.pending = append(q.pending, Followup{Text: text, Images: slices.Clone(imgs)})
+	if q.interrupt != nil {
+		q.interrupt(errSteered)
+	}
+	return nil
+}
+
+// CloseAndDrain returns the accepted messages that did not reach the journal.
+// Call after PromptWithSteering returns, or after opening the client fails.
+func (q *SteeringQueue) CloseAndDrain() []Followup {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.closed = true
+	out := q.pending
+	q.pending = nil
+	return out
+}
+
+func (q *SteeringQueue) peek() (Followup, bool) {
+	if q == nil {
+		return Followup{}, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.pending) == 0 {
+		return Followup{}, false
+	}
+	return q.pending[0], true
+}
+
+func (q *SteeringQueue) applied() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.pending[0] = Followup{}
+	q.pending = q.pending[1:]
+}
+
+// An enqueue either wins this check and continues the turn, or loses and
+// remains in the caller's composer. Neither outcome silently drops a message.
+func (q *SteeringQueue) closeIfIdle() bool {
+	if q == nil {
+		return true
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.pending) != 0 {
+		return false
+	}
+	q.closed = true
+	return true
+}
+
+func (q *SteeringQueue) close() {
+	if q != nil {
+		q.mu.Lock()
+		q.closed = true
+		q.mu.Unlock()
+	}
+}
+
+// Only waiting for a model, permission, or worker report is interruptible.
+// Running tools and already dispatched workers retain the original turn context.
+func (q *SteeringQueue) interruptible(parent context.Context) (context.Context, func() bool) {
+	if q == nil {
+		return parent, func() bool { return false }
+	}
+	ctx, cancel := context.WithCancelCause(parent)
+	q.mu.Lock()
+	q.interrupt = cancel
+	if len(q.pending) != 0 {
+		cancel(errSteered)
+	}
+	q.mu.Unlock()
+	return ctx, func() bool {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		q.interrupt = nil
+		steered := errors.Is(context.Cause(ctx), errSteered)
+		cancel(nil)
+		return steered
+	}
+}
+
+func (c *Client) submittedPrompt(ctx context.Context, f Followup) (conversation.Message, string, error) {
+	submit, err := c.dispatchHook(ctx, "UserPromptSubmit", map[string]any{"prompt": f.Text})
+	if err == nil {
+		err = submit.Blocked()
+	}
+	if err != nil {
+		return conversation.Message{}, "", err
+	}
+	text := f.Text
+	if submit.Prompt != nil {
+		text = *submit.Prompt
+	}
+	m := conversation.Message{Role: "user", Text: f.Text, Images: f.Images}
+	modelText := joinHookNotes(text, joinHookNotes(c.hookState.nextContext, hookNote("UserPromptSubmit", "", submit.Context)))
+	if modelText != m.Text {
+		m.ModelText = &modelText
+	}
+	return m, text, nil
+}
+
+func (c *Client) promptSkills(text string) (string, error) {
+	if !c.allowsWorkerTool("skill") {
+		return "", nil
+	}
+	catalog, err := skills.ForWorkspace(c.j.Workspace)
+	if err != nil {
+		return "", err
+	}
+	body, notices, err := catalog.PromptContext(text)
+	for _, n := range notices {
+		c.emit(Event{Kind: "notice", Text: n})
+	}
+	return body, err
+}
+
+func (c *Client) applySteering(ctx context.Context, queue *SteeringQueue, skillInputs, skillText *string) (context.Context, error) {
+	for {
+		f, ok := queue.peek()
+		if !ok {
+			return ctx, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return ctx, err
+		}
+		msg, submitted, err := c.submittedPrompt(ctx, f)
+		if err != nil {
+			return ctx, err
+		}
+		inputs := *skillInputs + "\n" + submitted
+		body, err := c.promptSkills(inputs)
+		if err != nil {
+			return ctx, err
+		}
+		if err = ctx.Err(); err != nil {
+			return ctx, err
+		}
+		id := fmt.Sprint(len(c.j.Messages))
+		msg.Steering = true
+		if err = c.add(msg); err != nil {
+			return ctx, err
+		}
+		queue.applied()
+		c.hookState.nextContext = ""
+		*skillInputs, *skillText = inputs, body
+		// Workers can still be reading the old root request on another goroutine.
+		// Keep their snapshot immutable. The new view retains this turn's holds.
+		review := *c.reviewTurn(ctx)
+		review.user += "\n\nUser follow-up:\n" + f.Text
+		ctx = context.WithValue(ctx, reviewKey{}, &review)
+		shown := f.Text
+		if len(f.Images) > 0 {
+			shown += fmt.Sprintf("  [%d image(s)]", len(f.Images))
+		}
+		c.emit(Event{Kind: "steer-applied", Text: shown, MessageID: id})
+	}
+}
