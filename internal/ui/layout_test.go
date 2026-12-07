@@ -19,18 +19,18 @@ func TestDeferredToolShowsProjectRulesInCollapsedRow(t *testing.T) {
 	}
 }
 
-func TestComposerFollowsTranscriptAndCompactToolExpands(t *testing.T) {
+func TestComposerStaysAtBottomAndInspectorShowsOutput(t *testing.T) {
 	m := testUI(Actions{})
 	m.Update(tea.WindowSizeMsg{Width: 65, Height: 20})
 	rows := strings.Split(ansi.Strip(m.View()), "\n")
-	if len(rows) < 4 || !strings.Contains(rows[3], "┃ ▏") {
+	if len(rows) != 20 || !strings.Contains(rows[18], "› ▏") || !strings.Contains(rows[17], "──") {
 		t.Fatalf("first composer: %q", rows)
 	}
 	m.record(Event{ChatID: "one", Kind: "user", Text: "Look at the config"})
 	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "read", Status: "running", Text: "Read config.yml"})
 	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "read", Status: "finished", Text: "port: 8000\nmode: local"})
 	view := ansi.Strip(m.View())
-	if strings.Index(view, "Look at the config") >= strings.Index(view, "✓ Read config.yml") || strings.Index(view, "✓ Read config.yml") >= strings.Index(view, "┃ ▏") || strings.Contains(view, "mode: local") {
+	if strings.Index(view, "› Look at the config") >= strings.Index(view, "✓ Read config.yml") || strings.Index(view, "✓ Read config.yml") >= strings.Index(view, "› ▏") || strings.Contains(view, "mode: local") {
 		t.Fatal(view)
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlD})
@@ -50,10 +50,11 @@ func TestComposerFollowsTranscriptAndCompactToolExpands(t *testing.T) {
 func TestSidebarRuleAndActionBarAlignAcrossWidths(t *testing.T) {
 	m := testUI(Actions{})
 	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "read", Text: "read_file · file.go", Status: "finished"})
-	for _, w := range []int{24, 42, 68, 96, 124} {
-		m.Update(tea.WindowSizeMsg{Width: w, Height: 16})
+	for _, size := range [][2]int{{24, 16}, {42, 16}, {68, 16}, {80, 24}, {120, 30}, {180, 44}} {
+		w, h := size[0], size[1]
+		m.Update(tea.WindowSizeMsg{Width: w, Height: h})
 		rows := strings.Split(ansi.Strip(m.View()), "\n")
-		if len(rows) != 16 || !strings.Contains(rows[3], "✓ read_file · file.go") {
+		if len(rows) != h || !strings.Contains(rows[transcriptTop], "✓ read_file · file.go") || !strings.Contains(rows[0], "Auto review") {
 			t.Fatalf("width %d: call must remain visible, %q", w, rows)
 		}
 		for _, row := range rows {
@@ -62,9 +63,12 @@ func TestSidebarRuleAndActionBarAlignAcrossWidths(t *testing.T) {
 			}
 		}
 		if rail := m.railWidth(); rail > 0 {
-			if ansi.Cut(rows[2], rail-1, rail+2) != "─┼─" || !strings.Contains(rows[1], "WORKSPACES") {
-				t.Fatalf("width %d: header rules failed to meet: %q", w, rows[:3])
+			if ansi.Cut(rows[1], rail, rail+1) != "│" || strings.Contains(rows[1], "─") || !strings.Contains(rows[sidebarLabelRow], "workspaces") {
+				t.Fatalf("width %d: unexpected sidebar/header chrome: %q", w, rows[:3])
 			}
+		}
+		if !strings.Contains(strings.Join(rows[h-3:], "\n"), "ready") {
+			t.Fatalf("width %d: missing composer status", w)
 		}
 		if w >= 42 {
 			if strings.Count(strings.Join(rows, "\n"), toolsButton) != 1 || !strings.Contains(rows[len(rows)-1], toolsButton) {
@@ -78,7 +82,7 @@ func TestSidebarRuleAndActionBarAlignAcrossWidths(t *testing.T) {
 			m.key(tea.KeyMsg{Type: tea.KeyEsc})
 		}
 	}
-	m.mouse(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, X: m.railWidth() - 3, Y: 1})
+	m.mouse(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, X: m.railWidth() - 3, Y: sidebarLabelRow})
 	if m.dialog.kind != "workspace" {
 		t.Fatal("workspace add target did not move with its label")
 	}
@@ -113,6 +117,28 @@ func TestReadingEarlierRowsWhileStreamGrows(t *testing.T) {
 	if !strings.Contains(ansi.Strip(m.View()), "Latest response") {
 		t.Fatal(m.View())
 	}
+}
+
+func TestPermissionAtSmallSizeKeepsScopeChoicesAndStatusVisible(t *testing.T) {
+	m := testUI(Actions{})
+	m.Update(tea.WindowSizeMsg{Width: 32, Height: 12})
+	m.record(Event{ChatID: "one", Kind: "permission", RequestID: "scope", Text: strings.Repeat("read\n", 12) + "end of scope", Options: []Option{
+		{ID: "allow", Name: "Allow once"}, {ID: "deny", Name: "Deny"}, {ID: "allow-workspace", Name: "Always - exact in workspace"},
+	}})
+	seen := func(text ...string) {
+		t.Helper()
+		view := ansi.Strip(m.View())
+		for _, s := range text {
+			if !strings.Contains(view, s) {
+				t.Fatalf("missing %q:\n%s", s, view)
+			}
+		}
+	}
+	seen("Permission requested", "Allow once", "Deny", "Always - exact in workspace", "awaiting input")
+	for i := 0; i < 12; i++ {
+		m.key(tea.KeyMsg{Type: tea.KeyPgDown})
+	}
+	seen("end of scope", "Permission requested")
 }
 
 func TestSavedConversationPickerFiltersResumesAndDropsStaleLoads(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"deltafx/internal/engine"
 	"deltafx/internal/images"
@@ -122,5 +123,66 @@ func TestResetRequiresExplicitChoiceAndReusesProvider(t *testing.T) {
 	_ = cmd()
 	if provider != "claude" {
 		t.Fatal(provider)
+	}
+}
+
+func TestWorkspacePickerSearchInspectAndSwitch(t *testing.T) {
+	m := testUI(Actions{})
+	m.width, m.height = 40, 15
+	longPath := "C:\\work\\" + strings.Repeat("длинное-имя-", 7) + "конец"
+	m.state.Workspaces[1].Path = longPath
+	th := m.threads["one"]
+	setDraft(th, "неотправленный текст")
+	m.begin("commands")
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("workspace")})
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.configView == nil || m.configView.option.ID != "workspaces" {
+		t.Fatal("command palette did not open the workspace selector")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("КОНЕЦ")})
+	m.key(tea.KeyMsg{Type: tea.KeyF2})
+	m.key(tea.KeyMsg{Type: tea.KeyEnd})
+	if rows := strings.Join(m.optionPanel(), "\n"); !strings.Contains(rows, "конец") {
+		t.Fatal(rows)
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.dialog.kind != "config-choice" || string(m.dialog.input.text) != "КОНЕЦ" || m.workspace().ID != "A" {
+		t.Fatal("inspecting a choice changed the workspace or search")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.workspace().ID != "B" || string(th.draft.text) != "неотправленный текст" {
+		t.Fatal("workspace switch lost the original draft")
+	}
+}
+
+func TestInlineCommandsCloseBeforeStoppingAndKeepLiteralSlash(t *testing.T) {
+	m := testUI(Actions{Cancel: func(string) error {
+		t.Fatal("closing the command list cancelled the turn")
+		return nil
+	}})
+	th := m.threads["one"]
+	th.busy = true
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("/")})
+	if got := strings.Join(m.commandHints(th, 2), "\n"); !strings.Contains(got, "/help") {
+		t.Fatal(got)
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	if len(th.draft.text) != 0 || !th.busy {
+		t.Fatal("closing inline commands should return to the empty composer")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("путь /workspace/папка"), Paste: true})
+	if got := string(th.draft.text); got != "путь /workspace/папка" || m.commandHints(th, 3) != nil {
+		t.Fatal("paste intercepted:", got)
+	}
+}
+
+func TestFilterShowsActualCursorForWideNames(t *testing.T) {
+	var e editor
+	e.insert("界界界界終わり")
+	e.key(tea.KeyMsg{Type: tea.KeyLeft})
+	e.key(tea.KeyMsg{Type: tea.KeyLeft})
+	row := pickerFilter(e, 8)
+	if !strings.Contains(row, "終▏") || ansi.StringWidth(row) > 8 {
+		t.Fatal(row)
 	}
 }

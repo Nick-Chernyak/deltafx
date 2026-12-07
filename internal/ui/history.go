@@ -17,6 +17,7 @@ type historyPage struct {
 	items   []HistoryItem
 	loading bool
 	err     error
+	details string
 }
 
 type historyLoaded struct {
@@ -66,10 +67,19 @@ func (p historyPage) matches(query string) []HistoryItem {
 
 func (m *Model) historyKey(k tea.KeyMsg) tea.Cmd {
 	d := &m.dialog
+	if m.historyView.details != "" {
+		m.pickerDetailKey(k, &m.historyView.details)
+		return nil
+	}
 	items := m.historyView.matches(string(d.input.text))
 	last := max(0, len(items)-1)
 	step := max(1, m.height-10)
 	switch k.String() {
+	case "f2":
+		if len(items) > 0 {
+			it := items[min(d.pick, last)]
+			m.historyView.details = it.Title + "\n" + it.Provider + "\n" + it.ID
+		}
 	case "esc":
 		m.dialog = dialog{}
 		m.historyView = historyPage{}
@@ -95,7 +105,14 @@ func (m *Model) historyKey(k tea.KeyMsg) tea.Cmd {
 func (m *Model) historyPanel() []string {
 	d := &m.dialog
 	p := m.historyView
-	rows := []string{mint.Bold(true).Render(" Saved conversations"), "  " + low.Render("Search  ") + line(string(d.input.text)) + "▏"}
+	if p.details != "" {
+		return m.textPanel("Conversation", p.details)
+	}
+	title := " History"
+	if w := m.workspace(); w != nil {
+		title += low.Render(" · " + line(workName(w.Path)))
+	}
+	rows := []string{bold.Render(title), pickerFilter(d.input, m.width)}
 	switch {
 	case p.loading:
 		return append(rows, low.Render("  Reading history…"), low.Render(" Esc back"))
@@ -123,12 +140,10 @@ func (m *Model) historyPanel() []string {
 		if m.width >= 52 && !it.Updated.IsZero() {
 			meta += "  " + it.Updated.Local().Format("Jan 02 15:04")
 		}
-		limit := max(5, m.width-7-len(meta))
-		title := "   " + crop(label, limit)
-		if i == d.pick {
-			title = mint.Bold(true).Render(" › " + crop(label, limit))
+		if w := m.workspace(); w != nil && w.ActiveChat == it.ID {
+			meta = "current · " + meta
 		}
-		rows = append(rows, padBetween(title, low.Render(meta+"  "), m.width))
+		rows = append(rows, pickerRow(label, meta, i == d.pick, m.width))
 	}
-	return append(rows, low.Render(fmt.Sprintf(" ↑↓ choose   Enter open   Esc back   %d/%d", d.pick+1, len(matches))))
+	return append(rows, low.Render(fmt.Sprintf(uiLabel(" ↑↓ navigate · Enter open · F2 details · Esc back   %d/%d"), d.pick+1, len(matches))))
 }

@@ -127,7 +127,7 @@ func (t *pipeTable) render(width int) []string {
 			used++
 		}
 	}
-	sep := rule.Render(" │ ")
+	sep := rule.Render(uiLabel(" │ "))
 	var result []string
 	for idx, row := range t.rows {
 		cells := make([][]string, n)
@@ -162,9 +162,9 @@ func (t *pipeTable) render(width int) []string {
 		if idx == 0 {
 			parts := make([]string, n)
 			for i, w := range widths {
-				parts[i] = strings.Repeat("─", w)
+				parts[i] = strings.Repeat(uiLabel("─"), w)
 			}
-			result = append(result, rule.Render(strings.Join(parts, "─┼─")))
+			result = append(result, rule.Render(strings.Join(parts, uiLabel("─┼─"))))
 		}
 	}
 	return result
@@ -188,7 +188,7 @@ func (t *pipeTable) stacked(width int) []string {
 	}
 	for j, row := range t.rows[1:] {
 		if j > 0 {
-			result = append(result, rule.Render(strings.Repeat("─", min(width, 16))))
+			result = append(result, rule.Render(strings.Repeat(uiLabel("─"), min(width, 16))))
 		}
 		for i, h := range header {
 			value := ""

@@ -28,10 +28,10 @@ func TestLeftNavigatorMouseKeyboardAndNarrowDrawer(t *testing.T) {
 			t.Fatalf("missing navigation item %q", item)
 		}
 	}
-	if !strings.Contains(view[3], "┃ ▏") {
-		t.Fatal(view)
+	if !strings.Contains(view[sidebarFirstRow+1], "› One") || strings.TrimSpace(ansi.Cut(view[sidebarFirstRow+3], 0, width)) != "" {
+		t.Fatal("expected current chat marker and space between workspaces", view)
 	}
-	m.mouse(tea.MouseMsg{X: 5, Y: 7, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	m.mouse(tea.MouseMsg{X: 5, Y: sidebarFirstRow + 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	if c := activeChat(m.workspace()); c == nil || c.ID != "three" {
 		t.Fatal("sidebar click did not select chat")
 	}
@@ -40,7 +40,7 @@ func TestLeftNavigatorMouseKeyboardAndNarrowDrawer(t *testing.T) {
 		t.Fatal("narrow composer obscured")
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyF3})
-	if m.railWidth() != 40 || !strings.Contains(ansi.Strip(m.View()), "WORKSPACES") {
+	if m.railWidth() != 40 || !strings.Contains(ansi.Strip(m.View()), "workspaces") {
 		t.Fatal("narrow sidebar failed to open")
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyHome})
@@ -63,7 +63,7 @@ func TestSidebarScrollIsIndependentFromChat(t *testing.T) {
 	if m.nav.offset == 0 || m.threads["one"].scroll != 0 {
 		t.Fatal("wrong scroll target")
 	}
-	m.key(tea.KeyMsg{Type: tea.KeyF3})
+	m.key(tea.KeyMsg{Type: tea.KeyCtrlN})
 	m.key(tea.KeyMsg{Type: tea.KeyEnd})
 	if m.nav.offset < 10 {
 		t.Fatal("keyboard focus fell off screen")
@@ -71,6 +71,53 @@ func TestSidebarScrollIsIndependentFromChat(t *testing.T) {
 	m.key(tea.KeyMsg{Type: tea.KeyEnter})
 	if activeChat(m.workspace()).ID != "three" {
 		t.Fatal("last chat not selected")
+	}
+}
+
+func TestHiddenNavigatorCanInspectAndOpenChatWithoutLosingDraft(t *testing.T) {
+	m := testUI(Actions{})
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+	title := "Обсуждение " + strings.Repeat("ёж界", 16)
+	path := "D:\\projects\\длинное-название-рабочего-пространства"
+	m.state.Workspaces[0].Path, m.state.Workspaces[0].Chats[0].Title = path, title
+	m.threads["one"].draft.insert("черновик")
+	if shown := strings.Join(m.sidebarRows(m.railWidth()), "\n"); !strings.Contains(shown, "…") {
+		t.Fatal("long names should show truncation")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyF3})
+	if m.railWidth() != 0 || m.chatWidth() != 120 {
+		t.Fatal("F3 did not give chat the entire window")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyCtrlN})
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	if !strings.Contains(m.View(), title) || !strings.Contains(m.View(), path) {
+		t.Fatalf("full chat title and workspace path missing: %s", m.View())
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	if !m.nav.focus || m.railWidth() == 0 {
+		t.Fatal("inspection did not return to the hidden sidebar switcher")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyDown})
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if activeChat(m.workspace()).ID != "two" || m.railWidth() != 0 || string(m.threads["one"].draft.text) != "черновик" {
+		t.Fatal("temporary navigator failed to switch chat and restore layout")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyF3})
+	if m.railWidth() == 0 || m.nav.focus {
+		t.Fatal("F3 did not restore the permanent sidebar and composer focus")
+	}
+}
+
+func TestSidebarPendingInputInAnotherWorkspace(t *testing.T) {
+	m := testUI(Actions{})
+	m.threads["three"].pending = []Event{{RequestID: "req"}}
+	m.fold(1, true)
+	if got := strings.Join(m.sidebarRows(m.railWidth()), "\n"); !strings.Contains(got, "beta") || !strings.Contains(got, "!") || m.backgroundInput() != 1 {
+		t.Fatalf("collapsed workspace lost pending approval: %s", got)
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyF6})
+	if m.backgroundInput() != 0 || len(m.threads["three"].pending) != 1 {
+		t.Fatal("approval lost or counted twice after returning to chat")
 	}
 }
 
@@ -83,13 +130,13 @@ func TestSelectionRoutesClipboardAndFreezesStream(t *testing.T) {
 	mouse := func(action tea.MouseAction, col, row int) {
 		m.mouse(tea.MouseMsg{X: x + col, Y: row, Button: tea.MouseButtonLeft, Action: action})
 	}
-	mouse(tea.MouseActionPress, 9, 3)
-	mouse(tea.MouseActionMotion, 6, 4)
+	mouse(tea.MouseActionPress, 9, transcriptTop)
+	mouse(tea.MouseActionMotion, 6, transcriptTop+1)
 	m.record(Event{ChatID: "one", Kind: "text", MessageID: "a", Text: " updated"})
 	if got := ansi.Strip(m.View()); strings.Contains(got, "updated") || !strings.Contains(got, "Ctrl+C copy selection") {
 		t.Fatal(got)
 	}
-	mouse(tea.MouseActionRelease, 6, 4)
+	mouse(tea.MouseActionRelease, 6, transcriptTop+1)
 	cmd := m.key(tea.KeyMsg{Type: tea.KeyCtrlC})
 	if cmd == nil {
 		t.Fatal("no copy operation")
@@ -107,9 +154,9 @@ func TestSelectionAcrossWheelAndWideRunes(t *testing.T) {
 	m := testUI(Actions{})
 	m.Update(tea.WindowSizeMsg{Width: 46, Height: 12})
 	m.record(Event{ChatID: "one", Kind: "text", MessageID: "body", Text: "01\n02\n03\n04\n05\n06\n07\n08\n09\n10猫犬\n11"})
-	m.mouse(tea.MouseMsg{X: 4, Y: 7, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	m.mouse(tea.MouseMsg{X: 2, Y: 3, Button: tea.MouseButtonWheelUp})
-	m.mouse(tea.MouseMsg{X: 2, Y: 3, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft})
+	m.mouse(tea.MouseMsg{X: 4, Y: transcriptTop + 4, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	m.mouse(tea.MouseMsg{X: 2, Y: transcriptTop, Button: tea.MouseButtonWheelUp})
+	m.mouse(tea.MouseMsg{X: 2, Y: transcriptTop, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft})
 	s := m.selection
 	if s == nil || !strings.Contains(s.text(), "06") || strings.Contains(s.text(), "┃") {
 		t.Fatalf("bad wheel selection: %#v", s)
@@ -117,8 +164,8 @@ func TestSelectionAcrossWheelAndWideRunes(t *testing.T) {
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
 	m.record(Event{ChatID: "one", Kind: "reset"})
 	m.record(Event{ChatID: "one", Kind: "text", Text: "a猫z"})
-	m.mouse(tea.MouseMsg{X: 3, Y: 3, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	m.mouse(tea.MouseMsg{X: 4, Y: 3, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft})
+	m.mouse(tea.MouseMsg{X: 3, Y: transcriptTop, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	m.mouse(tea.MouseMsg{X: 4, Y: transcriptTop, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft})
 	if m.selection == nil || m.selection.text() != "猫" {
 		t.Fatal("wide rune selected incorrectly")
 	}

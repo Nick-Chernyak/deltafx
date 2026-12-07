@@ -64,7 +64,7 @@ type Actions struct {
 type entry struct {
 	reviewStatus, reviewText, reviewInput string
 	toolName, input                       string
-	cacheExpanded                         bool
+	groupOpen                             bool
 	Message
 	id, status string
 	cacheWidth int
@@ -82,7 +82,7 @@ type thread struct {
 	model, effort string
 	settingsRev   uint64
 	settings      []ConfigOption
-	expanded      bool
+	anchor        transcriptAnchor
 	commandIndex  int
 	draft         editor
 	pics          []images.Image
@@ -94,7 +94,9 @@ type thread struct {
 	pending       []Event
 	option        int
 	details       int
+	detailsPage   int
 	busy          bool
+	failed        bool
 	loading       bool
 	reading       int
 	scroll        int
@@ -341,7 +343,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.selection = nil
 		}
 		m.width, m.height = max(1, v.Width), max(1, v.Height)
-		m.showNavCursor(len(m.navItems()))
+		m.showNavCursor(m.navItems())
 	case caretTick:
 		m.caretHidden = !m.caretHidden && time.Since(m.caretInput) >= blinkInterval
 		return m, blinkTimer()
@@ -424,22 +426,6 @@ func (m *Model) record(ev Event) {
 	if t == nil {
 		return
 	}
-	// Keep the same transcript lines on screen while the user is reading
-	// earlier output. Only measure the entries changed by this event.
-	rowCount := func(e *entry) int {
-		if t.scroll == 0 {
-			return 0
-		}
-		return len(e.rows(m.chatWidth(), t.expanded))
-	}
-	appendEntry := func(e entry) {
-		t.scroll += rowCount(&e)
-		t.entries = append(t.entries, e)
-	}
-	refresh := func(e *entry, before int) {
-		e.cacheLines = nil
-		t.scroll = max(0, t.scroll+rowCount(e)-before)
-	}
 	switch ev.Kind {
 	case "mode":
 		t.mode = ev.Text
@@ -452,10 +438,13 @@ func (m *Model) record(ev Event) {
 		}
 	case "reset":
 		t.openState = ""
+		t.failed = false
 		t.question = nil
 		t.entries, t.pending = nil, nil
 		t.loading = true
 		t.scroll = 0
+		t.anchor = transcriptAnchor{}
+		m.trackTool(ev.ChatID, -1)
 	case "viewing":
 		t.loading = false
 		t.openState = "viewing"
@@ -523,6 +512,7 @@ func (m *Model) record(ev Event) {
 		}
 	case "done":
 		t.question = nil
+		t.failed = ev.Status == "failed"
 		t.busy, t.promptActive, t.pending, t.option = false, false, nil, 0
 		if t.status == "Stopping turn…" {
 			t.status = ""
@@ -542,20 +532,19 @@ func (m *Model) record(ev Event) {
 		// The engine saved this follow-up, and thus also the original user
 		// message. A later provider error must not offer that old prompt again.
 		t.sent = nil
-		appendEntry(entry{Message: Message{"user", ev.Text}, id: ev.MessageID})
+		t.entries = append(t.entries, entry{Message: Message{"user", ev.Text}, id: ev.MessageID})
 	case "steer-returned":
 		if d, ok := t.popSteering(); ok && t.restoreDraft(d) {
 			t.status = "Unsent follow-up restored. Enter to send."
 		}
 	case "error":
-		appendEntry(entry{Message: Message{"error", ev.Text}})
+		t.entries = append(t.entries, entry{Message: Message{"error", ev.Text}})
 	case "review":
 		for i := len(t.entries) - 1; i >= 0; i-- {
 			e := &t.entries[i]
 			if e.Role != "tool" || e.id != ev.ToolID {
 				continue
 			}
-			before := rowCount(e)
 			e.reviewStatus, e.reviewText = ev.Status, ev.Text
 			if ev.Input != "" {
 				e.reviewInput = ev.Input
@@ -568,7 +557,7 @@ func (m *Model) record(ev Event) {
 					t.work.phase = heading
 				}
 			}
-			refresh(e, before)
+			e.cacheLines = nil
 			break
 		}
 	case "tool":
@@ -581,7 +570,6 @@ func (m *Model) record(ev Event) {
 				if e.Role != "tool" || e.id != ev.ToolID {
 					continue
 				}
-				before := rowCount(e)
 				if ev.Status != "" {
 					e.status = ev.Status
 				}
@@ -591,14 +579,15 @@ func (m *Model) record(ev Event) {
 				if ev.Input != "" {
 					e.input = ev.Input
 				}
-				if ev.Text != "" && ev.Text != e.Text {
+				if ev.Text != "" && (ev.Text != e.Text || ev.Status != "running") {
 					e.Text += "\n" + ev.Text
 				}
-				refresh(e, before)
+				e.cacheLines = nil
 				return
 			}
 		}
-		appendEntry(entry{Message: Message{"tool", ev.Text}, id: ev.ToolID, status: ev.Status, toolName: ev.ToolName, input: ev.Input})
+		t.entries = append(t.entries, entry{Message: Message{"tool", ev.Text}, id: ev.ToolID, status: ev.Status, toolName: ev.ToolName, input: ev.Input})
+		m.trackTool(ev.ChatID, len(t.entries)-1)
 	case "text", "thought", "user", "notice":
 		if ev.Kind == "text" && t.busy && !t.loading {
 			t.work.phase = "Writing reply"
@@ -611,24 +600,22 @@ func (m *Model) record(ev Event) {
 			for i := last; i >= 0; i-- {
 				e := &t.entries[i]
 				if e.id == ev.MessageID && e.Role == ev.Kind {
-					before := rowCount(e)
 					if ev.Kind == "text" && ev.Status == "replace" {
 						e.Text = ev.Text
 					} else {
 						e.Text += ev.Text
 					}
-					refresh(e, before)
+					e.cacheLines = nil
 					return
 				}
 			}
 		} else if (ev.Kind == "text" || ev.Kind == "thought") && last >= 0 && t.entries[last].Role == ev.Kind && t.entries[last].id == "" {
 			e := &t.entries[last]
-			before := rowCount(e)
 			e.Text += ev.Text
-			refresh(e, before)
+			e.cacheLines = nil
 			return
 		}
-		appendEntry(entry{Message: Message{ev.Kind, ev.Text}, id: ev.MessageID})
+		t.entries = append(t.entries, entry{Message: Message{ev.Kind, ev.Text}, id: ev.MessageID})
 	}
 }
 
@@ -943,9 +930,13 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		p := t.pending[0]
 		switch k.String() {
 		case "pgup":
-			t.details = max(0, t.details-max(1, m.height/4))
+			t.details = max(0, t.details-max(1, t.detailsPage))
 		case "pgdown":
-			t.details += max(1, m.height/4)
+			step := t.detailsPage
+			if step == 0 {
+				step = max(1, m.height/4)
+			}
+			t.details += step
 		case "left", "up":
 			t.option = max(0, t.option-1)
 		case "right", "down":
@@ -959,6 +950,8 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 					t.status = err.Error()
 					return nil
 				}
+				t.status = ""
+				m.record(Event{ChatID: c.ID, Kind: "notice", Text: "Decision sent · " + line(p.Options[t.option].Name)})
 				t.pending = t.pending[1:]
 				t.option = -1
 				t.details = 0
@@ -969,6 +962,8 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	switch k.String() {
+	case "f9":
+		t.toggleToolGroups()
 	case "f5":
 		if t.openState != "" {
 			return m.activate()
@@ -1074,6 +1069,9 @@ func (m *Model) cancel(id string, t *thread) tea.Cmd {
 }
 
 func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
+	if m.width < 22 || m.height < 12 {
+		return nil
+	}
 	if m.dialog.kind != "" {
 		if m.dialog.kind == "tool-log" && tea.MouseEvent(v).IsWheel() {
 			if v.Button == tea.MouseButtonWheelDown {
@@ -1083,13 +1081,16 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 			}
 			return nil
 		}
-		if m.dialog.kind == "config-choice" {
+		if m.dialog.kind == "config-choice" || m.dialog.kind == "history" || m.dialog.kind == "commands" {
 			if width := m.railWidth(); width > 0 {
 				v.X -= width + 1
 			}
-			v.Y -= 3
+			pane := *m
+			pane.width = m.chatWidth()
+			start, _ := pane.visiblePanel()
+			v.Y -= start
 			if v.X >= 0 && v.Y >= 0 {
-				return m.optionMouse(v)
+				return m.selectorMouse(v)
 			}
 		}
 		return nil
@@ -1122,20 +1123,10 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 	if m.railWidth() > 0 {
 		x -= m.railWidth() + 1
 	}
-	if v.Y == 0 && m.width < splitAt && x < 5 {
+	if v.Y == 0 && m.railWidth() == 0 && x >= 0 && x < 4 {
 		m.nav.focus = true
 		m.syncNavigator()
 		return nil
-	}
-	if c := activeChat(m.workspace()); c != nil && v.Y == 1 {
-		_, split, end := m.settingLine(c, m.chatWidth())
-		if x >= 2 && x < end {
-			key := "model"
-			if x >= split {
-				key = "effort"
-			}
-			return m.configure(c.ID, key, "")
-		}
 	}
 
 	return nil

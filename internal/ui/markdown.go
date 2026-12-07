@@ -79,7 +79,7 @@ func markdownRows(text string, width int) []string {
 				fence = ""
 				continue
 			}
-			bar := rule.Render("│ ")
+			bar := rule.Render(uiLabel("│ "))
 			if width < 4 {
 				bar = ""
 			}
@@ -92,7 +92,16 @@ func markdownRows(text string, width int) []string {
 		if marker != "" {
 			fence = marker
 			if info != "" {
-				rows = append(rows, crop(low.Render("┌ "+info), width))
+				rows = append(rows, crop(low.Render(uiLabel("┌ ")+info), width))
+			}
+			continue
+		}
+		if strings.TrimSpace(raw) == "" {
+			for i+1 < len(lines) && strings.TrimSpace(lines[i+1]) == "" {
+				i++
+			}
+			if len(rows) > 0 && i+1 < len(lines) {
+				rows = append(rows, "")
 			}
 			continue
 		}
@@ -112,7 +121,7 @@ func markdownRows(text string, width int) []string {
 		} else if m := listMarker.FindStringSubmatch(raw); m != nil {
 			mark := m[2]
 			if len(mark) == 1 {
-				mark = "•"
+				mark = uiLabel("•")
 			}
 			prefix = m[1] + mark + " "
 			text = m[3]
@@ -121,10 +130,11 @@ func markdownRows(text string, width int) []string {
 		if heading {
 			styled = iris.Bold(true).Render(styled)
 		}
-		if ansi.StringWidth(prefix) >= width {
+		proseWidth := min(width, 92)
+		if ansi.StringWidth(prefix) >= proseWidth {
 			prefix = ""
 		}
-		bodyWidth := width - ansi.StringWidth(prefix)
+		bodyWidth := proseWidth - ansi.StringWidth(prefix)
 		indent := strings.Repeat(" ", ansi.StringWidth(prefix))
 		for row := range strings.SplitSeq(ansi.Wrap(styled, bodyWidth, ""), "\n") {
 			rows = append(rows, prefix+crop(row, bodyWidth))

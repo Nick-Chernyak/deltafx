@@ -6,6 +6,7 @@ import (
 	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"deltafx/internal/engine"
 )
@@ -32,7 +33,7 @@ var commands = []commandSpec{
 	{"permissions", "Choose auto review, ask me or read-only"},
 	{"login", "Sign in to Claude Code or Codex"},
 	{"provider", "Start a chat with a different provider"},
-	{"workspace", "List or open workspace tabs"},
+	{"workspace", "Switch or open a workspace"},
 	{"close", "Close a tab and keep its saved history"},
 	{"quit", "Exit the terminal"},
 	{"stop", "Cancel the active turn"},
@@ -116,6 +117,17 @@ func setDraft(t *thread, text string) {
 	t.commandIndex = 0
 }
 
+// These commands open a control and leave any change to an explicit selection.
+// Other palette entries are inserted so arguments can be edited before execution.
+func opensPicker(name string) bool {
+	switch name {
+	case "model", "effort", "permissions", "settings", "history", "resume", "chats", "workspace",
+		"details", "keys", "new", "provider", "login", "theme", "copy", "image":
+		return true
+	}
+	return false
+}
+
 func (m *Model) commandKey(k tea.KeyMsg, t *thread, c *Chat) (bool, tea.Cmd) {
 	if t == nil || c == nil || len(t.pending) > 0 {
 		return false, nil
@@ -130,6 +142,12 @@ func (m *Model) commandKey(k tea.KeyMsg, t *thread, c *Chat) (bool, tea.Cmd) {
 	if completing {
 		found := filterCommands(head, false)
 		switch key {
+		case "esc":
+			if len(found) == 0 {
+				return false, nil
+			}
+			setDraft(t, "")
+			return true, nil
 		case "tab", "shift+tab", "up", "down":
 			if len(found) == 0 {
 				return true, nil
@@ -149,7 +167,7 @@ func (m *Model) commandKey(k tea.KeyMsg, t *thread, c *Chat) (bool, tea.Cmd) {
 			// A partial search selects a spelling first; a second Enter runs it.
 			if _, ok := lookupCommand(head); (!ok || t.commandIndex != 0) && len(found) > 0 {
 				match := found[min(t.commandIndex, len(found)-1)].name
-				if match == "model" || match == "effort" {
+				if opensPicker(match) {
 					head = match
 				} else {
 					setDraft(t, "/"+match+" ")
@@ -270,7 +288,43 @@ func (m *Model) runCommand(c *Chat, t *thread, s commandSpec, args string) tea.C
 	return nil
 }
 
-func commandRows(items []commandSpec, pick, height int) []string {
+func pickerRow(label, meta string, selected bool, width int) string {
+	label, meta = line(label), line(meta)
+	// Reserve the greater part of a narrow row for the option itself.
+	if meta != "" {
+		meta = crop(meta, max(width/3, width-ansi.StringWidth(label)-5))
+	}
+	left := crop(label, max(1, width-4-ansi.StringWidth(meta)))
+	if selected {
+		left = bold.Render(uiLabel(" › ") + left)
+	} else {
+		left = "   " + left
+	}
+	if meta == "" {
+		return left
+	}
+	return padBetween(left, low.Render(meta+" "), width)
+}
+
+func pickerFilter(input editor, width int) string {
+	if len(input.text) == 0 {
+		return uiLabel("  ▏") + low.Render("Filter…")
+	}
+	before := line(string(input.text[:input.pos]))
+	after := line(string(input.text[input.pos:]))
+	w := max(1, width-2)
+	if end := ansi.StringWidth(before); end >= w {
+		before = ansi.Cut(before, end-w+1, end)
+		// Cut includes a wide grapheme straddling its left boundary.
+		if ansi.StringWidth(before) >= w {
+			first, _ := ansi.FirstGraphemeCluster(before, ansi.GraphemeWidth)
+			before = before[len(first):]
+		}
+	}
+	return "  " + ansi.Cut(before+uiLabel("▏")+after, 0, w)
+}
+
+func commandRows(items []commandSpec, pick, height, width int) []string {
 	if len(items) == 0 {
 		return []string{low.Render("  No matching commands")}
 	}
@@ -280,12 +334,7 @@ func commandRows(items []commandSpec, pick, height int) []string {
 	rows := make([]string, 0, height)
 	for i := start; i < min(start+height, len(items)); i++ {
 		item := items[i]
-		label := "  /" + item.name
-		if i == pick {
-			label = mint.Bold(true).Render(" ›/" + item.name)
-		}
-		desc := item.summary
-		rows = append(rows, label+low.Render("  "+desc))
+		rows = append(rows, pickerRow("/"+item.name, item.summary, i == pick, width))
 	}
 	return rows
 }
@@ -298,10 +347,14 @@ func (m *Model) commandHints(t *thread, maxRows int) []string {
 	if !strings.HasPrefix(raw, "/") || strings.ContainsFunc(raw, unicode.IsSpace) {
 		return nil
 	}
-	return commandRows(filterCommands(raw, false), t.commandIndex, maxRows)
+	return commandRows(filterCommands(raw, false), t.commandIndex, maxRows, m.width)
 }
 
 func (m *Model) commandDialog(k tea.KeyMsg) tea.Cmd {
+	if v := m.configView; m.dialog.kind == "config-choice" && v != nil && v.details != "" {
+		m.pickerDetailKey(k, &v.details)
+		return nil
+	}
 	if k.Type == tea.KeyEsc {
 		m.dialog = dialog{}
 		m.configView = nil
@@ -338,15 +391,30 @@ func (m *Model) commandDialog(k tea.KeyMsg) tea.Cmd {
 		}
 		s := items[min(d.pick, len(items)-1)]
 		m.dialog = dialog{}
-		if s.name == "model" || s.name == "effort" {
-			return m.configure(c.ID, s.name, "")
+		t := m.threads[c.ID]
+		if opensPicker(s.name) {
+			return m.runCommand(c, t, s, "")
 		}
-		setDraft(m.threads[c.ID], "/"+s.name+" ")
+		if len(t.draft.text) > 0 {
+			t.waiting = append(t.waiting, savedDraft{t.draft, t.pics})
+			t.pics = nil
+		}
+		setDraft(t, "/"+s.name+" ")
 	default:
 		d.input.key(k)
 		d.pick = 0
 	}
 	return nil
+}
+
+func (m *Model) pickerDetailKey(k tea.KeyMsg, details *string) {
+	switch k.String() {
+	case "esc", "f2", "enter", "q":
+		*details = ""
+		m.dialog.scroll = 0
+	default:
+		m.scrollOutput(k)
+	}
 }
 
 func (m *Model) commandPanel() []string {
@@ -363,7 +431,7 @@ func (m *Model) commandPanel() []string {
 		return m.outputPanel()
 	}
 	d := &m.dialog
-	result := []string{mint.Bold(true).Render(" Available commands"), "  /" + line(string(d.input.text)) + "▏"}
-	result = append(result, commandRows(filterCommands(string(d.input.text), true), d.pick, max(1, m.height-9))...)
-	return append(result, low.Render(" ↑↓ choose   Enter insert   Esc back"))
+	result := []string{bold.Render(" Commands"), pickerFilter(d.input, m.width)}
+	result = append(result, commandRows(filterCommands(string(d.input.text), true), d.pick, max(1, m.height-9), m.width)...)
+	return append(result, low.Render(uiLabel(" ↑↓ navigate · Enter select · Esc back")))
 }

@@ -13,12 +13,12 @@ import (
 // Bubble Tea applies these styles on its update goroutine, before drawing the
 // next frame. The Markdown cache stores styled rows and follows the same lifetime.
 type themeStyles struct {
-	accent, heading, inline, dim, warning, divider, selected, strong, prompt lipgloss.Style
-	surface, muted, brand, group, active, cursor                             lipgloss.Style
+	accent, heading, inline, dim, warning, divider, selected, strong lipgloss.Style
+	surface, muted, brand, group, active, cursor                     lipgloss.Style
 }
 
-var inlineCode = lipgloss.NewStyle().Foreground(lipgloss.AdaptiveColor{Light: "#354E52", Dark: "#B5C8C9"})
-var originalColors = themeStyles{mint, iris, inlineCode, low, alert, rule, chatOn, bold, promptFill, navSurface, navMuted, navBrand, navGroup, navActive, navCursor}
+var inlineCode = lipgloss.NewStyle().Underline(true)
+var originalColors = themeStyles{mint, iris, inlineCode, low, alert, rule, chatOn, bold, navSurface, navMuted, navBrand, navGroup, navActive, navCursor}
 
 func (m *Model) setTheme(n string, p themes.Palette) {
 	s := originalColors
@@ -26,7 +26,7 @@ func (m *Model) setTheme(n string, p themes.Palette) {
 		if v == "" {
 			return s
 		}
-		return s.Foreground(lipgloss.Color(v))
+		return s.Faint(false).Foreground(lipgloss.Color(v))
 	}
 	bg := func(s lipgloss.Style, v string) lipgloss.Style {
 		if v == "" {
@@ -54,15 +54,13 @@ func (m *Model) setTheme(n string, p themes.Palette) {
 			selectBg = p.Panel
 		}
 		s.selected = bg(fg(s.selected, p.SelectedText), selectBg)
-		s.prompt = bg(s.prompt, p.Panel)
-		s.surface = bg(s.surface, p.Panel)
-		s.group = bg(fg(s.group, p.Hint), p.Panel)
-		s.muted = bg(fg(s.muted, p.Dim), p.Panel)
-		s.brand = bg(fg(s.brand, p.Accent), p.Panel)
+		s.group = fg(s.group, p.Hint)
+		s.muted = fg(s.muted, p.Dim)
+		s.brand = fg(s.brand, p.Accent)
 		s.active = bg(fg(s.active, p.SelectedText), selectBg)
 		s.cursor = bg(fg(s.cursor, p.Heading), selectBg)
 	}
-	mint, iris, inlineCode, low, alert, rule, chatOn, bold, promptFill = s.accent, s.heading, s.inline, s.dim, s.warning, s.divider, s.selected, s.strong, s.prompt
+	mint, iris, inlineCode, low, alert, rule, chatOn, bold = s.accent, s.heading, s.inline, s.dim, s.warning, s.divider, s.selected, s.strong
 	navSurface, navMuted, navBrand, navGroup, navActive, navCursor = s.surface, s.muted, s.brand, s.group, s.active, s.cursor
 	m.themeName = n
 	for _, thread := range m.threads {

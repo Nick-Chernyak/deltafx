@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"sort"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -10,10 +11,11 @@ import (
 
 // Leave a useful transcript width before making the navigator a permanent column.
 const splitAt = 68
-const sidebarFirstRow = 3
+const sidebarLabelRow = 2
+const sidebarFirstRow = 4
 
 type sidebar struct {
-	focus          bool
+	focus, hidden  bool
 	cursor, offset int
 	folded         map[string]bool
 }
@@ -21,20 +23,25 @@ type sidebar struct {
 type navItem struct{ wi, ci int }
 
 func (m *Model) railWidth() int {
+	focused := m.nav.focus && m.dialog.kind == ""
 	if m.width < splitAt {
-		if m.nav.focus && m.dialog.kind == "" {
+		if focused {
 			return m.width
 		}
 		return 0
 	}
-	return min(28, max(21, m.width/4))
+	if m.nav.hidden && !focused {
+		return 0
+	}
+	return min(26, max(18, m.width/4))
 }
 
 func (m *Model) chatWidth() int {
-	if m.width < splitAt {
+	rail := m.railWidth()
+	if rail == 0 || rail == m.width {
 		return m.width
 	}
-	return m.width - m.railWidth() - 1
+	return m.width - rail - 1
 }
 
 func (m *Model) navItems() []navItem {
@@ -59,19 +66,35 @@ func (m *Model) syncNavigator() {
 			m.nav.cursor = i
 		}
 	}
-	m.showNavCursor(len(items))
+	m.showNavCursor(items)
 }
 
 func (m *Model) navCapacity() int { return max(1, m.height-sidebarFirstRow-3) }
 
-func (m *Model) showNavCursor(count int) {
-	m.nav.cursor = max(0, min(max(0, count-1), m.nav.cursor))
-	page := m.navCapacity()
-	m.nav.offset = max(0, min(m.nav.offset, m.nav.cursor))
-	if m.nav.cursor >= m.nav.offset+page {
-		m.nav.offset = m.nav.cursor - page + 1
+// Workspace groups have one spacer row between them. The cursor addresses
+// selectable items; the scroll offset and mouse address displayed rows.
+func navRow(items []navItem, i int) int { return i + items[i].wi }
+
+func navItemAtOrAfter(items []navItem, row int) int {
+	return sort.Search(len(items), func(i int) bool { return navRow(items, i) >= row })
+}
+
+func (m *Model) maxNavOffset(items []navItem) int {
+	if len(items) == 0 {
+		return 0
 	}
-	m.nav.offset = min(m.nav.offset, max(0, count-page))
+	return max(0, navRow(items, len(items)-1)+1-m.navCapacity())
+}
+
+func (m *Model) showNavCursor(items []navItem) {
+	if len(items) == 0 {
+		m.nav.cursor, m.nav.offset = 0, 0
+		return
+	}
+	m.nav.cursor = max(0, min(len(items)-1, m.nav.cursor))
+	row := navRow(items, m.nav.cursor)
+	m.nav.offset = min(max(0, m.nav.offset), min(row, m.maxNavOffset(items)))
+	m.nav.offset = max(m.nav.offset, row-m.navCapacity()+1)
 }
 
 func (m *Model) fold(wi int, closed bool) {
@@ -87,12 +110,20 @@ func (m *Model) fold(wi int, closed bool) {
 			break
 		}
 	}
-	m.showNavCursor(len(items))
+	m.showNavCursor(items)
 }
 
 func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 	switch k.String() {
-	case "f3", "ctrl+n":
+	case "f3":
+		if m.width < splitAt {
+			m.nav.focus = !m.nav.focus
+		} else {
+			m.nav.hidden = m.railWidth() > 0
+			m.nav.focus = false
+		}
+		return true, nil
+	case "ctrl+n":
 		m.nav.focus = !m.nav.focus
 		if m.nav.focus {
 			m.syncNavigator()
@@ -103,7 +134,7 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 		return false, nil
 	}
 	items := m.navItems()
-	m.showNavCursor(len(items))
+	m.showNavCursor(items)
 	switch k.String() {
 	case "esc", "tab", "shift+tab":
 		m.nav.focus = false
@@ -119,6 +150,16 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 		m.nav.cursor -= m.navCapacity()
 	case "pgdown":
 		m.nav.cursor += m.navCapacity()
+	case "i", "I":
+		if len(items) > 0 {
+			item := items[m.nav.cursor]
+			w := m.state.Workspaces[item.wi]
+			details := line(w.Path)
+			if item.ci >= 0 {
+				details += "\n\n" + navChatTitle(w.Chats[item.ci])
+			}
+			m.showOutput("Workspace / chat", details)
+		}
 	case "left", "h", "right", "l", "enter":
 		if len(items) == 0 {
 			return true, nil
@@ -127,9 +168,11 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 		switch k.String() {
 		case "left", "h":
 			m.fold(item.wi, item.ci < 0)
+			return true, nil
 		case "right", "l":
 			if item.ci < 0 {
 				m.fold(item.wi, false)
+				return true, nil
 			}
 		case "enter":
 			m.nav.focus = false
@@ -140,27 +183,49 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 			item := items[m.nav.cursor]
 			if item.ci >= 0 {
 				id := m.state.Workspaces[item.wi].Chats[item.ci].ID
-				m.nav.focus = false
 				return true, m.confirmDelete(id)
 			}
 		}
-	case "f4", "f7", "ctrl+d", "ctrl+p", "ctrl+v", "ctrl+t", "ctrl+o", "ctrl+y", "ctrl+q", "ctrl+c", "ctrl+k", "ctrl+g", "f1":
+	case "f4", "ctrl+p", "ctrl+v", "shift+insert":
 		m.nav.focus = false
 		return false, nil
+	case "f7", "ctrl+d", "ctrl+t", "ctrl+o", "ctrl+y", "ctrl+q", "ctrl+c", "ctrl+k", "ctrl+g", "f1":
+		return false, nil
 	}
-	m.showNavCursor(len(m.navItems()))
+	m.showNavCursor(items)
 	return true, nil
 }
 
 var (
-	navBackground = lipgloss.AdaptiveColor{Light: "#F2F5F4", Dark: "#181E21"}
-	navSurface    = lipgloss.NewStyle().Background(navBackground)
-	navMuted      = navSurface.Foreground(lipgloss.AdaptiveColor{Light: "#59666F", Dark: "#9AA9B3"})
-	navBrand      = navSurface.Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#246054", Dark: "#A6D3C7"})
-	navGroup      = navSurface.Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#333F46", Dark: "#CFD9DB"})
-	navActive     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#214C43", Dark: "#CFDFDA"}).Background(lipgloss.AdaptiveColor{Light: "#DDEBE5", Dark: "#293834"})
-	navCursor     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.AdaptiveColor{Light: "#123D34", Dark: "#D7F2E9"}).Background(lipgloss.AdaptiveColor{Light: "#C9DFD6", Dark: "#344D46"})
+	navSurface = lipgloss.NewStyle()
+	navMuted   = navSurface.Faint(true)
+	navBrand   = navSurface.Bold(true)
+	navGroup   = navSurface
+	navActive  = navSurface.Bold(true)
+	navCursor  = navSurface.Underline(true)
 )
+
+func navChatTitle(c Chat) string {
+	if name := strings.TrimSpace(line(c.Title)); name != "" {
+		return name
+	}
+	return "New chat"
+}
+
+func needsInput(t *thread) bool {
+	return t != nil && (len(t.pending) > 0 || t.question != nil)
+}
+
+func (m *Model) backgroundInput() int {
+	current := activeChat(m.workspace())
+	count := 0
+	for id, t := range m.threads {
+		if (current == nil || id != current.ID) && needsInput(t) {
+			count++
+		}
+	}
+	return count
+}
 
 func fill(s string, width int) string {
 	s = crop(s, width)
@@ -170,46 +235,51 @@ func fill(s string, width int) string {
 func (m *Model) sidebarRows(width int) []string {
 	rows := make([]string, m.height)
 	for i := range rows {
-		rows[i] = navSurface.Render(strings.Repeat(" ", width))
+		rows[i] = strings.Repeat(" ", width)
 	}
-	divider := rule.Background(navSurface.GetBackground()).Render(strings.Repeat("─", width))
-	rows[0] = navBrand.Render(fill("  Δf", width-7)) + navMuted.Render("=^.^=  ")
-	rows[1] = navMuted.Render(fill(padBetween("  WORKSPACES", "+  ", width), width))
-	rows[2] = divider
+	rows[0] = padBetween(navBrand.Render("  Δf"), navMuted.Render(uiLabel("‹  ")), width)
+	rows[sidebarLabelRow] = padBetween(navMuted.Render("  workspaces"), "+  ", width)
 	items := m.navItems()
 	capacity := m.navCapacity()
-	offset := min(m.nav.offset, max(0, len(items)-capacity))
-	for i := offset; i < min(len(items), offset+capacity); i++ {
+	offset := min(m.nav.offset, m.maxNavOffset(items))
+	for i := navItemAtOrAfter(items, offset); i < len(items); i++ {
+		row := navRow(items, i) - offset
+		if row >= capacity {
+			break
+		}
 		item := items[i]
 		w := m.state.Workspaces[item.wi]
 		var name, tag string
 		style := navMuted
 		if item.ci < 0 {
-			arrow := "▾"
+			arrow := uiLabel("⌄")
 			if m.nav.folded[w.ID] {
-				arrow = "▸"
+				arrow = uiLabel("▸")
+				for _, c := range w.Chats {
+					if needsInput(m.threads[c.ID]) {
+						tag = "! "
+						break
+					}
+				}
 			}
-			name = " " + arrow + " " + line(workName(w.Path))
+			name = "  " + arrow + " " + line(workName(w.Path))
 			style = navGroup
 		} else {
 			c := w.Chats[item.ci]
 			active := m.state.ActiveWorkspace == w.ID && w.ActiveChat == c.ID
-			name = strings.TrimSpace(line(c.Title))
-			if name == "" {
-				name = "New chat"
-			}
+			name = navChatTitle(c)
 			if active {
 				style = navActive
-				name = "  ┃  " + name
+				name = uiLabel("   › ") + name
 			} else {
 				name = "     " + name
 			}
 			if t := m.threads[c.ID]; t != nil && (!active || m.nav.focus) {
 				switch {
-				case len(t.pending) > 0 || t.question != nil:
+				case needsInput(t):
 					tag = " ! "
 				case t.busy:
-					tag = " ● "
+					tag = uiLabel(" ◌ ")
 				case t.hasDraft():
 					tag = " * "
 				}
@@ -217,14 +287,17 @@ func (m *Model) sidebarRows(width int) []string {
 		}
 		if m.nav.focus && i == m.nav.cursor {
 			style = navCursor
-			name = "›" + strings.TrimPrefix(name, " ")
+			name = ">" + strings.TrimPrefix(name, " ")
 		}
-		left := fill(name, max(0, width-ansi.StringWidth(tag)))
-		rows[sidebarFirstRow+i-offset] = style.Render(left + tag)
+		textWidth := width - ansi.StringWidth(tag) - 1
+		left := crop(name, textWidth)
+		rows[sidebarFirstRow+row] = fill(style.Render(left), textWidth) + tag + " "
 	}
-	rows[m.height-3] = divider
-	rows[m.height-2] = navMuted.Render(fill(padBetween("  New chat", "Ctrl+T  ", width), width))
-	rows[m.height-1] = navMuted.Render(fill(padBetween("  History", "Ctrl+Y  ", width), width))
+	if m.nav.focus {
+		rows[m.height-3] = fill(navMuted.Render("  I details · Esc back"), width)
+	}
+	rows[m.height-2] = navMuted.Render(fill(padBetween("  + New chat", "Ctrl+T ", width), width))
+	rows[m.height-1] = navMuted.Render(fill(padBetween("  History", "Ctrl+Y ", width), width))
 	return rows
 }
 
@@ -242,36 +315,41 @@ func (m *Model) navMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 		case tea.MouseButtonWheelDown:
 			delta = 3
 		}
-		m.nav.offset = min(max(0, m.nav.offset+delta), max(0, len(items)-m.navCapacity()))
+		m.nav.offset = min(max(0, m.nav.offset+delta), m.maxNavOffset(items))
 		return true, nil
 	}
 	if v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress {
 		return true, nil
 	}
 	switch v.Y {
-	case 1:
+	case 0:
 		if v.X >= width-4 {
-			m.nav.focus = false
+			m.navKey(tea.KeyMsg{Type: tea.KeyF3})
+		}
+	case sidebarLabelRow:
+		if v.X >= width-4 {
 			m.begin("workspace")
 		}
 	case m.height - 2:
-		m.nav.focus = false
 		if m.workspace() == nil {
 			m.begin("workspace")
 		} else {
 			return true, m.providerPicker()
 		}
 	case m.height - 1:
-		m.nav.focus = false
 		return true, m.historyCommand("")
 	default:
-		i := min(m.nav.offset, max(0, len(items)-m.navCapacity())) + v.Y - sidebarFirstRow
-		if v.Y < sidebarFirstRow || v.Y >= sidebarFirstRow+m.navCapacity() || i < 0 || i >= len(items) {
+		if v.Y < sidebarFirstRow || v.Y >= sidebarFirstRow+m.navCapacity() {
+			return true, nil
+		}
+		row := min(m.nav.offset, m.maxNavOffset(items)) + v.Y - sidebarFirstRow
+		i := navItemAtOrAfter(items, row)
+		if i >= len(items) || navRow(items, i) != row {
 			return true, nil
 		}
 		item := items[i]
 		w := m.state.Workspaces[item.wi]
-		if item.ci < 0 && v.X < 3 {
+		if item.ci < 0 && v.X < 4 {
 			m.fold(item.wi, !m.nav.folded[w.ID])
 			return true, nil
 		}

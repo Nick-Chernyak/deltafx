@@ -21,12 +21,16 @@ func blinkTimer() tea.Cmd {
 }
 
 func (t *thread) startActivity() {
+	t.failed = false
 	if !t.busy || t.work.started.IsZero() {
 		t.work = turnActivity{started: time.Now(), phase: "Preparing turn"}
 	}
 }
 func (w turnActivity) indicator() string {
-	frames := [...]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	if asciiMarkers {
+		frames = []string{"|", "/", "-", "\\"}
+	}
 	return frames[int(time.Since(w.started)/(150*time.Millisecond))%len(frames)]
 }
 func (w turnActivity) label() string {

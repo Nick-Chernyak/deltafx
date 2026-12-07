@@ -140,9 +140,9 @@ func (m *Model) questionKey(chat string, t *thread, key tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
-func (m *Model) questionRows(q *questionPage) []string {
+func (m *Model) questionRows(q *questionPage, height int) []string {
 	item := q.items[q.index]
-	heading := iris.Bold(true).Render(fmt.Sprintf("  ◇  Question %d/%d", q.index+1, len(q.items)))
+	heading := iris.Bold(true).Render(fmt.Sprintf(uiLabel("  ◇  Question %d/%d"), q.index+1, len(q.items)))
 	textWidth := max(4, m.width-6)
 	var lines []string
 	for _, s := range markdownRows(item.Question, textWidth) {
@@ -160,7 +160,7 @@ func (m *Model) questionRows(q *questionPage) []string {
 		style := low
 		if i == q.pick {
 			pickAt = len(lines)
-			prefix = "   › "
+			prefix = uiLabel("   › ")
 			style = mint.Bold(true)
 		}
 		for _, s := range strings.Split(ansi.Wrap(line(label), textWidth, ""), "\n") {
@@ -175,12 +175,12 @@ func (m *Model) questionRows(q *questionPage) []string {
 	}
 	if q.editing {
 		for _, s := range editLines(q.input, m.width-3, 3) {
-			lines = append(lines, "   "+mint.Render("┃ ")+s)
+			lines = append(lines, "   "+mint.Render(uiLabel("┃ "))+s)
 		}
 	}
-	hint := "↑↓ choose   Enter answer   Esc skip"
+	hint := uiLabel("↑↓ choose   Enter answer   Esc skip")
 	if q.index > 0 {
-		hint += "   ← previous"
+		hint += uiLabel("   ← previous")
 	}
 	if q.editing {
 		hint = "Enter answer   Ctrl+J newline   Esc options"
@@ -189,7 +189,7 @@ func (m *Model) questionRows(q *questionPage) []string {
 	if q.notice != "" {
 		tail = append([]string{alert.Render("  " + line(q.notice))}, tail...)
 	}
-	capacity := max(1, m.height-6-len(tail))
+	capacity := max(1, height-1-len(tail))
 	if q.editing {
 		q.scroll = len(lines) - capacity
 	} else if q.reveal && pickAt >= 0 {

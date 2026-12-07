@@ -10,8 +10,9 @@ import (
 )
 
 type optionView struct {
-	id     string
-	option ConfigOption
+	id      string
+	option  ConfigOption
+	details string
 }
 
 type configResult struct {
@@ -115,6 +116,11 @@ func (m *Model) modelLabels(c *Chat) (model, effort string) {
 }
 
 func (m *Model) configure(id, key, value string) tea.Cmd {
+	if t := m.threads[id]; t != nil && (t.busy || t.loading) {
+		t.status = "Wait for this turn to finish, or press Esc to stop it."
+		m.dialog = dialog{}
+		return nil
+	}
 	if m.act.Configure == nil {
 		m.status = "Chat settings unavailable."
 		return nil
@@ -180,13 +186,13 @@ func (m *Model) configReceived(v configResult) tea.Cmd {
 }
 
 func (v *optionView) filtered(query string) []engine.ConfigValue {
-	if query == "" {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
 		return v.option.Options
 	}
-	q := strings.ToLower(query)
 	var options []engine.ConfigValue
 	for _, o := range v.option.Options {
-		if strings.Contains(strings.ToLower(o.Name), q) || strings.Contains(strings.ToLower(o.Value), q) {
+		if strings.Contains(strings.ToLower(o.Name+" "+o.Value+" "+o.Description), q) {
 			options = append(options, o)
 		}
 	}
@@ -214,6 +220,11 @@ func (m *Model) optionKey(k tea.KeyMsg) tea.Cmd {
 	d := &m.dialog
 	items := v.filtered(string(d.input.text))
 	switch k.String() {
+	case "f2":
+		if len(items) > 0 {
+			choice := items[min(d.pick, len(items)-1)]
+			v.details = choice.Name + "\n" + choice.Description
+		}
 	case "up", "shift+tab":
 		if len(items) > 0 {
 			d.pick = (d.pick + len(items) - 1) % len(items)
@@ -247,18 +258,21 @@ func (m *Model) optionPanel() []string {
 	}
 	q := string(m.dialog.input.text)
 	o := v.option
+	if v.details != "" {
+		return m.textPanel(o.Name, v.details)
+	}
 	if o.ID == "confirm-delete" {
 		return []string{alert.Bold(true).Render(" " + line(o.Name)), "", " Its saved conversation and attachments will be removed.", "", low.Render(" Y delete    N or Esc keep")}
 	}
-	rows := []string{mint.Bold(true).Render(" " + line(o.Name))}
-	if o.CurrentValue != "" && o.ID != "tabs" {
+	rows := []string{bold.Render(" " + line(o.Name))}
+	if showsCurrent(o) {
 		current := o.CurrentValue
 		if o.EffectiveValue != "" && o.EffectiveValue != current {
 			current += " · " + o.EffectiveValue
 		}
 		rows = append(rows, low.Render("  Current · "+line(current)))
 	}
-	rows = append(rows, "  "+line(q)+"▏")
+	rows = append(rows, pickerFilter(m.dialog.input, m.width))
 	items := v.filtered(q)
 	if len(items) == 0 {
 		rows = append(rows, low.Render("  No matching options"))
@@ -268,54 +282,73 @@ func (m *Model) optionPanel() []string {
 		start := max(0, pick-capacity+1)
 		for i := start; i < min(start+capacity, len(items)); i++ {
 			item := items[i]
-			label := "   " + line(item.Name)
-			if i == pick {
-				label = mint.Render(" › " + line(item.Name))
-			}
+			meta := item.Description
 			if item.Value == o.CurrentValue {
-				label += "  ✓"
+				meta = "current"
 			}
-			rows = append(rows, label)
+			rows = append(rows, pickerRow(item.Name, meta, i == pick, m.width))
 		}
-		if desc := items[pick].Description; desc != "" {
-			rows = append(rows, low.Render("  "+line(desc)))
+		if focused := items[pick]; focused.Description != "" && focused.Value == o.CurrentValue {
+			rows = append(rows, low.Render("  "+line(focused.Description)))
 		}
 	}
-	return append(rows, low.Render(" Type to filter   ↑↓ choose   Enter apply   Esc back"))
+	return append(rows, low.Render(uiLabel(" ↑↓ navigate · Enter select · F2 details · Esc back")))
+}
+
+func showsCurrent(o ConfigOption) bool {
+	return o.CurrentValue != "" && o.ID != "tabs" && o.ID != "workspaces"
 }
 
 // Coordinates are relative to the first row of the picker. Confirmation
 // dialogs keep their own explicit keyboard confirmation.
 func (m *Model) optionMouse(v tea.MouseMsg) tea.Cmd {
 	view := m.configView
-	if view == nil || (view.option.ID != "model" && view.option.ID != "effort" && view.option.ID != "theme") {
+	if view == nil || view.details != "" || strings.HasPrefix(view.option.ID, "confirm-") {
 		return nil
 	}
-	items := view.filtered(string(m.dialog.input.text))
-	if len(items) == 0 {
+	first := 2
+	if showsCurrent(view.option) {
+		first++
+	}
+	size := len(view.filtered(string(m.dialog.input.text)))
+	return m.pickWithMouse(v, size, first, max(1, m.height-11), m.optionKey)
+}
+
+func (m *Model) selectorMouse(v tea.MouseMsg) tea.Cmd {
+	q := string(m.dialog.input.text)
+	switch m.dialog.kind {
+	case "config-choice":
+		return m.optionMouse(v)
+	case "history":
+		if m.historyView.details == "" {
+			return m.pickWithMouse(v, len(m.historyView.matches(q)), 2, max(1, m.height-9), m.historyKey)
+		}
+	case "commands":
+		return m.pickWithMouse(v, len(filterCommands(q, true)), 2, max(1, m.height-9), m.commandDialog)
+	}
+	return nil
+}
+
+func (m *Model) pickWithMouse(v tea.MouseMsg, count, first, capacity int, onKey func(tea.KeyMsg) tea.Cmd) tea.Cmd {
+	if count == 0 {
 		return nil
 	}
 	switch v.Button {
 	case tea.MouseButtonWheelUp:
 		m.dialog.pick = max(0, m.dialog.pick-1)
 	case tea.MouseButtonWheelDown:
-		m.dialog.pick = min(len(items)-1, m.dialog.pick+1)
+		m.dialog.pick = min(count-1, m.dialog.pick+1)
 	case tea.MouseButtonLeft:
 		if v.Action != tea.MouseActionPress {
 			return nil
 		}
-		first := 2
-		if view.option.CurrentValue != "" {
-			first++
-		}
-		capacity := max(1, m.height-11)
 		start := max(0, m.dialog.pick-capacity+1)
 		row := v.Y - first
-		if row < 0 || row >= capacity || start+row >= len(items) {
+		if row < 0 || row >= capacity || start+row >= count {
 			return nil
 		}
 		m.dialog.pick = start + row
-		return m.optionKey(tea.KeyMsg{Type: tea.KeyEnter})
+		return onKey(tea.KeyMsg{Type: tea.KeyEnter})
 	}
 	return nil
 }

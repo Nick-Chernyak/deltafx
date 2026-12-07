@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -12,6 +13,7 @@ type cell struct{ row, col int }
 type selectableLine struct {
 	display string
 	inset   int
+	group   int // entry index plus one for a clickable summary
 }
 type selection struct {
 	id            string
@@ -77,22 +79,27 @@ func (s *selection) visible(height int) []string {
 
 func newSelection(id string, t *thread, width int) *selection {
 	s := &selection{id: id, width: width, scroll: t.scroll, dragging: true}
-	for i := range t.entries {
-		e := &t.entries[i]
-		for _, row := range e.rows(width, t.expanded) {
-			prefix := 2
+	for end := len(t.entries); end > 0; {
+		b := t.blockBefore(end, width)
+		e := &t.entries[b.start]
+		for i, row := range slices.Backward(b.rows) {
+			l := selectableLine{display: row, inset: 2}
 			switch e.Role {
-			case "user", "error":
-				prefix = 4
-			case "tool", "thought":
-				prefix = 4
-				if strings.HasPrefix(ansi.Strip(row), "     │ ") {
-					prefix = 7
+			case "user", "error", "tool", "thought":
+				l.inset = 4
+			}
+			if b.end-b.start > 1 {
+				if i == 0 {
+					l.group = b.start + 1
+				} else {
+					l.inset = 6
 				}
 			}
-			s.lines = append(s.lines, selectableLine{row, prefix})
+			s.lines = append(s.lines, l)
 		}
+		end = b.start
 	}
+	slices.Reverse(s.lines)
 	return s
 }
 
@@ -100,7 +107,7 @@ func newSelection(id string, t *thread, width int) *selection {
 // cannot change the text under the pointer. Account for wide Unicode cells.
 func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 	c := activeChat(m.workspace())
-	if c == nil || m.nav.focus && m.width < splitAt {
+	if c == nil || m.railWidth() == m.width {
 		return false, nil
 	}
 	t := m.threads[c.ID]
@@ -123,7 +130,7 @@ func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 			return false, nil
 		}
 	} else if s == nil {
-		if x < 0 || v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress || v.Y < 3 {
+		if x < 0 || v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress || v.Y < transcriptTop {
 			return false, nil
 		}
 	} else if !s.dragging {
@@ -133,16 +140,16 @@ func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 	// Calculate the same available transcript area used for the rendered pane.
 	pane := *m
 	pane.width = width
-	height := m.height - 4 - len(pane.composer(c, t))
+	height := pane.transcriptHeight(c, t)
 	if height <= 0 {
 		return false, nil
 	}
 	if s == nil {
-		if v.Y >= 3+height {
+		if v.Y >= transcriptTop+height {
 			return false, nil
 		}
 		s = newSelection(c.ID, t, width)
-		if len(s.lines) == 0 || v.Y-3 >= len(s.lines) {
+		if len(s.lines) == 0 || v.Y-transcriptTop >= len(s.lines) {
 			return false, nil
 		}
 		m.selection = s
@@ -160,7 +167,7 @@ func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 			return true, nil
 		}
 	}
-	visibleRow := min(max(0, v.Y-3), height-1)
+	visibleRow := min(max(0, v.Y-transcriptTop), height-1)
 	row := min(len(s.lines)-1, s.top(height)+visibleRow)
 	pos := cell{row, min(max(0, x), ansi.StringWidth(s.lines[row].display))}
 	switch {
@@ -173,6 +180,10 @@ func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 		s.end = pos
 		s.dragging = false
 		if s.start == s.end {
+			group := s.lines[row].group - 1
+			if group >= 0 && group < len(t.entries) && t.entries[group].groupable() && x >= 2 && x < ansi.StringWidth(s.lines[row].display) {
+				t.entries[group].groupOpen = !t.entries[group].groupOpen
+			}
 			m.selection = nil
 		}
 	}

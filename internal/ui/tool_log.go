@@ -8,83 +8,25 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const pasteButton = "F4 Paste"
-const toolsButton = "F7 Tool calls"
-
-// Chat actions share the last row with the current keyboard hint. Return the
-// actual button offset so a resized or replaced hint never leaves a hidden hit target.
-func (m *Model) chatShortcuts(t *thread, width int) (string, int) {
-	const actions = "  " + pasteButton + "   " + toolsButton
-	hint := "F3 sidebar   / commands   F1 keys"
-	switch {
-	case t == nil || t.question != nil || len(t.pending) > 0:
-		return "", -1
-	case t.scroll > 0:
-		hint = "PgUp/PgDn scroll   Ctrl+End latest"
-	case t.busy:
-		hint = "Esc stop"
-		if t.promptActive && m.act.Steer != nil {
-			hint = "Enter steer   Esc stop"
-		}
-	}
-	if len(actions)+3+len(hint) > width {
-		if t.busy || t.scroll > 0 {
-			return "  " + hint, -1
-		}
-		hint = "F1 keys"
-	}
-	if len(actions)+3+len(hint) > width {
-		return actions, 2
-	}
-	return padBetween(actions, hint+"  ", width), 2
-}
-func (m *Model) composerClick(v tea.MouseMsg) (bool, tea.Cmd) {
-	if v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress {
-		return false, nil
-	}
-	c := activeChat(m.workspace())
-	if c == nil {
-		return false, nil
-	}
-	t := m.threads[c.ID]
-	if m.nav.focus || m.selection != nil || v.Y != m.height-1 {
-		return false, nil
-	}
-	x := v.X
-	if rail := m.railWidth(); rail > 0 {
-		x -= rail + 1
-	}
-	if x < 0 || x >= m.chatWidth() {
-		return false, nil
-	}
-	_, start := m.chatShortcuts(t, m.chatWidth())
-	if start < 0 {
-		return false, nil
-	}
-	end := start + len(pasteButton)
-	if x >= start && x < end {
-		m.selection = nil
-		m.nav.focus = false
-		t.reading++
-		return true, pasteClipboard(c.ID)
-	}
-	if x >= end+3 && x < end+3+len(toolsButton) {
-		m.selection = nil
-		m.nav.focus = false
-		m.openTools(t)
-		return true, nil
-	}
-	return false, nil
-}
 func (m *Model) openTools(t *thread) {
 	m.begin("tool-log")
 	m.dialog.pick = -1
-	// Start on the latest call. A new call does not move a user reading an older one.
 	for i := len(t.entries) - 1; i >= 0; i-- {
 		if t.entries[i].Role == "tool" {
 			m.dialog.pick = i
 			break
 		}
+	}
+}
+
+// An inspector opened during a replay or before the first call follows the
+// first available call, then stays on it as new calls arrive.
+func (m *Model) trackTool(id string, index int) {
+	if m.dialog.kind != "tool-log" || index >= 0 && m.dialog.pick >= 0 {
+		return
+	}
+	if c := activeChat(m.workspace()); c != nil && c.ID == id {
+		m.dialog.pick, m.dialog.scroll = index, 0
 	}
 }
 func (m *Model) toolLogKey(k tea.KeyMsg) tea.Cmd {
@@ -149,13 +91,17 @@ func (m *Model) toolLogPanel() []string {
 	title += low.Render(fmt.Sprintf("   %d / %d", index, count))
 	label, output, _ := strings.Cut(e.Text, "\n")
 	heading := line(label)
-	if e.toolName != "" && e.toolName != heading && !strings.HasPrefix(heading, e.toolName+" · ") {
-		heading = e.toolName + " · " + heading
+	if name := line(e.toolName); name != "" && name != heading && !strings.HasPrefix(heading, name+" · ") {
+		heading = name + " · " + heading
 	}
-	lines := []string{iris.Bold(true).Render(" "+heading) + "  " + low.Render(line(e.status))}
+	heading = iris.Bold(true).Render(heading) + "  " + low.Render(line(e.status))
+	var lines []string
+	for row := range strings.SplitSeq(ansi.Wrap(heading, max(1, m.width-2), ""), "\n") {
+		lines = append(lines, " "+row)
+	}
 	addSection := func(name, value string) {
 		lines = append(lines, "", mint.Render(" "+name))
-		for _, row := range strings.Split(ansi.Wrap(plain(value), max(1, m.width-4), ""), "\n") {
+		for row := range strings.SplitSeq(ansi.Hardwrap(plain(value), max(1, m.width-4), true), "\n") {
 			lines = append(lines, "  "+row)
 		}
 	}
@@ -184,5 +130,5 @@ func (m *Model) toolLogPanel() []string {
 	offset := min(m.dialog.scroll, max(0, len(lines)-capacity))
 	m.dialog.scroll = offset
 	rows := append([]string{title, ""}, lines[offset:min(offset+capacity, len(lines))]...)
-	return append(rows, low.Render(" ←→ calls   ↑↓ scroll   Esc back"))
+	return append(rows, low.Render(uiLabel(" ←→ calls   ↑↓ scroll   Esc back")))
 }

@@ -37,3 +37,22 @@ func TestThemePickerPersistsAndRestylesTranscript(t *testing.T) {
 		t.Fatal("defaults did not restore")
 	}
 }
+
+func TestWorkspaceAndChatShareCanvasInLightAndDarkThemes(t *testing.T) {
+	m := testUI(Actions{})
+	defer m.setTheme("fx", themes.Palette{})
+	for _, name := range []string{"fx", "off", "geist", "beige", "dotmatrix", "breadbin"} {
+		for _, light := range []bool{false, true} {
+			p, err := themes.Resolve(name, light)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.setTheme(name, p)
+			for _, style := range []lipgloss.Style{navSurface, navMuted, navBrand, navGroup, low, rule} {
+				if style.GetBackground() != (lipgloss.NoColor{}) {
+					t.Fatalf("%s (light=%v) painted a panel background", name, light)
+				}
+			}
+		}
+	}
+}

@@ -1,6 +1,6 @@
 # Δf
 
-A Windows coding terminal for the project you actually have open. Your workspaces and chats live in the left sidebar. Your prompt starts at the top and follows the conversation down. The little cat stays put. `=^.^=`
+A Windows coding terminal for the project you have open. The sidebar lists your workspaces and chats. The header shows the current chat and its review mode. Your prompt stays at the bottom, alongside the model, reasoning effort and turn status.
 
 Δf is a staged Go port of [FX](https://github.com/vercel-labs/fx). The Windows starting point was [the Claude Code fork](https://github.com/Nick-Chernyak/fx/tree/fdd249a1d). The comparison checkout for this port is [upstream ee0b345](https://github.com/vercel-labs/fx/tree/ee0b345d67e18ebba17b1a611ab9abf2189c88bd).
 
@@ -22,24 +22,29 @@ On another PC, put that single `dfx.exe` in a folder on your PATH and sign in to
 
 ## Make yourself comfortable
 
+Set `$env:DFX_ASCII='1'` before launching to use ASCII interface markers. A `TERM=dumb` terminal selects them automatically, and `DFX_ASCII=0` selects Unicode.
+
 | I want to… | Do this |
 | --- | --- |
 | Open a workspace / cycle workspaces | Ctrl+O / Ctrl+B or F6 |
-| Focus the sidebar / open the highlighted chat | F3 or Ctrl+N / Enter |
+| Hide or show the sidebar / focus the workspace list | F3 / Ctrl+N |
+| Open the highlighted chat / read its full title and workspace path | Enter / I in the workspace list |
 | Move through the sidebar / fold a workspace | ↑↓ or J/K / ←→ or H/L |
 | Open a chat / cycle chats | Ctrl+T / Tab or Shift+Tab |
 | Paste screenshots, copied image files or clipboard text | F4, Ctrl+P or click **Paste** |
 | Attach files by path / remove the last attachment | Ctrl+F / Ctrl+X |
 | Send a message or an update while Δf is working / add a line | Enter / Ctrl+J |
 | Scroll back / jump to the latest message | Wheel or PgUp / Ctrl+End |
-| Inspect tool arguments and results | F7, Ctrl+D, `/details` or click **Tool calls**. ←→ selects a call, ↑↓ and PgUp/PgDn scroll, Esc returns to chat. |
+| Expand completed tool calls in the transcript | Click a group to toggle it, or press F9 to expand or collapse all groups in this chat. |
+| Inspect tool arguments and results | F7, Ctrl+D, `/details` or click **F7 tools**. ←→ selects a call, ↑↓ and PgUp/PgDn scroll, Esc returns to chat. |
 | Stop a turn | Esc |
 | Find and reopen a saved chat | Ctrl+Y or `/history` |
+| Read a long title or description in a history or settings list | F2 shows the full entry. Esc returns to the filtered list. |
 | Close a tab / quit | Ctrl+K / Ctrl+Q |
 | Copy selected text / choose a message or the whole chat | Drag then Ctrl+C / F8 or `/copy` |
 | Delete the selected chat | Del in the sidebar, then Y. From the chat, use `/delete` |
 | Pick a model or effort before your first message | Click the model or effort, or enter `/model` or `/effort` |
-| See all bindings | Ctrl+G |
+| See all bindings | F1, Ctrl+G or click **?** |
 
 While Δf is working, type a correction in the same chat and hit **Enter**. You can include images or send several updates. They join the active conversation in order. A tool that has already started can finish. **Esc** still stops the turn.
 
@@ -51,7 +56,7 @@ To send two screenshots, use Win+Shift+S, press Ctrl+P in Δf, and repeat before
 
 Claude Code runs in a temporary directory with its project tools disabled and returns structured tool proposals. The Codex adapter uses the native CLI for ChatGPT subscription authentication and sends turns to the Codex Responses endpoint. This adapter follows the subscription backend used by Codex and may need updates when OpenAI changes it. Go receives both providers’ proposals and chooses whether to ask, execute or deny. A local harness still sends conversation content and attached images to the provider you chose.
 
-Relative file paths stay inside the selected workspace. Reading an absolute path in another local project asks you to approve that exact operation. Workers stay inside their project. PowerShell runs as your Windows user. Each call gets one line in the transcript, for example `› read_file · README.md`. A check mark replaces the arrow when it finishes. Calls made through the toolbox show the underlying tool. Press F7 or click **Tool calls** for the arguments and output. Model and effort apply per chat and survive a restart. Automatic effort follows the active subscription and model.
+Relative file paths stay inside the selected workspace. Reading an absolute path in another local project asks you to approve that exact operation. Workers stay inside their project. PowerShell runs as your Windows user. The transcript shows running calls and failures as they happen. Consecutive successful calls fold into a summary such as `▸ 3 tool calls`. Calls made through the toolbox show the underlying tool. Press F7 for the arguments and output. Model and effort apply per chat and survive a restart. Automatic effort follows the active subscription and model.
 
 ## Skills and MCP
 

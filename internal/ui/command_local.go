@@ -75,12 +75,18 @@ func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 func (m *Model) workspaceSlash(arg string) tea.Cmd {
 	action, rest, _ := strings.Cut(strings.TrimSpace(arg), " ")
 	switch action {
-	case "", "list":
+	case "":
+		choices := ConfigOption{ID: "workspaces", Name: "Switch workspace", CurrentValue: m.state.ActiveWorkspace}
+		for _, w := range m.state.Workspaces {
+			choices.Options = append(choices.Options, engine.ConfigValue{Value: w.ID, Name: workName(w.Path), Description: w.Path})
+		}
+		m.chooseSetting("", choices)
+	case "list":
 		lines := make([]string, 0, len(m.state.Workspaces))
 		for _, w := range m.state.Workspaces {
 			prefix := "  "
 			if w.ID == m.state.ActiveWorkspace {
-				prefix = "› "
+				prefix = uiLabel("› ")
 			}
 			lines = append(lines, fmt.Sprintf("%s%s · %d chats", prefix, w.Path, len(w.Chats)))
 		}
@@ -132,6 +138,15 @@ func (m *Model) applyChoice(id, key, value string) tea.Cmd {
 		return func() tea.Msg { state, err := m.act.DeleteChat(id); return changed{state, err} }
 	case "settings":
 		return m.configure(id, value, "")
+	case "workspaces":
+		m.dialog = dialog{}
+		for i, w := range m.state.Workspaces {
+			if w.ID == value {
+				return m.choose(i, -1)
+			}
+		}
+		m.status = "This workspace is no longer open."
+		return nil
 	case "tabs":
 		m.dialog = dialog{}
 		for i, w := range m.state.Workspaces {
@@ -196,6 +211,16 @@ func (m *Model) showOutput(title, body string) {
 }
 
 func (m *Model) outputKey(k tea.KeyMsg) tea.Cmd {
+	switch k.String() {
+	case "enter", "q":
+		m.dialog = dialog{}
+	default:
+		m.scrollOutput(k)
+	}
+	return nil
+}
+
+func (m *Model) scrollOutput(k tea.KeyMsg) {
 	step := max(1, m.height-9)
 	switch k.String() {
 	case "up":
@@ -209,22 +234,23 @@ func (m *Model) outputKey(k tea.KeyMsg) tea.Cmd {
 	case "home":
 		m.dialog.scroll = 0
 	case "end":
-		m.dialog.scroll = len(m.dialog.input.text)
-	case "enter", "q":
-		m.dialog = dialog{}
+		m.dialog.scroll = 1 << 29
 	}
-	return nil
 }
 
 func (m *Model) outputPanel() []string {
 	title, body, _ := strings.Cut(string(m.dialog.input.text), "\n")
-	rows := strings.Split(ansi.Wrap(body, max(1, m.width-4), ""), "\n")
+	return m.textPanel(title, body)
+}
+
+func (m *Model) textPanel(title, body string) []string {
+	rows := strings.Split(ansi.Wrap(plain(body), max(1, m.width-4), ""), "\n")
 	height := max(1, m.height-9)
 	start := min(m.dialog.scroll, max(0, len(rows)-height))
 	m.dialog.scroll = start
-	result := []string{mint.Bold(true).Render(" " + title)}
+	result := []string{bold.Render(" " + line(title))}
 	for _, s := range rows[start:min(len(rows), start+height)] {
 		result = append(result, "  "+s)
 	}
-	return append(result, low.Render(" ↑↓ scroll   PgUp/PgDn page   Esc back"))
+	return append(result, low.Render(uiLabel(" ↑↓ scroll   PgUp/PgDn page   Esc back")))
 }

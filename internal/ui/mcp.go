@@ -388,13 +388,13 @@ func (m *Model) mcpPanel() []string {
 			s := p.servers[i]
 			row := fmt.Sprintf("%s   %s · %s · %s", line(s.Name), line(s.Source), line(s.Transport), strings.ReplaceAll(line(s.Status), "_", " "))
 			if i == p.pick {
-				row = mint.Bold(true).Render(" › " + row)
+				row = mint.Bold(true).Render(uiLabel(" › ") + row)
 			} else {
 				row = "   " + row
 			}
 			rows = append(rows, row)
 		}
-		hint = "↑↓ select   A add   Enter inspect   P approve   X reject   L login   D remove   R refresh   Esc back"
+		hint = uiLabel("↑↓ select   A add   Enter inspect   P approve   X reject   L login   D remove   R refresh   Esc back")
 	case "mcp-confirm":
 		n := len(p.confirm)
 		if n >= 2 && p.confirm[n-2] == "--fingerprint" {
@@ -418,9 +418,9 @@ func (m *Model) mcpPanel() []string {
 		fields := []string{"Name       " + line(string(p.name.text)), "Transport  " + transport, "Scope      " + scope, target + strings.Repeat(" ", 11-len(target)) + line(string(p.target.text))}
 		for i, v := range fields {
 			if p.field == i {
-				v = " › " + v
+				v = uiLabel(" › ") + v
 				if i == 0 || i == 3 {
-					v += "▏"
+					v += uiLabel("▏")
 				}
 				rows = append(rows, mint.Render(v))
 			} else {
@@ -430,7 +430,7 @@ func (m *Model) mcpPanel() []string {
 		if !p.global {
 			rows = append(rows, "", low.Render(" Project servers wait for your approval."))
 		}
-		hint = "Tab next   ←→ change option   Ctrl+P paste   Ctrl+S add   Esc back"
+		hint = uiLabel("Tab next   ←→ change option   Ctrl+P paste   Ctrl+S add   Esc back")
 	case "mcp-detail", "mcp-login":
 		login := m.dialog.kind == "mcp-login"
 		pages := strings.Split(ansi.Wrap(plain(p.details), max(1, m.width-4), ""), "\n")
@@ -445,7 +445,7 @@ func (m *Model) mcpPanel() []string {
 			if p.details == "" {
 				rows = append(rows, low.Render(" Waiting for the login address…"))
 			}
-			rows = append(rows, "", " Redirect "+strings.Repeat("•", min(20, len(m.dialog.input.text))))
+			rows = append(rows, "", " Redirect "+strings.Repeat(uiLabel("•"), min(20, len(m.dialog.input.text))))
 			hint = "Ctrl+O browser   Ctrl+P paste redirect   Enter submit   Esc cancel"
 		}
 	}
