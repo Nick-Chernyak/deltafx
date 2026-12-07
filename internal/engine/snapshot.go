@@ -1,0 +1,82 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+// The writer atomically replaces the journal. A snapshot observes one committed
+// version without running hooks, repairing tools or touching the writer lock.
+func snapshot(id, workspace, provider string) (journal, error) {
+	j, err := readJournal(id)
+	if err == nil && (!strings.EqualFold(filepath.Clean(workspace), j.Workspace) || provider != j.Provider) {
+		return journal{}, errors.New("chat does not belong to this workspace and provider")
+	}
+	return j, err
+}
+
+func ViewSnapshot(id, workspace, provider string, emit func(Event)) error {
+	j, err := snapshot(id, workspace, provider)
+	if err != nil {
+		return err
+	}
+	j.replay(emit)
+	return nil
+}
+
+// Fork only the last snapshot on disk. A half-finished tool batch is never
+// replayed or executed in the fork. The owner can still finish the original.
+func ForkSnapshot(id, workspace, provider string) (Summary, error) {
+	j, err := snapshot(id, workspace, provider)
+	if err != nil {
+		return Summary{}, err
+	}
+	pending := map[string]bool{}
+	batchStart := -1
+	for i, m := range j.Messages {
+		if m.Role == "assistant" && len(m.Calls) > 0 && len(pending) == 0 {
+			batchStart = i
+		}
+		for _, call := range m.Calls {
+			pending[call.ID] = true
+		}
+		if m.Role == "tool" {
+			delete(pending, m.CallID)
+		}
+	}
+	if len(pending) > 0 && batchStart >= 0 {
+		j.Messages = j.Messages[:batchStart]
+	}
+	return forkJournal(j)
+}
+func (j *journal) replay(emit func(Event)) {
+	for i, m := range j.Messages {
+		msgID := fmt.Sprint(i)
+		switch m.Role {
+		case "user":
+			if m.Recovery {
+				continue
+			}
+			text := m.Text
+			if len(m.Images) > 0 {
+				text += fmt.Sprintf("  [%d image(s)]", len(m.Images))
+			}
+			emit(Event{Kind: "user", Text: text, MessageID: msgID})
+		case "assistant":
+			if m.Text != "" {
+				emit(Event{Kind: "text", Text: m.Text, MessageID: msgID})
+			}
+			for _, call := range m.Calls {
+				emit(toolStarted(call))
+			}
+		case "tool":
+			status := m.Outcome
+			if status == "" {
+				status = "finished"
+			}
+			emit(Event{Kind: "tool", Text: m.Text, ToolID: m.CallID, Status: status})
+		}
+	}
+}

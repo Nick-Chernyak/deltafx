@@ -100,7 +100,21 @@ func oauthLogin(ctx context.Context, s scope, e entry, w io.Writer) error {
 	if e.Config.URL == "" || e.Status != "configured" {
 		return errors.New("choose an approved HTTP server")
 	}
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	cfg, err := e.modConfig()
+	if err != nil {
+		return err
+	}
+	port := uint16(0)
+	if o := e.mod.OAuth; o != nil {
+		port = o.CallbackPort
+		if len(o.Scopes) > 0 || (o.Resource != "" && o.Resource != cfg.URL) || (o.Issuer != "" && o.ClientID == "") {
+			return errors.New("this OAuth configuration requires explicit scopes, a resource override or a standalone issuer that the native MCP client cannot enforce")
+		}
+	}
+	if e.Transport == "sse" {
+		return errors.New("interactive OAuth requires streamable HTTP; SSE accepts a configured bearer token")
+	}
+	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return err
 	}
@@ -125,7 +139,7 @@ func oauthLogin(ctx context.Context, s scope, e entry, w io.Writer) error {
 	})}
 	go func() { _ = server.Serve(listener) }()
 	defer server.Close()
-	handler, err := auth.NewAuthorizationCodeHandler(&auth.AuthorizationCodeHandlerConfig{
+	handlerConfig := &auth.AuthorizationCodeHandlerConfig{
 		RedirectURL: callback, RequestRefreshToken: true,
 		DynamicClientRegistrationConfig: &auth.DynamicClientRegistrationConfig{Metadata: &oauthex.ClientRegistrationMetadata{
 			RedirectURIs: []string{callback}, ClientName: "DeltaFX", TokenEndpointAuthMethod: "none", GrantTypes: []string{"authorization_code", "refresh_token"},
@@ -155,19 +169,40 @@ func oauthLogin(ctx context.Context, s scope, e entry, w io.Writer) error {
 			}
 			return cfg.TokenSource(ctx, token), nil
 		},
-	})
+	}
+	if o := e.mod.OAuth; o != nil {
+		if o.ClientID != "" {
+			pre := &oauthex.ClientCredentials{ClientID: o.ClientID, Issuer: o.Issuer}
+			if o.SecretEnv != "" {
+				secret := os.Getenv(o.SecretEnv)
+				if secret == "" {
+					return fmt.Errorf("set %s", o.SecretEnv)
+				}
+				pre.ClientSecretAuth = &oauthex.ClientSecretAuth{ClientSecret: secret}
+			}
+			handlerConfig.PreregisteredClient = pre
+		}
+		if o.MetadataURL != "" {
+			handlerConfig.ClientIDMetadataDocumentConfig = &auth.ClientIDMetadataDocumentConfig{URL: o.MetadataURL}
+		}
+	}
+	handler, err := auth.NewAuthorizationCodeHandler(handlerConfig)
 	if err != nil {
 		return err
 	}
 	headers := http.Header{}
-	for k, raw := range e.Config.Headers {
-		v, err := expand(raw)
+	for k, raw := range cfg.Headers {
+		v := raw
+		var err error
+		if e.modDir == "" {
+			v, err = expand(raw)
+		}
 		if err != nil {
 			return err
 		}
 		headers.Set(k, v)
 	}
-	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.2"}, nil)
+	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.3"}, nil)
 	httpClient := &http.Client{Transport: headersTransport{headers: headers, endpoint: e.Config.URL}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	session, err := client.Connect(ctx, &sdk.StreamableClientTransport{Endpoint: e.Config.URL, OAuthHandler: handler, HTTPClient: httpClient, DisableStandaloneSSE: true}, nil)
 	if err != nil {

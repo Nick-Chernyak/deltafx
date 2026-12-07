@@ -144,7 +144,7 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 				return true, m.confirmDelete(id)
 			}
 		}
-	case "ctrl+t", "ctrl+o", "ctrl+y", "ctrl+q", "ctrl+c", "ctrl+k", "ctrl+g", "f1":
+	case "f4", "f7", "ctrl+d", "ctrl+p", "ctrl+v", "ctrl+t", "ctrl+o", "ctrl+y", "ctrl+q", "ctrl+c", "ctrl+k", "ctrl+g", "f1":
 		m.nav.focus = false
 		return false, nil
 	}
@@ -173,7 +173,7 @@ func (m *Model) sidebarRows(width int) []string {
 		rows[i] = navSurface.Render(strings.Repeat(" ", width))
 	}
 	rows[0] = navBrand.Render(fill(padBetween("  Δf", "=^.^=  ", width), width))
-	rows[1] = rule.Background(navBackground).Render(strings.Repeat("─", width))
+	rows[1] = rule.Background(navSurface.GetBackground()).Render(strings.Repeat("─", width))
 	rows[2] = navMuted.Render(fill(padBetween("  WORKSPACES", "+  ", width), width))
 	items := m.navItems()
 	capacity := m.navCapacity()
@@ -221,9 +221,9 @@ func (m *Model) sidebarRows(width int) []string {
 		left := fill(name, max(0, width-ansi.StringWidth(tag)))
 		rows[sidebarFirstRow+i-offset] = style.Render(left + tag)
 	}
-	rows[m.height-3] = rule.Background(navBackground).Render(strings.Repeat("─", width))
-	rows[m.height-2] = navGroup.Render(fill(padBetween("  + New chat", "^T  ", width), width))
-	rows[m.height-1] = navMuted.Render(fill(padBetween("  History", "^Y  ", width), width))
+	rows[m.height-3] = rule.Background(navSurface.GetBackground()).Render(strings.Repeat("─", width))
+	rows[m.height-2] = navGroup.Render(fill(padBetween("  + New chat", "Ctrl+T  ", width), width))
+	rows[m.height-1] = navMuted.Render(fill(padBetween("  History", "Ctrl+Y  ", width), width))
 	return rows
 }
 
@@ -258,7 +258,7 @@ func (m *Model) navMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 		if m.workspace() == nil {
 			m.begin("workspace")
 		} else {
-			m.begin("provider")
+			return true, m.providerPicker()
 		}
 	case m.height - 1:
 		m.nav.focus = false

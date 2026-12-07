@@ -16,3 +16,11 @@ func (a *app) inspectSettings(id string) ([]ui.ConfigOption, error) {
 	defer cancel()
 	return engine.InspectSettings(ctx, c.Provider, c.Session)
 }
+
+func (a *app) cachedSettings(id string) []ui.ConfigOption {
+	_, c, err := a.info(id)
+	if err != nil {
+		return nil
+	}
+	return engine.CachedSettings(c.Provider, c.Session)
+}

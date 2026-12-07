@@ -37,7 +37,7 @@ func (c *Client) shellRequest(ctx context.Context, r shellRequest) (string, erro
 	if r.Action == "" {
 		r.Action = "run"
 	}
-	if c.j.Mode == "read-only" && r.Action != "stop" {
+	if (c.workerAccess() == "read-only" || !c.allowsWorkerTool("shell")) && r.Action != "stop" {
 		return "", errors.New("shell is disabled in read-only mode")
 	}
 	delay := 30000

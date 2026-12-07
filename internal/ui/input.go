@@ -113,6 +113,12 @@ func pasteClipboard(id string) tea.Cmd {
 		pics, err := images.Clipboard()
 		if errors.Is(err, images.ErrNoImage) {
 			s, err := images.ClipboardText()
+			if err == nil {
+				if files := droppedPaths(s); len(files) > 0 {
+					pics, err := images.ReadFiles(files)
+					return pasted{id: id, pics: pics, err: err}
+				}
+			}
 			return pasted{id: id, text: s, err: err}
 		}
 		return pasted{id: id, pics: pics, err: err}

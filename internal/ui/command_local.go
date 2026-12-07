@@ -20,6 +20,8 @@ func mutatesChat(name string) bool {
 
 func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 	switch name {
+	case "theme":
+		return m.selectTheme(c.ID, arg)
 	case "undo":
 		return m.startUndo(c.ID, t, arg)
 	case "clear":
@@ -55,7 +57,7 @@ func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 			}
 		}
 		m.chooseSetting(c.ID, choices)
-	case "hooks", "allowlist", "agents", "session", "status", "stats", "doctor", "version", "fork", "shell", "rename", "compact":
+	case "mods", "hooks", "allowlist", "agents", "session", "status", "stats", "doctor", "version", "fork", "shell", "rename", "compact":
 		if m.act.Direct == nil {
 			t.status = "Harness unavailable."
 			return nil
@@ -111,6 +113,8 @@ func (m *Model) chooseSetting(id string, o ConfigOption) {
 
 func (m *Model) applyChoice(id, key, value string) tea.Cmd {
 	switch key {
+	case "theme":
+		return m.selectTheme(id, value)
 	case "confirm-undo":
 		m.dialog = dialog{}
 		if value == "keep" || m.act.Direct == nil {

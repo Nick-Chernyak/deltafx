@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"deltafx/internal/conversation"
+	"deltafx/internal/hooks"
 	"deltafx/internal/mcp"
 	"deltafx/internal/providers"
 	"deltafx/internal/skills"
@@ -22,34 +23,39 @@ import (
 type Image = conversation.Image
 type Option struct{ ID, Name, Kind string }
 type Event struct {
+	ToolName, Input                                  string
 	Questions                                        []Question
 	Kind, Text, MessageID, ToolID, Status, RequestID string
 	Options                                          []Option
 }
 type completion func(context.Context, conversation.Request, func(string)) (conversation.Reply, error)
 type Client struct {
-	closeOnce   sync.Once
-	monitors    monitorGroup
-	interactive bool
-	question    *pendingQuestion
-	children    childSet
-	terminals   terminal.Set
-	ID          string
-	mu          sync.Mutex
-	lock        *os.File
-	j           journal
-	emit        func(Event)
-	complete    completion
-	cancel      context.CancelFunc
-	done        chan struct{}
-	askID       string
-	decision    chan string
-	canRemember bool
-	closed      bool
+	hookState    hookState
+	owner        *Client // non-nil while this worker is dispatched by its parent
+	questionGate chan struct{}
+	workerSlots  chan struct{}
+	closeOnce    sync.Once
+	monitors     monitorGroup
+	interactive  bool
+	question     *pendingQuestion
+	children     childSet
+	terminals    terminal.Set
+	ID           string
+	mu           sync.Mutex
+	lock         *os.File
+	j            journal
+	emit         func(Event)
+	complete     completion
+	cancel       context.CancelFunc
+	done         chan struct{}
+	askID        string
+	decision     chan string
+	canRemember  bool
+	closed       bool
 }
 
 func Open(ctx context.Context, provider, workspace, id string, emit func(Event)) (*Client, error) {
-	if provider != "claude" && provider != "codex" {
+	if !providers.IsProviderRef(provider) {
 		return nil, errors.New("unknown provider")
 	}
 	abs, err := filepath.Abs(workspace)
@@ -71,7 +77,7 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{interactive: interactive, ID: id, lock: lock, emit: emit, complete: providers.Complete}
+	c := &Client{workerSlots: make(chan struct{}, maxChildren), questionGate: make(chan struct{}, 1), interactive: interactive, ID: id, lock: lock, emit: emit, complete: providers.Complete}
 	if fresh {
 		c.j = journal{Summary: Summary{ID: id, Workspace: abs, Provider: provider, Title: "New chat"}, Version: 1, Mode: "ask"}
 		err = saveJournal(&c.j)
@@ -109,43 +115,17 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 		}
 	}
 	c.restoreChildren()
-	for i, m := range c.j.Messages {
-		msgID := fmt.Sprint(i)
-		switch m.Role {
-		case "user":
-			if m.Recovery {
-				continue
-			}
-			text := m.Text
-			if len(m.Images) > 0 {
-				text += fmt.Sprintf("  [%d image(s)]", len(m.Images))
-			}
-			emit(Event{Kind: "user", Text: text, MessageID: msgID})
-		case "assistant":
-			if m.Text != "" {
-				emit(Event{Kind: "text", Text: m.Text, MessageID: msgID})
-			}
-			for _, call := range m.Calls {
-				emit(Event{Kind: "tool", Text: actionLabel(call), ToolID: call.ID, Status: "running"})
-			}
-		case "tool":
-			status := m.Outcome
-			if status == "" {
-				status = "finished"
-			}
-			emit(Event{Kind: "tool", Text: m.Text, ToolID: m.CallID, Status: status})
-		}
-	}
-	source := "resume"
+	c.j.replay(emit)
+	c.hookState.source = "resume"
 	if fresh {
-		source = "startup"
+		c.hookState.source = "startup"
 	}
-	c.observeHook(ctx, "SessionStart", map[string]any{"source": source})
 	return c, nil
 }
 func (c *Client) Close() { c.closeOnce.Do(c.close) }
 
 func (c *Client) close() {
+	defer mcp.CloseSession(c.ID)
 	c.mu.Lock()
 	c.closed = true
 	if c.cancel != nil {
@@ -159,7 +139,9 @@ func (c *Client) close() {
 	c.stopChildren()
 	c.terminals.Close()
 	c.stopMonitors()
-	c.closingHook("SessionEnd", map[string]any{"reason": "exit"})
+	if c.hookState.started {
+		c.closingHook("SessionEnd", map[string]any{"reason": "exit"})
+	}
 	if err := c.collectMonitorReports(); err != nil {
 		c.emit(Event{Kind: "notice", Text: "Save monitor output: " + err.Error()})
 	}
@@ -171,6 +153,9 @@ func (c *Client) close() {
 	c.mu.Unlock()
 }
 func (c *Client) Answer(id, option string) error {
+	if name, childID, ok := strings.Cut(id, "/"); ok {
+		return c.answerWorker(name, childID, option)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if q := c.question; q != nil && q.id == id {
@@ -192,13 +177,22 @@ func (c *Client) Answer(id, option string) error {
 	return nil
 }
 func (c *Client) approve(ctx context.Context, call conversation.Call) error {
+	return c.approveTool(ctx, call, hooks.Proceed, false)
+}
+func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint hooks.Decision, mandatory bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if hint == hooks.Allow && !mandatory {
+		return nil
+	}
 	scope, err := allowScope(c.j.Workspace)
 	var rule allowRule
 	if err == nil {
 		rule, err = exactRule(scope, call)
 	}
 	canRemember := err == nil
-	if canRemember {
+	if canRemember && hint != hooks.Ask && !mandatory {
 		allowed, readErr := isAllowed(rule)
 		if readErr != nil {
 			canRemember = false
@@ -208,9 +202,31 @@ func (c *Client) approve(ctx context.Context, call conversation.Call) error {
 		}
 	}
 	hookInput := map[string]any{"tool_name": call.Name, "tool_use_id": call.ID, "tool_input": call.Arguments}
-	if err := c.runHook(ctx, "PermissionRequest", hookInput); err != nil {
-		c.observeHook(ctx, "PermissionDenied", hookInput)
+	hookInput["permission_label"] = actionLabel(call)
+	decision, err := c.dispatchHook(ctx, "PermissionRequest", hookInput)
+	if err != nil {
 		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if blocked := decision.Blocked(); blocked != nil {
+		hookInput["reason"] = blocked.Error()
+		// An automated denial can invite a fresh proposal but never re-executes a call.
+		if c.hookState.deniedRetries < 3 {
+			retry, _ := c.dispatchHook(ctx, "PermissionDenied", hookInput)
+			if retry.Retry {
+				c.hookState.deniedRetries++
+				return fmt.Errorf("%w\n%s", blocked, hookNote("PermissionDenied", call.Name, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe."))
+			}
+		}
+		return blocked
+	}
+	if decision.Decision == hooks.Allow && !mandatory {
+		return nil
+	}
+	if c.j.ParentID != "" && !c.interactive {
+		return errors.New("worker needs an interactive chat to request permission")
 	}
 	reply := make(chan string, 1)
 	id := makeID()
@@ -230,6 +246,7 @@ func (c *Client) approve(ctx context.Context, call conversation.Call) error {
 	}
 	c.observeHook(ctx, "Notification", map[string]any{"notification_type": "permission_prompt", "message": actionLabel(call)})
 	c.emit(Event{Kind: "permission", ToolID: call.ID, RequestID: id, Text: actionLabel(call) + "\n" + call.Name + " " + string(call.Arguments), Options: options})
+	defer c.emit(Event{Kind: "request-ended", RequestID: id})
 	select {
 	case decision := <-reply:
 		if ctx.Err() != nil {
@@ -241,7 +258,6 @@ func (c *Client) approve(ctx context.Context, call conversation.Call) error {
 		case "allow-workspace":
 			return remember(rule)
 		default:
-			c.observeHook(ctx, "PermissionDenied", hookInput)
 			return errors.New("user denied tool call")
 		}
 	case <-ctx.Done():
@@ -301,49 +317,67 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 	if strings.TrimSpace(text) == "" && len(images) == 0 {
 		return errors.New("empty message")
 	}
-	ctx, finish, err := c.beginOperation(parent)
+	ctx, finish, err := c.beginOperation(mcp.WithSession(parent, c.ID))
 	if err != nil {
 		return err
 	}
 	defer finish()
+	c.hookState.turnID = len(c.j.Messages) + 1
+	defer func() { c.hookState.turnID = 0 }()
+	if c.j.ParentID != "" {
+		c.j.Mode = c.workerAccess()
+	}
 	defer func() {
 		if ctx.Err() != nil {
 			c.closingHook("Interrupt", nil)
-		} else if turnErr != nil {
-			c.observeHook(ctx, "StopFailure", map[string]any{"error": turnErr.Error()})
 		}
 	}()
-	if err := c.runHook(ctx, "UserPromptSubmit", map[string]any{"prompt": text}); err != nil {
+	if !c.hookState.started {
+		if c.j.ParentID != "" {
+			c.observeHook(ctx, "SubagentStart", nil)
+		} else {
+			c.observeHook(ctx, "SessionStart", map[string]any{"source": c.hookState.source})
+		}
+		c.hookState.started = true
+	}
+	c.hookState.deniedRetries = 0
+	originalText := text
+	submit, err := c.dispatchHook(ctx, "UserPromptSubmit", map[string]any{"prompt": text})
+	if err == nil {
+		err = submit.Blocked()
+	}
+	if err != nil {
 		return err
+	}
+	if submit.Prompt != nil {
+		text = *submit.Prompt
 	}
 	if err := c.prepareContext(ctx); err != nil {
 		return fmt.Errorf("prepare conversation context: %w", err)
 	}
-	catalog, err := skills.ForWorkspace(c.j.Workspace)
-	if err != nil {
-		return err
-	}
-	skillText, notices, err := catalog.PromptContext(text)
-	if err != nil {
-		return err
-	}
-	for _, n := range notices {
-		c.emit(Event{Kind: "notice", Text: n})
-	}
-	tools := builtins()
-	if c.j.ParentID == "" {
-		tools = append(tools, subagentTool())
-	}
-	if c.j.Mode == "read-only" || c.j.ParentID != "" {
-		filtered := tools[:0]
-		for _, t := range tools {
-			if !needsReview(t.Name) && (c.j.ParentID == "" || workerMayUse(t.Name)) {
-				filtered = append(filtered, t)
-			}
+	c.emit(Event{Kind: "phase", Text: "Loading workspace instructions and skills"})
+	var skillText string
+	if c.allowsWorkerTool("skill") {
+		catalog, err := skills.ForWorkspace(c.j.Workspace)
+		if err != nil {
+			return err
 		}
-		tools = filtered
-	} else {
-		mt, err := mcp.Tools(ctx, c.j.Workspace)
+		var notices []string
+		skillText, notices, err = catalog.PromptContext(text)
+		if err != nil {
+			return err
+		}
+		for _, n := range notices {
+			c.emit(Event{Kind: "notice", Text: n})
+		}
+	}
+	tools := append(builtins(), subagentTool())
+	if c.j.Mode != "read-only" {
+		c.emit(Event{Kind: "phase", Text: "Connecting workspace tools"})
+		mt, err := mcp.ToolsFor(ctx, c.j.Workspace, c.j.WorkerProfile.allowsServer)
+		if errors.Is(err, mcp.ErrRequiredServer) {
+			return err
+		}
 		if err != nil {
 			c.emit(Event{Kind: "notice", Text: "MCP: " + err.Error()})
 		}
@@ -351,20 +385,42 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 			tools = append(tools, conversation.Tool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
 		}
 	}
-	known := map[string]bool{"list_files": true, "run_command": true}
+	admitted := tools[:0]
+	for _, t := range tools {
+		if strings.HasPrefix(c.j.Provider, "mod/") && t.Name == "web_search" {
+			continue
+		}
+		if c.allowsWorkerTool(t.Name) && (c.j.Mode != "read-only" || !needsReview(t.Name)) {
+			admitted = append(admitted, t)
+		}
+	}
+	tools = admitted
+	known := map[string]bool{"list_files": c.allowsWorkerTool("glob_files"), "run_command": c.allowsWorkerTool("shell")}
 	for _, t := range tools {
 		known[t.Name] = true
 	}
 	instructions := workspaceInstructions(c.j.Workspace)
 	if instructions != "" {
-		if err := c.runHook(ctx, "InstructionsLoaded", map[string]any{"load_reason": "session_start", "file_path": filepath.Join(c.j.Workspace, "AGENTS.md")}); err != nil {
+		out, err := c.dispatchHook(ctx, "InstructionsLoaded", map[string]any{"load_reason": "session_start", "file_path": filepath.Join(c.j.Workspace, "AGENTS.md")})
+		if err != nil {
 			return err
+		}
+		if err = out.Blocked(); err != nil {
+			instructions = ""
+			c.emit(Event{Kind: "notice", Text: "Skipped workspace instructions: " + err.Error()})
 		}
 	}
 
-	if err := c.add(conversation.Message{Role: "user", Text: text, Images: images}); err != nil {
+	user := conversation.Message{Role: "user", Text: originalText, Images: images}
+	modelText := joinHookNotes(text, joinHookNotes(c.hookState.nextContext, hookNote("UserPromptSubmit", "", submit.Context)))
+	if modelText != originalText {
+		user.ModelText = &modelText
+	}
+	if err := c.add(user); err != nil {
 		return err
 	}
+	c.hookState.nextContext = ""
+	continuations := 0
 	silentSteps := 0
 	nudged := false
 	for step := 0; step < 40; step++ {
@@ -377,23 +433,32 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 		if _, err := c.collectReports(ctx); err != nil {
 			return err
 		}
-		if !known["read_tool_result"] && c.j.ParentID == "" && c.j.needsRecall() {
+		if !known["read_tool_result"] && c.allowsWorkerTool("read_tool_result") && c.j.needsRecall() {
 			tools = append(tools, recallTool())
 			known["read_tool_result"] = true
 		}
 		holdOutput := c.hasUnreportedWorkers()
 		msgID := fmt.Sprint(len(c.j.Messages))
 		var streamed strings.Builder
-		system := systemPrompt + runtimeContext(c.j.Workspace, c.j.Mode) + instructions + "\n" + skillText
-		c.observeHook(ctx, "PreModelRequest", map[string]any{"provider": c.j.Provider, "model": c.j.Model})
+		system := c.workerPrompt(systemPrompt) + runtimeContext(c.j.Workspace, c.j.Mode) + instructions + "\n" + skillText
+		system = joinHookNotes(system, c.hookState.startContext)
+		c.observeHook(ctx, "PreModelRequest", map[string]any{"provider": c.j.Provider, "model": c.j.Model, "message_count": len(c.j.modelHistory())})
+		c.emit(Event{Kind: "phase", Text: "Waiting for model"})
 		reply, err := c.complete(ctx, conversation.Request{Provider: c.j.Provider, Model: c.j.Model, Effort: c.j.Effort, System: system, Tools: tools, Messages: c.j.modelHistory()}, func(delta string) {
 			streamed.WriteString(delta)
 			if !holdOutput {
 				c.emit(Event{Kind: "text", MessageID: msgID, Text: delta})
 			}
 		})
-		c.observeHook(ctx, "PostModelRequest", map[string]any{"provider": c.j.Provider, "model": reply.Model, "success": err == nil})
+		outcome := "completed"
 		if err != nil {
+			outcome = "failed"
+		}
+		c.observeHook(ctx, "PostModelRequest", map[string]any{"provider": c.j.Provider, "model": reply.Model, "success": err == nil, "outcome": outcome, "input_tokens": nil, "output_tokens": nil})
+		if err != nil {
+			if ctx.Err() == nil {
+				c.observeHook(ctx, "StopFailure", map[string]any{"error": err.Error(), "status": nil})
+			}
 			return err
 		}
 		if reply.Text == "" {
@@ -449,9 +514,15 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 			c.emit(Event{Kind: "text", Text: reply.Text, MessageID: msgID})
 		}
 		if len(reply.Calls) == 0 {
-			c.observeHook(ctx, "Stop", map[string]any{"last_assistant_message": reply.Text})
+			if note := c.stopContinuation(ctx, continuations, reply.Text); note != "" {
+				continuations++
+				if err := c.add(conversation.Message{Role: "user", Recovery: true, Text: note}); err != nil {
+					return err
+				}
+				continue
+			}
 			if c.j.Title == "New chat" {
-				c.j.Title = clampText(strings.Join(strings.Fields(text), " "), 54)
+				c.j.Title = clampText(strings.Join(strings.Fields(originalText), " "), 54)
 				if c.j.Title == "" {
 					c.j.Title = "Image chat"
 				}
@@ -459,9 +530,19 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 			}
 			return nil
 		}
+		stopReason := ""
+		var hookCalls []map[string]any
 		for _, call := range reply.Calls {
-			c.emit(Event{Kind: "tool", ToolID: call.ID, Text: actionLabel(call), Status: "running"})
-			output, toolErr := c.performTool(ctx, call, known, tools)
+			hookCalls = append(hookCalls, map[string]any{"tool_name": call.Name, "tool_use_id": call.ID, "tool_input": call.Arguments})
+			c.emit(toolStarted(call))
+			var output toolOutput
+			var toolErr error
+			if stopReason == "" {
+				output, toolErr = c.performTool(ctx, call, known, tools)
+				stopReason = output.stop
+			} else {
+				toolErr = fmt.Errorf("hook stopped the turn: %s", stopReason)
+			}
 			result := output.text
 			status := "finished"
 			if toolErr != nil {
@@ -478,7 +559,22 @@ func (c *Client) Prompt(parent context.Context, text string, images []Image) (tu
 			}
 			c.emit(Event{Kind: "tool", ToolID: call.ID, Text: result, Status: status})
 		}
-		c.observeHook(ctx, "PostToolBatch", map[string]any{"tool_count": len(reply.Calls)})
+		batch, e := c.dispatchHook(ctx, "PostToolBatch", map[string]any{"tool_count": len(reply.Calls), "tool_calls": hookCalls})
+		if e != nil && ctx.Err() == nil {
+			c.emit(Event{Kind: "notice", Text: e.Error()})
+		}
+		if stopReason == "" {
+			stopReason = batch.Stop
+		}
+		if stopReason != "" {
+			c.emit(Event{Kind: "notice", Text: "Hook stopped the turn: " + stopReason})
+			return nil
+		}
+		if note := hookNote("PostToolBatch", "", batch.Context); note != "" {
+			if err := c.add(conversation.Message{Role: "user", Recovery: true, Text: note}); err != nil {
+				return err
+			}
+		}
 	}
 	return errors.New("stopped after 40 model steps; inspect the chat before continuing")
 }
@@ -501,9 +597,15 @@ func (c *Client) Fork() (Summary, error) {
 	if c.done != nil {
 		return Summary{}, errors.New("chat is busy")
 	}
-	j := c.j
+	return forkJournal(c.j)
+}
+
+func forkJournal(j journal) (Summary, error) {
 	j.ID = makeID()
 	j.Changes = nil
+	j.WorkerProfile = nil
+	j.AgentInstructions = ""
+	j.AgentMail = nil
 	j.Children = nil
 	j.ParentID, j.AgentName, j.AgentStatus, j.AgentResult, j.AgentCallID = "", "", "", "", ""
 	j.Title = clampText("Fork · "+j.Title, 160)
@@ -524,5 +626,18 @@ func (c *Client) Stats() string {
 		calls += len(m.Calls)
 		pics += len(m.Images)
 	}
-	return fmt.Sprintf("%d user turns · %d tool calls · %d images", turns, calls, pics)
+	summary := fmt.Sprintf("%d user turns · %d tool calls · %d images", turns, calls, pics)
+	if _, file, err := journalPaths(c.ID); err == nil {
+		if info, err := os.Stat(file); err == nil {
+			size := float64(info.Size())
+			unit := "KiB"
+			size /= 1024
+			if size >= 1024 {
+				size /= 1024
+				unit = "MiB"
+			}
+			summary += fmt.Sprintf(" · %.1f %s on disk", size, unit)
+		}
+	}
+	return summary
 }

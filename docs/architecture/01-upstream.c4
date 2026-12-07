@@ -29,12 +29,16 @@ model {
     hosts = tools 'Tool execution' {
       description 'Built-in tools, file mutations, shell, subagents and MCP through the MCP host.'
     }
+    mods = store 'Mod packages' {
+      description 'A manifest and package directories declare providers, MCP servers, skills, agent profiles and themes.'
+    }
     journal = store 'Session store' {
       description 'The v2 session adapter persists turn pieces, commits, interruptions and referenced blobs.'
     }
   }
   developer -> fx.terminal 'Messages and decisions'
   fx.terminal -> fx.worker 'Submit a turn or answer a request'
+  fx.mods -> fx.worker 'Provide enabled extensions'
   fx.worker -> fxProvider 'Stream a model step'
   fx.worker -> fx.admission 'Check tool and lifecycle events'
   fx.admission -> fx.terminal 'Request a decision'

@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"deltafx/internal/mods"
 	"deltafx/internal/profile"
 )
 
@@ -133,6 +134,10 @@ func (c Catalog) List() ([]Skill, error) {
 		roots = append(roots, root{filepath.Join(c.Workspace, filepath.FromSlash(ref)), "workspace/" + ref, false})
 	}
 	roots = append(roots, root{c.Managed, "Δf profile", true})
+	bundles, modErr := mods.Enabled()
+	for _, bundle := range bundles {
+		roots = append(roots, root{filepath.Join(bundle.Root, "skills"), "mod " + bundle.Name, false})
+	}
 	legacy := os.Getenv("FX_HOME")
 	if legacy == "" {
 		legacy = filepath.Join(c.Home, ".fx")
@@ -144,6 +149,9 @@ func (c Catalog) List() ([]Skill, error) {
 	seen := map[string]bool{}
 	var list []Skill
 	var errs []error
+	if modErr != nil {
+		errs = append(errs, modErr)
+	}
 	for _, root := range roots {
 		entries, err := os.ReadDir(root.path)
 		if err != nil {

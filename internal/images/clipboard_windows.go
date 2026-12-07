@@ -73,16 +73,35 @@ func Clipboard() ([]Image, error) {
 			paths, err = clipboardFiles()
 			return err
 		}
-		name, _ := windows.UTF16PtrFromString("PNG")
-		format, _, _ := regFormat.Call(uintptr(unsafe.Pointer(name)))
-		if format != 0 && available(format) {
-			raw, err = readMemory(format, 20<<20)
-			if err == nil || !available(cfBitmap) {
-				return err
+		for _, name := range []string{"PNG", "image/png"} {
+			wide, _ := windows.UTF16PtrFromString(name)
+			format, _, _ := regFormat.Call(uintptr(unsafe.Pointer(wide)))
+			if format != 0 && available(format) {
+				raw, err = readMemory(format, 20<<20)
+				if err == nil {
+					return nil
+				}
+			}
+		}
+		// Some screenshot tools publish packed DIBs without a PNG or HBITMAP.
+		for _, format := range []uintptr{17, 8} {
+			if !available(format) {
+				continue
+			}
+			var data []byte
+			data, err = readMemory(format, 4*maxClipboardPixels+64<<10)
+			if err == nil {
+				pixels, err = decodeDIB(data)
+				if err == nil {
+					return nil
+				}
 			}
 		}
 		if available(cfBitmap) {
 			pixels, err = clipboardBitmap()
+			return err
+		}
+		if err != nil {
 			return err
 		}
 		return ErrNoImage

@@ -51,20 +51,39 @@ func modelOptions(s providers.Selection, model, effort string) []ConfigOption {
 // InspectSettings is read-only. In particular, opening a new workspace tab
 // must not create an empty journal or race its first user prompt.
 func InspectSettings(ctx context.Context, provider, session string) ([]ConfigOption, error) {
+	model, effort, err := storedSettings(session)
+	if err != nil {
+		return nil, err
+	}
+	s, err := providers.Discover(ctx, provider, model)
+	return modelOptions(s, model, effort), err
+}
+
+func storedSettings(session string) (string, string, error) {
 	var model, effort string
 	if session != "" {
 		dir, _, err := journalPaths(session)
 		if err != nil {
-			return nil, err
+			return "", "", err
 		}
 		header, err := readSummary(dir, session)
 		if err != nil {
-			return nil, err
+			return "", "", err
 		}
 		model, effort = header.Model, header.Effort
 	}
-	s, err := providers.Discover(ctx, provider, model)
-	return modelOptions(s, model, effort), err
+	return model, effort, nil
+}
+func CachedSettings(provider, session string) []ConfigOption {
+	model, effort, err := storedSettings(session)
+	if err != nil {
+		return nil
+	}
+	s, ok := providers.DisplayCatalog(provider, model)
+	if !ok {
+		return nil
+	}
+	return modelOptions(s, model, effort)
 }
 
 func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOption, error) {
@@ -79,10 +98,11 @@ func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOpti
 	next := c.j
 	if key == "mode" {
 		if c.j.ParentID != "" {
-			if value != "" && value != "read-only" {
-				return nil, errors.New("worker conversations are read-only")
+			mode := c.workerAccess()
+			if value != "" && value != mode {
+				return nil, errors.New("change the permission mode in the parent chat")
 			}
-			return []ConfigOption{{ID: "mode", Name: "Tool permissions", CurrentValue: "read-only", Options: []ConfigValue{{Value: "read-only", Name: "Read only"}}}}, nil
+			return []ConfigOption{{ID: "mode", Name: "Parent permission mode", CurrentValue: mode, Options: []ConfigValue{{Value: mode, Name: mode + " · inherited"}}}}, nil
 		}
 		if value != "" {
 			if value != "ask" && value != "read-only" {
@@ -100,7 +120,11 @@ func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOpti
 		}
 		return []ConfigOption{{ID: "mode", Name: "Tool permissions", CurrentValue: next.Mode, Options: []ConfigValue{{Value: "ask", Name: "Ask before changes and MCP calls"}, {Value: "read-only", Name: "Read only"}}}}, nil
 	}
-	s, err := providers.Discover(ctx, next.Provider, next.Model)
+	queryModel := next.Model
+	if key == "model" && value != "" && strings.HasPrefix(next.Provider, "mod/") {
+		queryModel = value
+	}
+	s, err := providers.Discover(ctx, next.Provider, queryModel)
 	if err != nil {
 		return nil, err
 	}
@@ -144,9 +168,11 @@ func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOpti
 	if key == "model" {
 		oldValue, newValue = c.j.Model, next.Model
 	}
-	fields := map[string]any{"source": "user", "key": key, "old_value": oldValue, "new_value": newValue}
-	if err := c.runHook(ctx, "ConfigChange", fields); err != nil {
-		return nil, err
+	if key == "effort" && oldValue != newValue {
+		fields := map[string]any{"source": "effort", "key": key, "old_value": oldValue, "new_value": newValue}
+		if err := c.runHook(ctx, "ConfigChange", fields); err != nil {
+			return nil, err
+		}
 	}
 	modelFields := map[string]any{"old_model": c.j.Model, "new_model": next.Model}
 	if key == "model" && oldValue != newValue {

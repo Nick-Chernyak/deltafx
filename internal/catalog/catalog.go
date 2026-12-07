@@ -4,6 +4,7 @@ package catalog
 import (
 	"crypto/rand"
 	"deltafx/internal/profile"
+	"deltafx/internal/providers"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -172,7 +173,7 @@ func newID() string {
 	return hex.EncodeToString(b[:])
 }
 
-func validProvider(p string) bool { return p == "claude" || p == "codex" }
+func validProvider(p string) bool { return providers.IsProviderRef(p) }
 
 func (s *Store) Workspace(path, provider string) (State, error) {
 	if !validProvider(provider) {
@@ -252,6 +253,29 @@ func (s *Store) Select(workspace, chat string) error {
 		return errors.New("chat not found")
 	})
 	return err
+}
+
+// Claim serializes the first write from multiple windows opening the same tab.
+// The creator only runs after the current on-disk tab has been rechecked.
+func (s *Store) Claim(id string, create func() (string, error)) (string, error) {
+	var session string
+	err := s.changeChat(id, func(c *Chat) error {
+		session = c.Session
+		if session != "" {
+			return nil
+		}
+		if c.Legacy != "" {
+			return errors.New("legacy chat needs importing")
+		}
+		var err error
+		session, err = create()
+		if err != nil {
+			return err
+		}
+		c.Session, c.Pending = session, true
+		return nil
+	})
+	return session, err
 }
 
 func (s *Store) Bind(id, session string) error {

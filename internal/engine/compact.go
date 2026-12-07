@@ -29,14 +29,30 @@ func (j *journal) savedCheckpoint() checkpoint {
 	return *cp
 }
 
+func hookHistory(history []conversation.Message) []conversation.Message {
+	for i, m := range history {
+		if m.ModelText != nil {
+			result := append([]conversation.Message(nil), history...)
+			for k := i; k < len(result); k++ {
+				if result[k].ModelText != nil {
+					result[k].Text = *result[k].ModelText
+					result[k].ModelText = nil
+				}
+			}
+			return result
+		}
+	}
+	return history
+}
+
 func (j *journal) modelHistory() []conversation.Message {
 	cp := j.savedCheckpoint()
 	if cp.Through == 0 {
-		return j.Messages
+		return hookHistory(j.Messages)
 	}
 	messages := make([]conversation.Message, 1, 1+len(j.Messages)-cp.Through)
 	messages[0] = conversation.Message{Role: "user", Text: "Historical context summarized from earlier turns by Δf. Use read_tool_result with search to find the original records.\n" + cp.Notes}
-	return append(messages, j.Messages[cp.Through:]...)
+	return append(messages, hookHistory(j.Messages[cp.Through:])...)
 }
 
 // Keep up to four recent turns, as in FX. Cut only immediately before a user
@@ -132,7 +148,12 @@ func (c *Client) compactContext(ctx context.Context, focus, trigger string) (str
 		return "No older turns to compact. The recent conversation fits in context.", nil
 	}
 	system := summaryPrompt
-	if err := c.runHook(ctx, "PreCompact", map[string]any{"trigger": trigger, "custom_instructions": focus}); err != nil {
+	pre, e := c.dispatchHook(ctx, "PreCompact", map[string]any{"trigger": trigger, "custom_instructions": focus})
+	if e != nil {
+		return "", e
+	}
+	focus = joinHookNotes(focus, pre.Context)
+	if err := pre.Blocked(); err != nil {
 		return "", err
 	}
 	if focus = strings.TrimSpace(focus); focus != "" {
@@ -151,6 +172,10 @@ func (c *Client) compactContext(ctx context.Context, focus, trigger string) (str
 		textBytes, imageBytes := 0, 0
 		for i < cut {
 			m := c.j.Messages[i]
+			if m.ModelText != nil {
+				m.Text = *m.ModelText
+				m.ModelText = nil
+			}
 			images := m.Images
 			m.Images = nil
 			m.SavedOutput = ""
@@ -194,6 +219,12 @@ func (c *Client) compactContext(ctx context.Context, focus, trigger string) (str
 		return "", err
 	}
 	c.j = next
-	c.observeHook(ctx, "PostCompact", map[string]any{"trigger": trigger, "compacted_records": cut - prev.Through})
+	removed := 0
+	for _, m := range c.j.Messages[prev.Through:cut] {
+		if m.Role == "user" && !m.Recovery {
+			removed++
+		}
+	}
+	c.observeHook(ctx, "PostCompact", map[string]any{"trigger": trigger, "compacted_records": cut - prev.Through, "removed_turns": removed, "summary_bytes": len(notes)})
 	return fmt.Sprintf("Summarized %d older records. Kept %d recent records in model context. Full transcript saved.", cut-prev.Through, len(c.j.Messages)-cut), nil
 }

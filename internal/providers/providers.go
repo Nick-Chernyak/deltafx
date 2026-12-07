@@ -76,6 +76,9 @@ func Complete(parent context.Context, req conversation.Request, chunk func(strin
 	case "codex":
 		return codexComplete(ctx, req, chunk)
 	default:
+		if IsProviderRef(req.Provider) {
+			return configuredComplete(ctx, req, chunk)
+		}
 		return conversation.Reply{}, errors.New("unknown provider")
 	}
 }

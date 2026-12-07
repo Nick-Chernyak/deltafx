@@ -11,9 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -29,14 +27,15 @@ var matchField = map[string]string{
 	"PreCompact": "trigger", "PostCompact": "trigger",
 	"SubagentStart": "", "SubagentStop": "", "Notification": "notification_type", "ConfigChange": "source", "PreModelSwitch": "", "PostModelSwitch": "",
 }
+var validID = regexp.MustCompile("^[A-Za-z0-9_.:-]{1,128}$")
 var names = regexp.MustCompile("^[a-zA-Z0-9_:-]+(\\|[a-zA-Z0-9_:-]+)*$")
 
 type command struct {
-	Event, Matcher, ID, Script string
-	BlockOnFailure             bool
-	Argv                       []string
-	Timeout                    time.Duration
-	Match                      *regexp.Regexp
+	Event, Matcher, ID, Script, Source string
+	BlockOnFailure, RequestedAsync     bool
+	Argv                               []string
+	Timeout                            time.Duration
+	Match                              *regexp.Regexp
 }
 type source struct {
 	name string
@@ -83,14 +82,29 @@ func readConfig(c *config) error {
 		return err
 	}
 	hash := sha256.New()
+	// A grant reviewed by the observer-only implementation cannot authorize rewrites or tool approval.
+	fmt.Fprintln(hash, "FX hook response protocol v2")
 	fmt.Fprintf(hash, "%q %d:%d:%d:%d\n", strings.ToLower(c.dir), info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow, info.CreationTime.Nanoseconds())
-	for _, name := range []string{filepath.Join(home, "hooks.json"), filepath.Join(".fx", "hooks.json"), filepath.Join(".dfx", "hooks.json")} {
+	type candidate struct{ name, layer string }
+	candidates := []candidate{{filepath.Join(home, "hooks.json"), "profile"}, {filepath.Join(".fx", "hooks.json"), "project"}, {filepath.Join(".dfx", "hooks.json"), "project"}}
+	seen := map[string]bool{}
+	for i := 0; i < len(candidates); i++ {
+		entry := candidates[i]
+		name := entry.name
+		absolute := name
+		if !filepath.IsAbs(name) {
+			absolute = filepath.Join(c.dir, name)
+		}
+		key := strings.ToLower(absolute)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		var f *os.File
 		if filepath.IsAbs(name) {
 			f, err = os.Open(name)
 		} else {
 			f, err = root.Open(name)
-			name = filepath.Join(c.dir, name)
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -98,21 +112,61 @@ func readConfig(c *config) error {
 		if err != nil {
 			return err
 		}
-		inf, statErr := f.Stat()
-		if statErr != nil || !inf.Mode().IsRegular() {
+		inf, err := f.Stat()
+		if err != nil || !inf.Mode().IsRegular() {
 			f.Close()
-			return fmt.Errorf("hook source %q must be a regular file", name)
+			return fmt.Errorf("hook source %q must be a regular file", absolute)
 		}
-		data, e := io.ReadAll(io.LimitReader(f, (512<<10)+1))
+		data, err := io.ReadAll(io.LimitReader(f, (512<<10)+1))
 		f.Close()
-		if e != nil {
-			return e
+		if err != nil {
+			return err
 		}
 		if len(data) > 512<<10 {
-			return fmt.Errorf("hook source %q exceeds 512 KiB", name)
+			return fmt.Errorf("hook source %q exceeds 512 KiB", absolute)
 		}
-		fmt.Fprintf(hash, "%q %x\n", strings.ToLower(name), sha256.Sum256(data))
-		c.sources = append(c.sources, source{name, data})
+		var doc struct {
+			Hooks          json.RawMessage
+			ClaudeSettings bool `json:"claude_settings"`
+			Workspaces     map[string]struct{ Hooks json.RawMessage }
+		}
+		if err = json.Unmarshal(data, &doc); err != nil {
+			return fmt.Errorf("read %s: %w", absolute, err)
+		}
+		if entry.layer == "profile" && doc.ClaudeSettings {
+			userHome, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			candidates = append(candidates, candidate{filepath.Join(userHome, ".claude", "settings.json"), "claude"}, candidate{filepath.Join(".claude", "settings.json"), "claude"}, candidate{filepath.Join(".claude", "settings.local.json"), "claude"})
+		}
+		if entry.layer == "claude" && doc.Hooks == nil {
+			continue
+		}
+		fmt.Fprintf(hash, "%q %x\n", key, sha256.Sum256(data))
+		add := func(label string, groups json.RawMessage) {
+			wrapped := append([]byte(`{"hooks":`), groups...)
+			wrapped = append(wrapped, '}')
+			c.sources = append(c.sources, source{label, wrapped})
+		}
+		if doc.Hooks != nil {
+			add(absolute, doc.Hooks)
+		}
+		if entry.layer == "profile" {
+			// Different spellings of the same workspace retain a deterministic load order.
+			var keys []string
+			for path := range doc.Workspaces {
+				if filepath.IsAbs(path) && strings.EqualFold(filepath.Clean(path), c.dir) {
+					keys = append(keys, path)
+				}
+			}
+			sort.Strings(keys)
+			for _, path := range keys {
+				if h := doc.Workspaces[path].Hooks; h != nil {
+					add(absolute+" ["+path+"]", h)
+				}
+			}
+		}
 	}
 	c.digest = fmt.Sprintf("%x", hash.Sum(nil))
 	return nil
@@ -133,7 +187,7 @@ func parse(s source) ([]command, error) {
 		}
 	}
 	decoder := json.NewDecoder(bytes.NewReader(s.data))
-	decoder.DisallowUnknownFields()
+	// Claude settings may also carry CLI-specific command metadata.
 	if err := decoder.Decode(&doc); err != nil {
 		return nil, fmt.Errorf("%s: %w", s.name, err)
 	}
@@ -152,6 +206,9 @@ func parse(s source) ([]command, error) {
 			return nil, fmt.Errorf("%s: unsupported hook event %q", s.name, name)
 		}
 		for _, group := range doc.Hooks[name] {
+			if len(group.Matcher) > 1024 {
+				return nil, fmt.Errorf("%s: matcher exceeds 1024 bytes", name)
+			}
 			var match *regexp.Regexp
 			if group.Matcher != "" && group.Matcher != "*" {
 				if field == "" {
@@ -172,9 +229,7 @@ func parse(s source) ([]command, error) {
 					return nil, fmt.Errorf("%s: expected a command hook", name)
 				}
 				h := command{Event: name, ID: v.ID, Matcher: group.Matcher, Timeout: time.Minute, Match: match}
-				if v.Async {
-					return nil, errors.New("only synchronous command hooks are supported")
-				}
+				h.RequestedAsync = v.Async
 				if v.OnFailure != "" && v.Failure != "" && v.OnFailure != v.Failure {
 					return nil, errors.New("on_failure and onFailure disagree")
 				}
@@ -208,32 +263,60 @@ func parse(s source) ([]command, error) {
 				if len(out) >= 256 {
 					return nil, errors.New("hook file exceeds 256 commands")
 				}
+				h.Source = s.name
+				if h.ID == "" {
+					key := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%d", s.name, name, len(out))))
+					h.ID = fmt.Sprintf("%s-%x", name, key[:5])
+				}
+				if !validID.MatchString(h.ID) {
+					return nil, fmt.Errorf("%s: invalid hook ID %q", s.name, h.ID)
+				}
 				out = append(out, h)
 			}
 		}
 	}
 	return out, nil
 }
-func (c config) trustedDigest() (string, error) {
+
+type grant struct {
+	Workspace string
+	Digest    string
+	Disabled  map[string]bool
+}
+
+func (c config) grant() (grant, error) {
+	var g grant
 	b, err := os.ReadFile(c.approval)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return g, nil
 	}
 	if err != nil {
-		return "", err
+		return g, err
 	}
 	b, err = winsecret.Seal(b, false)
 	if err != nil {
-		return "", err
+		return g, err
 	}
-	workspace, digest, ok := strings.Cut(string(b), "\x00")
-	if !ok || !strings.EqualFold(workspace, c.dir) || len(digest) != 64 {
-		return "", errors.New("invalid hook approval")
+	if err = json.Unmarshal(b, &g); err != nil {
+		// Previous versions stored a path and digest separated by NUL.
+		var ok bool
+		g.Workspace, g.Digest, ok = strings.Cut(string(b), "\x00")
+		if !ok {
+			return grant{}, errors.New("invalid hook approval")
+		}
 	}
-	return digest, nil
+	if !strings.EqualFold(g.Workspace, c.dir) || len(g.Digest) != 64 {
+		return grant{}, errors.New("invalid hook approval")
+	}
+	return g, nil
 }
-func (c config) saveApproval() error {
-	b, err := winsecret.Seal([]byte(c.dir+"\x00"+c.digest), true)
+
+func (c config) saveApproval(g grant) error {
+	b, err := json.Marshal(g)
+	if err != nil {
+		return err
+	}
+	b, err = winsecret.Seal(b, true)
 	if err != nil {
 		return err
 	}
@@ -259,71 +342,40 @@ func (c config) saveApproval() error {
 	}
 	return profile.Replace(f.Name(), c.approval)
 }
-func Manage(workspace, arg string) (string, error) {
-	c, err := paths(workspace)
-	if err != nil {
-		return "", err
-	}
-	words := strings.Fields(arg)
-	if slices.Equal(words, []string{"revoke"}) {
-		err = os.Remove(c.approval)
-		if errors.Is(err, os.ErrNotExist) {
-			err = nil
-		}
-		return "Workspace hook approval removed.", err
-	}
-	if err = readConfig(&c); err != nil {
-		return "", err
-	}
-	if len(c.sources) == 0 {
-		return "No hook files found. Add .dfx/hooks.json in this workspace, then review it here.", nil
-	}
-	var view strings.Builder
-	total := 0
-	for _, s := range c.sources {
-		items, err := parse(s)
+func (c config) commands() ([]command, error) {
+	var all []command
+	seen := map[string]bool{}
+	for _, src := range c.sources {
+		items, err := parse(src)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		fmt.Fprintf(&view, "%q\n", s.name)
-		for _, v := range items {
-			args := strconv.QuoteToASCII(v.Script)
-			if v.Argv != nil {
-				quoted := make([]string, len(v.Argv))
-				for i, arg := range v.Argv {
-					quoted[i] = strconv.QuoteToASCII(arg)
-				}
-				args = "[" + strings.Join(quoted, ", ") + "]"
+		for _, h := range items {
+			if seen[h.ID] {
+				return nil, fmt.Errorf("hook ID %q appears twice", h.ID)
 			}
-			failure := "continue"
-			if v.BlockOnFailure {
-				failure = "block"
+			seen[h.ID] = true
+		}
+		all = append(all, items...)
+	}
+	return all, nil
+}
+
+var toolAliases = map[string][]string{
+	"shell": {"Bash"}, "read_file": {"Read"}, "edit_file": {"Edit", "MultiEdit"}, "write_file": {"Write"}, "glob_files": {"Glob"}, "grep_files": {"Grep"},
+	"web_fetch": {"WebFetch"}, "web_search": {"WebSearch"}, "subagent": {"Task", "Agent"}, "ask_user_question": {"AskUserQuestion"}, "skill": {"Skill"},
+}
+
+func (h command) matches(value string) bool {
+	if h.Match == nil || h.Match.MatchString(value) {
+		return true
+	}
+	if matchField[h.Event] == "tool_name" {
+		for _, alias := range toolAliases[value] {
+			if h.Match.MatchString(alias) {
+				return true
 			}
-			fmt.Fprintf(&view, "  %s  matcher=%q  timeout=%v  on_failure=%s  %s\n", v.Event, v.Matcher, v.Timeout, failure, args)
 		}
-		total += len(items)
 	}
-	if total == 0 {
-		return "No command hooks configured.", nil
-	}
-	token := c.digest[:24]
-	if len(words) > 0 {
-		if !slices.Equal(words, []string{"trust", token}) {
-			return "", errors.New("review the current commands with /hooks and use the exact trust token shown")
-		}
-		if err := c.saveApproval(); err != nil {
-			return "", err
-		}
-		return "Enabled reviewed hook commands for this workspace. /hooks revoke disables them.", nil
-	}
-	approved, err := c.trustedDigest()
-	if err != nil {
-		return "", fmt.Errorf("read approval: %w; use /hooks revoke", err)
-	}
-	if approved == c.digest {
-		view.WriteString("\nEnabled for this workspace. /hooks revoke disables these commands.")
-	} else {
-		fmt.Fprintf(&view, "\nDisabled. Review commands and any scripts they invoke. To run these as your Windows user, enter /hooks trust %s", token)
-	}
-	return view.String(), nil
+	return false
 }

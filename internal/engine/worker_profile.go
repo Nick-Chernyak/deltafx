@@ -1,0 +1,284 @@
+package engine
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"deltafx/internal/mods"
+)
+
+// The selected profile is captured with the worker journal. A resumed worker
+// keeps its original tools and instructions; changing a mod affects new workers.
+type workerProfile struct {
+	Parent                                   *workerProfile `json:"parent,omitempty"`
+	Name, Source, Description, Model, Effort string
+	Tools                                    []string `json:"tools"`
+	Servers                                  []string `json:"mcp_servers"`
+	PromptMode                               string   `json:"prompt"`
+	Text                                     string   `json:"text,omitempty"`
+}
+
+func accepts(entries []string, name string) bool {
+	return entries == nil || (!slices.Contains(entries, "!"+name) && (slices.Contains(entries, "*") || slices.Contains(entries, name)))
+}
+
+func (c *Client) allowsWorkerTool(name string) bool {
+	if c.j.ParentID == "" {
+		return true
+	}
+	return c.j.WorkerProfile.allows(name)
+}
+
+func inheritWorkerProfile(p, parent *workerProfile) *workerProfile {
+	if parent == nil {
+		return p
+	}
+	if p == nil {
+		p = &workerProfile{}
+	}
+	p.Parent = parent
+	return p
+}
+
+func (p *workerProfile) allowsServer(server string) bool {
+	if p == nil {
+		return true
+	}
+	if !p.Parent.allowsServer(server) || !accepts(p.Servers, server) {
+		return false
+	}
+	if p.allows("mcp_select_tool") {
+		return true
+	}
+	for _, tool := range p.Tools {
+		if strings.HasPrefix(tool, "mcp__"+server+"__") {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *workerProfile) allows(name string) bool {
+	if p != nil && !p.Parent.allows(name) {
+		return false
+	}
+	switch name {
+	case "list_files":
+		name = "glob_files"
+	case "run_command":
+		name = "shell"
+	case "skill_search":
+		name = "capability_search"
+	}
+	if p == nil {
+		return true
+	}
+	if strings.HasPrefix(name, "mcp__") {
+		server, _, ok := strings.Cut(strings.TrimPrefix(name, "mcp__"), "__")
+		return ok && accepts(p.Servers, server) && !slices.Contains(p.Tools, "!"+name) && (accepts(p.Tools, name) || p.allows("mcp_select_tool"))
+	}
+	if name == "toolbox" && !slices.Contains(p.Tools, "!toolbox") {
+		for _, hidden := range []string{"skill", "capability_search", "mcp_select_tool", "vision", "read_tool_result", "install_skill"} {
+			if accepts(p.Tools, hidden) {
+				return true
+			}
+		}
+	}
+	if (name == "skill" || name == "capability_search" || name == "mcp_select_tool") && !slices.Contains(p.Tools, "!"+name) && accepts(p.Tools, "toolbox") {
+		return true
+	}
+	return accepts(p.Tools, name)
+}
+
+func (c *Client) workerPrompt(base string) string {
+	if p := c.j.WorkerProfile; p != nil && p.Text != "" {
+		if p.PromptMode == "replace" {
+			base = p.Text + "\nFor questions about Δf or FX, use local help and source."
+		} else {
+			base += "\n" + p.Text
+		}
+	}
+	if c.j.AgentInstructions != "" {
+		base += "\nInstructions for this assignment:\n" + c.j.AgentInstructions
+	}
+	return base
+}
+
+type profileFolder struct{ root, dir, source string }
+
+func profileFolders(workspace string) ([]profileFolder, error) {
+	home, err := ProfileDir()
+	if err != nil {
+		return nil, err
+	}
+	dirs := []profileFolder{{home, "agents", "home"}}
+	bundles, err := mods.Enabled()
+	if err != nil {
+		return nil, err
+	}
+	for _, b := range bundles {
+		dirs = append(dirs, profileFolder{b.Root, "agents", "mod " + b.Name})
+	}
+	return append(dirs, profileFolder{workspace, ".fx/agents", "project"}), nil
+}
+
+func readProfileText(root *os.Root, path string, limit int64) (string, error) {
+	f, err := root.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() || st.Size() > limit {
+		return "", errors.New("profile file exceeds its limit or is not a regular file")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return "", err
+	}
+	if int64(len(b)) > limit || !utf8.Valid(b) {
+		return "", errors.New("invalid or oversized profile file")
+	}
+	return string(b), nil
+}
+
+func loadWorkerProfile(workspace, name string) (*workerProfile, error) {
+	if name == "" || name == "main" {
+		return nil, nil
+	}
+	if !childName.MatchString(name) {
+		return nil, errors.New("invalid profile name")
+	}
+	folders, err := profileFolders(workspace)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range folders {
+		root, err := os.OpenRoot(d.root)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		dir := filepath.Join(d.dir, name)
+		raw, err := readProfileText(root, filepath.Join(dir, "profile.json"), 64<<10)
+		if errors.Is(err, os.ErrNotExist) {
+			root.Close()
+			continue
+		}
+		if err != nil {
+			root.Close()
+			return nil, err
+		}
+		var p workerProfile
+		if err = json.Unmarshal([]byte(raw), &p); err != nil {
+			root.Close()
+			return nil, err
+		}
+		p.Text, err = readProfileText(root, filepath.Join(dir, "prompt.md"), 256<<10)
+		root.Close()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		p.Name, p.Source, p.Parent = name, d.source, nil
+		if strings.TrimSpace(p.Description) == "" || (p.PromptMode != "" && p.PromptMode != "append" && p.PromptMode != "replace") {
+			return nil, fmt.Errorf("invalid description or prompt mode in profile %s", name)
+		}
+		return &p, nil
+	}
+	if name == "agent" {
+		return nil, nil
+	}
+	return nil, fmt.Errorf("unknown worker profile %q", name)
+}
+
+func WorkerProfiles(workspace string) (string, error) {
+	folders, err := profileFolders(workspace)
+	if err != nil {
+		return "", err
+	}
+	choices := map[string]bool{"main": true, "agent": true}
+	for _, d := range folders {
+		root, err := os.OpenRoot(d.root)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		f, err := root.Open(d.dir)
+		if err != nil {
+			root.Close()
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", err
+		}
+		rows, err := f.ReadDir(-1)
+		f.Close()
+		root.Close()
+		if err != nil {
+			return "", err
+		}
+		for _, row := range rows {
+			if row.IsDir() && childName.MatchString(row.Name()) {
+				choices[row.Name()] = true
+			}
+		}
+	}
+	var names []string
+	for name := range choices {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var out strings.Builder
+	for _, name := range names {
+		p, err := loadWorkerProfile(workspace, name)
+		if err != nil {
+			return "", err
+		}
+		if p == nil {
+			fmt.Fprintf(&out, "%s · inherit parent settings\n", name)
+		} else {
+			fmt.Fprintf(&out, "%s · %s · %s\n", name, p.Source, p.Description)
+		}
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+// Read the small parent header instead of loading attachments on every call.
+// Check every parent link, including after a human approves a delayed request.
+func (c *Client) workerAccess() string {
+	if c.j.ParentID == "" {
+		return c.j.Mode
+	}
+	parent, name, id := c.j.ParentID, c.j.AgentName, c.ID
+	for depth := 0; depth < 4 && parent != ""; depth++ {
+		dir, _, err := journalPaths(parent)
+		if err != nil {
+			return "read-only"
+		}
+		var mode, agent string
+		var children map[string]string
+		s, err := readSessionHeader(dir, parent, map[string]any{"mode": &mode, "children": &children, "agentName": &agent})
+		if err != nil || !strings.EqualFold(s.Workspace, c.j.Workspace) || s.Provider != c.j.Provider || children[name] != id || mode != "ask" {
+			return "read-only"
+		}
+		if s.ParentID == "" {
+			return mode
+		}
+		parent, id, name = s.ParentID, parent, agent
+	}
+	return "read-only"
+}

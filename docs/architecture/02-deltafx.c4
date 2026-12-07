@@ -16,13 +16,19 @@ model {
       description 'Chat navigation, image attachments, streaming output, model settings and interactive decisions.'
     }
     engine = runtime 'Go harness' {
-      description 'Builds the model context, runs tool admission, coordinates read-only workers and compacts history into checkpoints.'
+      description 'Builds the model context, runs tool admission, coordinates named workers and compacts history into checkpoints.'
     }
     admission = runtime 'Permissions and hooks' {
-      description 'Checks read-only mode and exact workspace or global rules. Local command hooks require a workspace grant for the digest of the reviewed configuration.'
+      description 'Checks read-only mode and exact workspace or global rules. Reviewed lifecycle hooks can rewrite the prompt, tool input and result, add context, or request a fresh decision.'
+    }
+    workers = runtime 'Named workers' {
+      description 'Child Go clients inherit the parent permission mode, use a selected profile and own their transcript and undo records.'
+    }
+    mods = store 'Enabled mods' {
+      description 'Reviewed local snapshots contribute skills, worker profiles, themes, MCP servers and model providers.'
     }
     adapters = runtime 'Provider adapters' {
-      description 'Translate the same conversation contract into Claude Code structured output or Codex Responses events.'
+      description 'Translate the same conversation contract into Claude Code structured output, Codex Responses events or a configured model protocol.'
     }
     hosts = tools 'Go tool execution' {
       description 'Dispatches file and image reads, undoable edits, PowerShell jobs, web requests and MCP calls. Monitors publish activity while the chat is open.'
@@ -37,13 +43,17 @@ model {
   dfx.engine -> dfx.admission 'Check effective operation and lifecycle'
   dfx.admission -> dfx.terminal 'Request a decision'
   dfx.admission -> hookProgram 'Run reviewed commands'
+  dfx.engine -> dfx.workers 'Delegate tasks and collect reports'
+  dfx.workers -> dfx.admission 'Review child actions in the owning chat'
+  dfx.workers -> dfx.journal 'Save child transcript and undo'
+  dfx.mods -> dfx.engine 'Supply reviewed extension declarations'
   dfx.engine -> dfx.hosts 'Execute admitted calls'
   dfx.engine -> dfx.journal 'Save and replay messages'
   dfx.adapters -> claudeCLI 'Completions and hosted search over stdio'
   dfx.adapters -> codexCLI 'Model discovery and sign-in state'
   dfx.adapters -> codexService 'Authenticated Responses stream'
   dfx.hosts -> projectFiles 'Inspect and change workspace files'
-  dfx.hosts -> mcpPeer 'stdio or Streamable HTTP'
+  dfx.hosts -> mcpPeer 'stdio, Streamable HTTP or SSE'
   dfx.hosts -> dfx.adapters 'Run an approved provider search'
   dfx.hosts -> publicSites 'Fetch an approved URL'
 }
@@ -57,26 +67,28 @@ views {
   }
   dynamic view deltaEdit {
     title '04 · Δf / an approved edit'
-    description 'Example with Claude Code. The Codex adapter feeds typed proposals into the same Go loop.'
+    description 'A named worker proposes an edit via Claude Code. The parent chat handles the decision.'
     variant sequence
     developer -> dfx.terminal 'Submit task'
     dfx.terminal -> dfx.engine 'Send text and attached images'
     dfx.engine -> dfx.journal 'Save user message'
-    dfx.engine -> dfx.adapters 'Send context and tool schemas'
+    dfx.engine -> dfx.workers 'Start a named assignment'
+    dfx.workers -> dfx.adapters 'Send worker context and tool schemas'
     dfx.adapters -> claudeCLI 'Request a structured completion'
     claudeCLI -> dfx.adapters 'Return edit_file proposal'
-    dfx.adapters -> dfx.engine 'Return typed call'
-    dfx.engine -> dfx.journal 'Save proposed call'
-    dfx.engine -> dfx.admission 'Check mode, rules and hook decision'
+    dfx.adapters -> dfx.workers 'Return typed call'
+    dfx.workers -> dfx.journal 'Save proposed call in worker journal'
+    dfx.workers -> dfx.admission 'Check parent mode, rules and hooks'
     dfx.admission -> dfx.terminal 'Show edit and request approval'
     developer -> dfx.terminal 'Allow this edit'
     dfx.terminal -> dfx.admission 'Answer pending request'
-    dfx.admission -> dfx.engine 'Allow proposed call'
-    dfx.engine -> dfx.hosts 'Execute edit_file'
-    dfx.hosts -> dfx.journal 'Save recovery record'
+    dfx.admission -> dfx.workers 'Allow reviewed call'
+    dfx.workers -> dfx.hosts 'Recheck permissions and execute edit_file'
+    dfx.hosts -> dfx.journal 'Save worker undo record'
     dfx.hosts -> projectFiles 'Replace one matching fragment'
-    dfx.hosts -> dfx.engine 'Return execution result'
-    dfx.engine -> dfx.journal 'Save tool result'
+    dfx.hosts -> dfx.workers 'Return execution result'
+    dfx.workers -> dfx.journal 'Save tool result and worker report'
+    dfx.workers -> dfx.engine 'Deliver report as tool output'
     dfx.engine -> dfx.adapters 'Continue with result'
     dfx.adapters -> dfx.engine 'Return final answer'
     dfx.engine -> dfx.terminal 'Deliver answer'

@@ -189,8 +189,19 @@ func manage(ctx context.Context, args []string, workspace string, w io.Writer) e
 		return errors.New("choose --global or --project for this name")
 	}
 	e := matches[0]
+	if verb != "remove" {
+		for _, candidate := range matches {
+			if candidate.Status == "configured" {
+				e = candidate
+				break
+			}
+		}
+	}
 	switch verb {
 	case "remove":
+		if e.modDir != "" {
+			return errors.New("this server belongs to a mod; use /mods disable or /mods remove with its bundle name")
+		}
 		path := s.path(e.Source == "project")
 		if err := mutate(path, func() (any, error) {
 			c, err := readConfig(path)

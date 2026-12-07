@@ -15,14 +15,15 @@ import (
 	"deltafx/internal/winproc"
 )
 
-// Keep draining large output while retaining only the first 32 KiB.
+// Keep draining both pipes even after their respective retention limits.
 type output struct {
 	buf      bytes.Buffer
 	overflow bool
+	limit    int
 }
 
 func (b *output) Write(p []byte) (int, error) {
-	n := min(len(p), 32<<10-b.buf.Len())
+	n := min(len(p), b.limit-b.buf.Len())
 	b.buf.Write(p[:n])
 	b.overflow = b.overflow || n < len(p)
 	return len(p), nil
@@ -31,50 +32,79 @@ func (b *output) Write(p []byte) (int, error) {
 // Run validates the workspace grant against the exact bytes it executes. A
 // project with no grant does not even have its hook configuration read.
 func Run(ctx context.Context, workspace, event string, input map[string]any) error {
+	outcome, err := Dispatch(ctx, workspace, event, input)
+	if err != nil {
+		return err
+	}
+	return outcome.Blocked()
+}
+
+func Dispatch(ctx context.Context, workspace, event string, input map[string]any) (Outcome, error) {
+	var outcome Outcome
 	c, err := paths(workspace)
 	if err != nil {
-		return err
+		return outcome, err
 	}
-	approved, err := c.trustedDigest()
+	g, err := c.grant()
 	if err != nil {
-		return fmt.Errorf("hook approval unreadable; use /hooks revoke: %w", err)
+		return outcome, fmt.Errorf("hook approval unreadable; use /hooks revoke: %w", err)
 	}
-	if approved == "" {
-		return nil
+	if g.Digest == "" {
+		return outcome, nil
 	}
 	if err = readConfig(&c); err != nil {
-		return err
+		return outcome, err
 	}
-	if approved != c.digest {
-		return errors.New("hook files changed. Review /hooks to trust them again, or use /hooks revoke")
+	if g.Digest != c.digest {
+		return outcome, errors.New("hook files changed. Review /hooks to trust them again, or use /hooks revoke")
 	}
-	field := matchField[event]
-	value, _ := input[field].(string)
-	for _, s := range c.sources {
-		items, err := parse(s)
+	value, _ := input[matchField[event]].(string)
+	items, err := c.commands()
+	if err != nil {
+		return Outcome{}, err
+	}
+	var ran int
+	for _, item := range items {
+		if g.Disabled[item.ID] || item.Event != event || !item.matches(value) {
+			continue
+		}
+		ran++
+		answer, err := invokeResult(ctx, c.dir, item, input)
+		if ctx.Err() != nil {
+			return Outcome{}, ctx.Err()
+		}
 		if err != nil {
-			return err
+			msg := fmt.Sprintf("%s hook %q: %v", event, item.ID, err)
+			answer = Outcome{Notices: []string{msg}}
+			if item.BlockOnFailure && canDeny(event) {
+				answer.Decision, answer.Reason = Deny, msg
+			}
 		}
-		for _, item := range items {
-			if item.Event != event || (item.Match != nil && !item.Match.MatchString(value)) {
-				continue
-			}
-			if err = invoke(ctx, c.dir, item, input); err != nil {
-				return fmt.Errorf("%s hook %q: %w", event, item.ID, err)
-			}
+		outcome.merge(answer)
+	}
+	if ran > 0 {
+		if err := c.logRun(event, ran, outcome); err != nil {
+			outcome.Notices = append(outcome.Notices, "Could not record hook run: "+err.Error())
 		}
 	}
-	return nil
+	return outcome, nil
 }
 func invoke(parent context.Context, dir string, h command, input map[string]any) error {
+	out, err := invokeResult(parent, dir, h, input)
+	if err != nil {
+		return err
+	}
+	return out.Blocked()
+}
+func invokeResult(parent context.Context, dir string, h command, input map[string]any) (Outcome, error) {
 	ctx, cancel := context.WithTimeout(parent, h.Timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return err
+		return Outcome{}, err
 	}
 	data, err := json.Marshal(input)
 	if err != nil {
-		return err
+		return Outcome{}, err
 	}
 	argv := h.Argv
 	if h.Script != "" {
@@ -85,13 +115,28 @@ func invoke(parent context.Context, dir string, h command, input map[string]any)
 	}
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = dir
+	// Isolate hook scope from any outer FX process, then provide the same
+	// project, event and session variables as the FX command protocol.
+	cmd.Env = []string{}
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(name) {
+		case "AI_AGENT", "FX_SESSION_ID", "FX_HOOK_EVENT", "FX_PROJECT_DIR", "CLAUDE_PROJECT_DIR":
+			continue
+		}
+		cmd.Env = append(cmd.Env, entry)
+	}
+	cmd.Env = append(cmd.Env, "AI_AGENT=fx", "FX_HOOK_EVENT="+h.Event, "FX_PROJECT_DIR="+dir, "CLAUDE_PROJECT_DIR="+dir)
+	if session, ok := input["session_id"].(string); ok && session != "" {
+		cmd.Env = append(cmd.Env, "FX_SESSION_ID="+session)
+	}
 	cmd.Stdin = bytes.NewReader(append(data, '\n'))
-	var out, diagnostic output
+	out, diagnostic := output{limit: 1 << 20}, output{limit: 64 << 10}
 	cmd.Stdout = &out
 	cmd.Stderr = &diagnostic
 	release, err := winproc.StartTree(cmd)
 	if err != nil {
-		return err
+		return Outcome{}, err
 	}
 	stop := sync.OnceFunc(release)
 	defer stop()
@@ -102,47 +147,26 @@ func invoke(parent context.Context, dir string, h command, input map[string]any)
 	case <-ctx.Done():
 		stop()
 		<-done
-		return ctx.Err()
+		return Outcome{}, ctx.Err()
+	}
+	if out.overflow || diagnostic.overflow {
+		return Outcome{}, errors.New("hook output exceeds 1 MiB stdout or 64 KiB stderr")
 	}
 	if err != nil {
 		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() != 2 && !h.BlockOnFailure {
-			return nil
+		if !errors.As(err, &exit) {
+			return Outcome{}, err
 		}
-		msg := strings.TrimSpace(diagnostic.buf.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return errors.New(msg)
-	}
-	if out.overflow {
-		return errors.New("hook output exceeds 32 KiB")
-	}
-	if len(bytes.TrimSpace(out.buf.Bytes())) == 0 {
-		return nil
-	}
-	var decision struct {
-		Continue                     *bool
-		Decision, Reason, StopReason string
-		HookSpecificOutput           struct{ HookEventName, PermissionDecision, PermissionDecisionReason string }
-	}
-	raw := bytes.TrimSpace(out.buf.Bytes())
-	if raw[0] != '{' {
-		return nil
-	}
-	if err = json.Unmarshal(raw, &decision); err != nil {
-		return fmt.Errorf("invalid hook output: %w", err)
-	}
-	if decision.HookSpecificOutput.HookEventName != "" && decision.HookSpecificOutput.HookEventName != h.Event {
-		return errors.New("hook output names a different event")
-	}
-	if decision.Decision == "block" || decision.Decision == "deny" || decision.HookSpecificOutput.PermissionDecision == "deny" || (decision.Continue != nil && !*decision.Continue) {
-		for _, msg := range []string{decision.HookSpecificOutput.PermissionDecisionReason, decision.Reason, decision.StopReason} {
-			if msg != "" {
-				return errors.New(msg)
+		message := strings.TrimSpace(diagnostic.buf.String())
+		if exit.ExitCode() == 2 {
+			if (h.Event == "Stop" || h.Event == "SubagentStop") && out.buf.Len() == 0 && missingScript(message) {
+				return Outcome{}, errors.New(message)
 			}
+			return onBlock(h.Event, message), nil
 		}
-		return errors.New("blocked by hook")
+		if h.BlockOnFailure || !json.Valid(out.buf.Bytes()) {
+			return Outcome{}, fmt.Errorf("exit %d: %s", exit.ExitCode(), orDefault(message, err.Error()))
+		}
 	}
-	return nil
+	return parseOutput(h.Event, out.buf.Bytes())
 }

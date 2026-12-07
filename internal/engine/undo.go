@@ -53,8 +53,8 @@ func (r fileChange) beforeDigest() string {
 }
 
 func (c *Client) executeCall(ctx context.Context, call conversation.Call, known map[string]bool) (string, error) {
-	if c.j.ParentID != "" && !workerMayUse(call.Name) {
-		return "", errors.New("worker conversations only have read-only workspace and skill tools")
+	if !c.allowsWorkerTool(call.Name) || (c.j.ParentID != "" && c.workerAccess() == "read-only" && needsReview(call.Name)) {
+		return "", errors.New("tool unavailable under this worker’s permissions")
 	}
 	if !known[call.Name] {
 		return "", errors.New("unknown tool")
@@ -422,6 +422,9 @@ func (c *Client) Undo(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	records := c.j.Changes
+	if c.j.ParentID != "" && c.workerAccess() == "read-only" {
+		return "", errors.New("worker is read-only")
+	}
 	i := len(records) - 1
 	if i < 0 {
 		return "Nothing to undo.", nil

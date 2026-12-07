@@ -12,11 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+
 	"strings"
 
 	"golang.org/x/sys/windows"
 
+	"deltafx/internal/mods"
 	"deltafx/internal/profile"
 )
 
@@ -36,6 +37,8 @@ type choice struct {
 }
 type scope struct{ workspace, profile string }
 type entry struct {
+	modDir string
+	mod    mods.Server
 	Server
 	Config      serverConfig
 	Fingerprint string
@@ -206,18 +209,7 @@ func (s scope) entries() ([]entry, error) {
 			result = append(result, entry{Server: Server{Name: name, Source: source, Transport: transport, Status: status, Target: target, Digest: hash}, Config: cfg, Fingerprint: hash})
 		}
 	}
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].Name == result[j].Name {
-			return result[i].Source == "profile" && result[j].Source == "project"
-		}
-		return result[i].Name < result[j].Name
-	})
-	for i := 1; i < len(result); i++ {
-		if result[i].Name == result[i-1].Name {
-			result[i].Status = "shadowed_by_profile"
-		}
-	}
-	return result, nil
+	return addModEntries(result)
 }
 func (s scope) approve(name, digest string, allow bool) error {
 	entries, err := s.entries()

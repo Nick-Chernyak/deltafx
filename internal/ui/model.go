@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -27,6 +28,7 @@ type State struct {
 }
 type Option struct{ ID, Name, Kind string }
 type Event struct {
+	ToolName, Input               string
 	Questions                     []Question
 	State                         *State
 	ChatID, Kind, Text, RequestID string
@@ -34,6 +36,8 @@ type Event struct {
 	Options                       []Option
 }
 type Actions struct {
+	ProviderOptions func() ([]Option, error)
+	CachedSettings  func(string) []ConfigOption
 	UndoPreview     func(chatID string) (UndoPreview, error)
 	DeleteChat      func(chatID string) (State, error)
 	CopyText        func(string) error
@@ -57,7 +61,8 @@ type Actions struct {
 }
 
 type entry struct {
-	cacheExpanded bool
+	toolName, input string
+	cacheExpanded   bool
 	Message
 	id, status string
 	cacheWidth int
@@ -68,9 +73,12 @@ type savedDraft struct {
 	pics   []images.Image
 }
 type thread struct {
+	work          turnActivity
+	openState     string
 	question      *questionPage
 	model, effort string
 	settingsRev   uint64
+	settings      []ConfigOption
 	expanded      bool
 	commandIndex  int
 	draft         editor
@@ -126,14 +134,19 @@ func (t *thread) switchDraft() {
 }
 
 type dialog struct {
-	kind   string
-	input  editor
-	pick   int
-	serial int
-	scroll int
+	providers []Option
+	kind      string
+	input     editor
+	pick      int
+	serial    int
+	scroll    int
 }
 
 type Model struct {
+	themeName     string
+	caretHidden   bool
+	caretInput    time.Time
+	timerRunning  bool
 	nav           sidebar
 	selection     *selection
 	historyView   historyPage
@@ -152,6 +165,7 @@ type Model struct {
 func New(initial State, actions Actions) *Model {
 	m := &Model{act: actions, threads: map[string]*thread{}, width: 80, height: 24}
 	m.apply(initial)
+	m.restoreTheme()
 	return m
 }
 
@@ -210,7 +224,7 @@ func next(ch <-chan Event) tea.Cmd {
 }
 
 func (m *Model) Init() tea.Cmd {
-	return tea.Batch(next(m.act.Events), m.activate())
+	return tea.Batch(next(m.act.Events), m.activate(), blinkTimer())
 }
 func (m *Model) activate() tea.Cmd {
 	c := activeChat(m.workspace())
@@ -265,6 +279,14 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 	switch v := msg.(type) {
+	case providerOptions:
+		if m.dialog.kind == "provider" && m.dialog.serial == v.serial {
+			if v.err != nil {
+				m.status = v.err.Error()
+			} else {
+				m.dialog.providers = append(m.dialog.providers, v.items...)
+			}
+		}
 	case historyLoaded:
 		if m.dialog.kind == "history" && m.dialog.serial == v.serial {
 			m.historyView = historyPage{items: v.items, err: v.err}
@@ -276,6 +298,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				t.status = v.err.Error()
 			}
 		}
+	case themeResult:
+		m.themeReceived(v)
 	case commandResult:
 		return m, m.commandReceived(v)
 	case configResult:
@@ -297,13 +321,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.width, m.height = max(1, v.Width), max(1, v.Height)
 		m.showNavCursor(len(m.navItems()))
+	case caretTick:
+		m.caretHidden = !m.caretHidden && time.Since(m.caretInput) >= blinkInterval
+		return m, blinkTimer()
+	case activityTick:
+		m.timerRunning = false
+		return m, m.activityTimer()
 	case streamEvent:
 		if v.event.Kind == "tabs" && v.event.State != nil {
 			m.apply(*v.event.State)
 			return m, tea.Batch(next(m.act.Events), m.activate())
 		}
 		m.record(v.event)
-		return m, next(m.act.Events)
+		return m, tea.Batch(next(m.act.Events), m.activityTimer())
 	case issue:
 		if t := m.threads[v.id]; t != nil {
 			t.status = v.err.Error()
@@ -361,6 +391,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseMsg:
 		return m, m.mouse(v)
 	case tea.KeyMsg:
+		m.caretHidden = false
+		m.caretInput = time.Now()
 		return m, m.key(v)
 	}
 	return m, nil
@@ -396,11 +428,21 @@ func (m *Model) record(ev Event) {
 			t.effort = line(ev.Status)
 		}
 	case "reset":
+		t.openState = ""
 		t.question = nil
 		t.entries, t.pending = nil, nil
 		t.loading = true
 		t.scroll = 0
+	case "viewing":
+		t.loading = false
+		t.openState = "viewing"
+		t.status = "Open in another window. F5 to retry, /fork to continue in a copy."
+	case "open-error":
+		t.loading = false
+		t.openState = "unavailable"
+		t.status = ev.Text + " · F5 to retry."
 	case "ready":
+		t.openState = ""
 		t.loading = false
 		t.status = ""
 	case "title":
@@ -411,6 +453,20 @@ func (m *Model) record(ev Event) {
 					c.Title = ev.Text
 					return
 				}
+			}
+		}
+	case "request-ended":
+		if t.question != nil && t.question.request == ev.RequestID {
+			t.question = nil
+		}
+		for i, p := range t.pending {
+			if p.RequestID == ev.RequestID {
+				t.pending = append(t.pending[:i], t.pending[i+1:]...)
+				if i == 0 {
+					t.option = -1
+					t.details = 0
+				}
+				break
 			}
 		}
 	case "permission":
@@ -432,7 +488,12 @@ func (m *Model) record(ev Event) {
 		}
 		t.pending = append(t.pending, ev)
 	case "busy":
+		t.startActivity()
 		t.busy = true
+	case "phase":
+		if t.busy {
+			t.work.phase = ev.Text
+		}
 	case "question":
 		if len(ev.Questions) > 0 {
 			t.question = newQuestion(ev)
@@ -447,6 +508,9 @@ func (m *Model) record(ev Event) {
 	case "error":
 		appendEntry(entry{Message: Message{"error", ev.Text}})
 	case "tool":
+		if t.busy && !t.loading && (ev.Status == "running" || ev.Status == "in_progress") {
+			t.work.phase = ev.Text
+		}
 		if ev.ToolID != "" {
 			for i := len(t.entries) - 1; i >= 0; i-- {
 				e := &t.entries[i]
@@ -457,6 +521,12 @@ func (m *Model) record(ev Event) {
 				if ev.Status != "" {
 					e.status = ev.Status
 				}
+				if ev.ToolName != "" {
+					e.toolName = ev.ToolName
+				}
+				if ev.Input != "" {
+					e.input = ev.Input
+				}
 				if ev.Text != "" && ev.Text != e.Text {
 					e.Text += "\n" + ev.Text
 				}
@@ -464,8 +534,11 @@ func (m *Model) record(ev Event) {
 				return
 			}
 		}
-		appendEntry(entry{Message: Message{"tool", ev.Text}, id: ev.ToolID, status: ev.Status})
+		appendEntry(entry{Message: Message{"tool", ev.Text}, id: ev.ToolID, status: ev.Status, toolName: ev.ToolName, input: ev.Input})
 	case "text", "thought", "user", "notice":
+		if ev.Kind == "text" && t.busy && !t.loading {
+			t.work.phase = "Writing reply"
+		}
 		if ev.Text == "" {
 			return
 		}
@@ -541,6 +614,9 @@ func (m *Model) begin(kind string) {
 	m.dialogSerial++
 	m.dialog = dialog{kind: kind, serial: m.dialogSerial}
 	m.status = ""
+	if kind == "provider" || kind == "login" {
+		m.dialog.providers = []Option{{ID: "claude", Name: "Claude Code"}, {ID: "codex", Name: "Codex"}}
+	}
 	if c := activeChat(m.workspace()); (kind == "login" || kind == "provider") && c != nil && c.Provider == "codex" {
 		m.dialog.pick = 1
 	}
@@ -549,11 +625,19 @@ func (m *Model) begin(kind string) {
 	}
 }
 
-func provider(pick int) string {
-	if pick == 1 {
-		return "codex"
+type providerOptions struct {
+	serial int
+	items  []Option
+	err    error
+}
+
+func (m *Model) providerPicker() tea.Cmd {
+	m.begin("provider")
+	serial := m.dialog.serial
+	if m.act.ProviderOptions == nil {
+		return nil
 	}
-	return "claude"
+	return func() tea.Msg { items, err := m.act.ProviderOptions(); return providerOptions{serial, items, err} }
 }
 
 func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
@@ -578,6 +662,8 @@ func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	switch d.kind {
+	case "tool-log":
+		return m.toolLogKey(k)
 	case "keys":
 		step := max(1, m.height-6)
 		switch k.String() {
@@ -623,15 +709,25 @@ func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
 		m.dialog = dialog{kind: "working"}
 		return func() tea.Msg { s, err := m.act.CloseTab(wid, id); return changed{s, err} }
 	case "provider", "login":
+		n := len(d.providers)
+		if n == 0 {
+			return nil
+		}
 		switch k.String() {
-		case "tab", "shift+tab", "up", "down", "left", "right":
-			d.pick = 1 - d.pick
+		case "tab", "down", "right":
+			d.pick = (d.pick + 1) % n
+		case "shift+tab", "up", "left":
+			d.pick = (d.pick + n - 1) % n
 		case "1":
 			d.pick = 0
 		case "2":
 			d.pick = 1
 		case "l", "enter":
-			p := provider(d.pick)
+			p := d.providers[d.pick].ID
+			if k.String() == "l" && p != "claude" && p != "codex" {
+				m.status = "Authentication is configured by this mod."
+				return nil
+			}
 			if d.kind == "login" || k.String() == "l" {
 				m.dialog = dialog{}
 				if m.act.Login == nil {
@@ -729,11 +825,11 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		return nil
 	case "ctrl+y":
 		return m.historyCommand("")
-	case "ctrl+d":
-		if t != nil && t.question == nil && len(t.pending) == 0 {
-			t.expanded = !t.expanded
-			return nil
+	case "ctrl+d", "f7":
+		if t != nil {
+			m.openTools(t)
 		}
+		return nil
 	case "ctrl+o":
 		m.begin("workspace")
 		return nil
@@ -741,7 +837,7 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		if w == nil {
 			m.begin("workspace")
 		} else {
-			m.begin("provider")
+			return m.providerPicker()
 		}
 		return nil
 	case "ctrl+l":
@@ -805,7 +901,11 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	switch k.String() {
-	case "f4", "ctrl+v", "ctrl+p":
+	case "f5":
+		if t.openState != "" {
+			return m.activate()
+		}
+	case "f4", "ctrl+v", "ctrl+p", "shift+insert":
 		t.reading++
 		return pasteClipboard(c.ID)
 	case "f2", "ctrl+f":
@@ -835,6 +935,10 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		if t.busy || t.reading > 0 || (strings.TrimSpace(string(t.draft.text)) == "" && len(t.pics) == 0) || m.act.Send == nil {
 			return nil
 		}
+		if t.openState != "" {
+			t.status = "F5 to reopen this chat, /fork for an independent copy. Draft kept."
+			return nil
+		}
 		if err := m.act.Send(c.ID, string(t.draft.text), t.pics); err != nil {
 			t.status = err.Error()
 			return nil
@@ -851,12 +955,18 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		t.sent = &savedDraft{t.draft, t.pics}
 		t.draft = editor{}
 		t.pics = nil
+		t.startActivity()
 		t.busy = true
 		t.scroll = 0
 		t.status = ""
 		m.status = ""
+		return m.activityTimer()
 	default:
 		if k.Paste {
+			if len(k.Runes) == 0 {
+				t.reading++
+				return pasteClipboard(c.ID)
+			}
 			if paths := droppedPaths(string(k.Runes)); len(paths) > 0 {
 				t.reading++
 				return loadPaths(c.ID, w.Path, paths)
@@ -880,6 +990,14 @@ func (m *Model) cancel(id string, t *thread) tea.Cmd {
 
 func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 	if m.dialog.kind != "" {
+		if m.dialog.kind == "tool-log" && tea.MouseEvent(v).IsWheel() {
+			if v.Button == tea.MouseButtonWheelDown {
+				m.dialog.scroll += 3
+			} else {
+				m.dialog.scroll = max(0, m.dialog.scroll-3)
+			}
+			return nil
+		}
 		if m.dialog.kind == "config-choice" {
 			if width := m.railWidth(); width > 0 {
 				v.X -= width + 1
@@ -890,6 +1008,9 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 			}
 		}
 		return nil
+	}
+	if handled, cmd := m.composerClick(v); handled {
+		return cmd
 	}
 	if handled, cmd := m.selectMouse(v); handled {
 		return cmd

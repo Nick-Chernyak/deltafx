@@ -110,7 +110,7 @@ func collectUntil(t *testing.T, a *app, kind string) (string, bool) {
 		case e := <-a.events:
 			switch e.Kind {
 			case "tool":
-				if e.Status == "running" && strings.Contains(e.Text, "Read · marker.txt") {
+				if e.Status == "running" && strings.Contains(e.Text, "read_file · marker.txt") {
 					read = true
 				}
 			case "text":

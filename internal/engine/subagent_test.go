@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,20 +67,19 @@ func TestSubagentParallelHandoffAndResume(t *testing.T) {
 	var once sync.Once
 	turn := 0
 	c.complete = func(ctx context.Context, r conversation.Request, _ func(string)) (conversation.Reply, error) {
-		isParent := false
-		for _, tool := range r.Tools {
-			if tool.Name == "subagent" {
-				isParent = true
-			}
-		}
+		isParent := r.Messages[0].Text == "private-parent-text"
 		if !isParent {
 			if r.Model != "test-model" || r.Effort != "high" || r.Provider != "codex" {
 				return conversation.Reply{}, errors.New("worker settings not inherited")
 			}
+			write := false
 			for _, tool := range r.Tools {
-				if needsReview(tool.Name) || tool.Name == "subagent" || tool.Name == "ask_user_question" {
-					return conversation.Reply{}, fmt.Errorf("unsafe worker tool %s", tool.Name)
+				if tool.Name == "edit_file" {
+					write = true
 				}
+			}
+			if !write {
+				return conversation.Reply{}, errors.New("worker missing workspace edit tool")
 			}
 			for _, m := range r.Messages {
 				if strings.Contains(m.Text, "private-parent-text") {
@@ -122,7 +120,7 @@ func TestSubagentParallelHandoffAndResume(t *testing.T) {
 	if _, ok := seen.Load("Premature"); ok {
 		t.Fatal("displayed a final result before handoff")
 	}
-	for _, text := range []string{"Confirmed blue-heron", "verify · Read · fact.txt"} {
+	for _, text := range []string{"Confirmed blue-heron", "verify · read_file · fact.txt"} {
 		if _, ok := seen.Load(text); !ok {
 			t.Fatalf("missing UI event %q", text)
 		}
@@ -131,10 +129,10 @@ func TestSubagentParallelHandoffAndResume(t *testing.T) {
 	childID := c.j.Children["verify"]
 	c.Close()
 	child := openTestChat(t, ws, childID, nil)
-	if child.j.ParentID != id || child.j.Mode != "read-only" {
+	if child.j.ParentID != id || child.j.Mode != "ask" {
 		t.Fatal("lost worker provenance")
 	}
-	if _, err := child.Configure(ctx, "mode", "ask"); err == nil {
+	if _, err := child.Configure(ctx, "mode", "yolo"); err == nil {
 		t.Fatal("changed worker permissions")
 	}
 	if _, err := child.runSubagent(ctx, workerCall("message", "nested", "task")); err == nil {
@@ -170,8 +168,8 @@ func TestSubagentStopCanBeMonitoredWhileParentBusy(t *testing.T) {
 	if err != nil || !strings.Contains(s, "running") {
 		t.Fatal(s, err)
 	}
-	if _, err := c.messageAgent(ctx, "id-2", "inspect", "Other"); err == nil {
-		t.Fatal("accepted overlapping same worker")
+	if msg, err := c.messageAgent(ctx, "id-2", "inspect", "Other"); err != nil || !strings.Contains(msg, "Queued") {
+		t.Fatal("failed to queue overlapping worker message", msg, err)
 	}
 	if _, err = c.StopAgent("inspect"); err != nil {
 		t.Fatal(err)
@@ -214,7 +212,7 @@ func TestLiveSubagentReadsProject(t *testing.T) {
 	}
 	result, err := c.WorkerSummary("review")
 	if err != nil || !strings.Contains(result, marker) {
-		t.Fatalf("live read-only worker failed: %s (%v)", result, err)
+		t.Fatalf("live read task failed: %s (%v)", result, err)
 	}
 	j, err := readJournal(c.j.Children["review"])
 	if err != nil {

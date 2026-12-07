@@ -27,7 +27,7 @@ func renderInline(s string) string {
 			out.WriteString(raw[1:])
 			continue
 		case '`':
-			style = mint
+			style = inlineCode
 		default:
 			if len(raw) > 1 && raw[0] == raw[1] {
 				delimiter = 2

@@ -18,6 +18,7 @@ type Tool struct {
 	InputSchema json.RawMessage
 }
 type Message struct {
+	ModelText   *string `json:"modelText,omitempty"`
 	SavedOutput string  `json:"savedOutput,omitempty"`
 	Recovery    bool    `json:"recovery,omitempty"`
 	Outcome     string  `json:"outcome,omitempty"`

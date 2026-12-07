@@ -70,9 +70,23 @@ func (a *app) withClient(id string, timeout time.Duration, fn func(context.Conte
 	if client == nil {
 		if c.Session != "" {
 			a.emit(ui.Event{ChatID: id, Kind: "reset"})
-			defer a.emit(ui.Event{ChatID: id, Kind: "ready"})
 		}
-		client, err = a.open(w, c)
+		client, err = a.open(w, &c)
+		if c.Session != "" {
+			switch {
+			case errors.Is(err, engine.ErrSessionInUse):
+				viewErr := engine.ViewSnapshot(c.Session, w.Path, c.Provider, a.chatEmitter(id))
+				if viewErr == nil {
+					a.emit(ui.Event{ChatID: id, Kind: "viewing"})
+				} else {
+					a.emit(ui.Event{ChatID: id, Kind: "open-error", Text: viewErr.Error()})
+				}
+			case err != nil:
+				a.emit(ui.Event{ChatID: id, Kind: "open-error", Text: err.Error()})
+			default:
+				a.emit(ui.Event{ChatID: id, Kind: "ready"})
+			}
+		}
 	}
 	if err == nil {
 		err = fn(ctx, client)
@@ -102,8 +116,10 @@ func (a *app) direct(id, name, arg string) (string, error) {
 		return "", err
 	}
 	switch name {
+	case "mods":
+		return a.modCommand(w.Path, arg)
 	case "hooks":
-		return hooks.Manage(w.Path, arg)
+		return hooks.ManageContext(a.ctx, w.Path, arg)
 	case "allowlist":
 		return engine.ManageAllowlist(w.Path, arg)
 	case "agents":
@@ -163,6 +179,9 @@ func (a *app) direct(id, name, arg string) (string, error) {
 			}
 			return nil
 		})
+		if name == "fork" && errors.Is(err, engine.ErrSessionInUse) {
+			fork, err = engine.ForkSnapshot(c.Session, w.Path, c.Provider)
+		}
 		if err != nil {
 			return "", err
 		}

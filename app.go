@@ -52,6 +52,14 @@ func screenState(st catalog.State) ui.State {
 
 func (a *app) actions() ui.Actions {
 	return ui.Actions{
+		ProviderOptions: func() ([]ui.Option, error) {
+			choices, err := providers.ModChoices()
+			var opts []ui.Option
+			for _, p := range choices {
+				opts = append(opts, ui.Option{ID: p.ID, Name: p.Name})
+			}
+			return opts, err
+		},
 		UndoPreview: a.previewUndo,
 		DeleteChat:  a.deleteChat,
 		AddWorkspace: func(path string) (ui.State, error) {
@@ -60,7 +68,7 @@ func (a *app) actions() ui.Actions {
 		},
 		NewChat: func(w, p string) (ui.State, error) { s, err := a.store.NewChat(w, p); return screenState(s), err },
 		Select:  a.store.Select, Activate: a.activate, Send: a.send, Cancel: a.cancelTurn, Answer: a.answer, CloseTab: a.closeTab,
-		Direct: a.direct, Configure: a.configure, InspectSettings: a.inspectSettings, MCPCommand: a.mcpCommand,
+		Direct: a.direct, Configure: a.configure, CachedSettings: a.cachedSettings, InspectSettings: a.inspectSettings, MCPCommand: a.mcpCommand,
 		MCPChanged: func(id string, global bool) {
 			if global {
 				go mcp.Invalidate("")
@@ -95,7 +103,7 @@ func (a *app) info(id string) (catalog.Workspace, catalog.Chat, error) {
 }
 
 // open attaches the saved session to this tab before accepting its first prompt.
-func (a *app) open(w catalog.Workspace, c catalog.Chat) (*engine.Client, error) {
+func (a *app) open(w catalog.Workspace, c *catalog.Chat) (*engine.Client, error) {
 	if c.Legacy != "" && c.Session == "" {
 		session, err := engine.ImportLegacy(c.Legacy, w.Path, c.Provider, c.Title)
 		if err != nil {
@@ -106,24 +114,40 @@ func (a *app) open(w catalog.Workspace, c catalog.Chat) (*engine.Client, error) 
 		}
 		c.Session = session
 	}
-	client, err := engine.Open(a.ctx, c.Provider, w.Path, c.Session, func(raw engine.Event) {
-		ev := ui.Event{Questions: raw.Questions, ChatID: c.ID, Kind: raw.Kind, Text: raw.Text, RequestID: raw.RequestID,
+	if c.Session == "" {
+		var own *engine.Client
+		id, err := a.store.Claim(c.ID, func() (string, error) {
+			cli, err := engine.Open(a.ctx, c.Provider, w.Path, "", a.chatEmitter(c.ID))
+			if err != nil {
+				return "", err
+			}
+			own = cli
+			return cli.ID, nil
+		})
+		if err != nil {
+			if own != nil {
+				own.Close()
+				err = errors.Join(err, engine.DeleteSession(own.ID, w.Path))
+			}
+			return nil, err
+		}
+		c.Session = id
+		if own != nil {
+			return own, nil
+		}
+	}
+	return engine.Open(a.ctx, c.Provider, w.Path, c.Session, a.chatEmitter(c.ID))
+}
+
+func (a *app) chatEmitter(id string) func(engine.Event) {
+	return func(raw engine.Event) {
+		ev := ui.Event{ToolName: raw.ToolName, Input: raw.Input, Questions: raw.Questions, ChatID: id, Kind: raw.Kind, Text: raw.Text, RequestID: raw.RequestID,
 			MessageID: raw.MessageID, ToolID: raw.ToolID, Status: raw.Status}
 		for _, o := range raw.Options {
 			ev.Options = append(ev.Options, ui.Option{ID: o.ID, Name: o.Name, Kind: o.Kind})
 		}
 		a.emit(ev)
-	})
-	if err != nil {
-		return nil, err
 	}
-	if c.Session == "" {
-		if err = a.store.Bind(c.ID, client.ID); err != nil {
-			client.Close()
-			return nil, fmt.Errorf("save session reference: %w", err)
-		}
-	}
-	return client, nil
 }
 
 func (a *app) activate(id string) error {
@@ -148,8 +172,12 @@ func (a *app) activate(id string) error {
 	go func() {
 		defer a.wg.Done()
 		a.emit(ui.Event{ChatID: id, Kind: "reset"})
-		client, err := a.open(w, c)
-		if err != nil && c.Pending && strings.EqualFold(err.Error(), "session not found") {
+		client, err := a.open(w, &c)
+		viewing := errors.Is(err, engine.ErrSessionInUse)
+		if viewing {
+			err = engine.ViewSnapshot(c.Session, w.Path, c.Provider, a.chatEmitter(id))
+		}
+		if err != nil && c.Pending && errors.Is(err, engine.ErrSessionMissing) {
 			err = a.store.ForgetPending(id, c.Session)
 			if err == nil {
 				a.emit(ui.Event{ChatID: id, Kind: "notice", Text: "The previous turn ended before it was saved. This tab is ready for a new message."})
@@ -161,10 +189,14 @@ func (a *app) activate(id string) error {
 			delete(a.chats, id)
 		}
 		a.mu.Unlock()
-		if err != nil {
-			a.emit(ui.Event{ChatID: id, Kind: "error", Text: err.Error()})
+		switch {
+		case err != nil:
+			a.emit(ui.Event{ChatID: id, Kind: "open-error", Text: err.Error()})
+		case viewing:
+			a.emit(ui.Event{ChatID: id, Kind: "viewing"})
+		default:
+			a.emit(ui.Event{ChatID: id, Kind: "ready"})
 		}
-		a.emit(ui.Event{ChatID: id, Kind: "ready"})
 	}()
 	return nil
 }
@@ -210,7 +242,7 @@ func (a *app) send(id, text string, pics []images.Image) error {
 		defer cancel()
 		var turnErr error
 		if client == nil {
-			client, turnErr = a.open(w, c)
+			client, turnErr = a.open(w, &c)
 			a.mu.Lock()
 			p.client = client
 			a.mu.Unlock()
@@ -251,6 +283,14 @@ func (a *app) send(id, text string, pics []images.Image) error {
 			}
 		}
 		a.emit(ui.Event{ChatID: id, Kind: "done", Status: status})
+		if errors.Is(turnErr, engine.ErrSessionInUse) && c.Session != "" {
+			a.emit(ui.Event{ChatID: id, Kind: "reset"})
+			if e := engine.ViewSnapshot(c.Session, w.Path, c.Provider, a.chatEmitter(id)); e == nil {
+				a.emit(ui.Event{ChatID: id, Kind: "viewing"})
+			} else {
+				a.emit(ui.Event{ChatID: id, Kind: "open-error", Text: e.Error()})
+			}
+		}
 	}()
 	return nil
 }

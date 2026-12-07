@@ -24,6 +24,7 @@ var commands = []commandSpec{
 	{"new", "Open a fresh chat tab"},
 	{"image", "Attach pictures by path"},
 	{"paste", "Paste pictures or text from the clipboard"},
+	{"details", "Inspect tool calls, their arguments and output"},
 	{"images", "List attachments, or clear them"},
 	{"model", "Choose a model for this chat"},
 	{"effort", "Choose the reasoning effort"},
@@ -38,8 +39,10 @@ var commands = []commandSpec{
 	{"keys", "Show keyboard shortcuts"},
 	{"doctor", "Check this workspace and installed providers"},
 	{"session", "Inspect this session"},
-	{"agents", "Inspect or stop this chat's read-only workers"},
-	{"hooks", "Review, trust or revoke local lifecycle commands"},
+	{"agents", "Inspect or stop this chat's workers"},
+	{"mods", "Manage FX mod bundles"},
+	{"theme", "Choose a terminal color theme"},
+	{"hooks", "List, review, test or toggle local lifecycle hooks"},
 	{"chats", "Switch to another open chat"},
 	{"clear", "Clear the transcript on screen"},
 	{"compact", "Summarize older turns, optionally with a focus"},
@@ -70,7 +73,7 @@ var unavailableCommands = map[string]string{
 }
 
 var aliases = map[string]string{
-	"img": "image", "balance": "credits", "setup": "provider", "exit": "quit", "sessions": "history", "mode": "permissions", "project": "workspace",
+	"hook": "hooks", "img": "image", "balance": "credits", "setup": "provider", "exit": "quit", "sessions": "history", "mode": "permissions", "project": "workspace",
 }
 
 func lookupCommand(name string) (commandSpec, bool) {
@@ -201,6 +204,8 @@ func (m *Model) runCommand(c *Chat, t *thread, s commandSpec, args string) tea.C
 		m.dialog.input.insert(args)
 	case "keys":
 		m.begin("keys")
+	case "details":
+		m.openTools(t)
 	case "skills":
 		return m.skillsCommand(args)
 	case "mcp":
@@ -213,7 +218,7 @@ func (m *Model) runCommand(c *Chat, t *thread, s commandSpec, args string) tea.C
 		}
 		t.status = "No active turn."
 	case "new", "provider":
-		m.begin("provider")
+		return m.providerPicker()
 	case "login":
 		m.begin("login")
 	case "workspace":

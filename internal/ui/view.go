@@ -126,10 +126,13 @@ func history(t *thread, width, height int) []string {
 }
 
 func editLines(e editor, width, maxLines int) []string {
+	return renderEditor(e, width, maxLines, "▏")
+}
+func renderEditor(e editor, width, maxLines int, caret string) []string {
 	w := max(1, width-4)
 	before := string(e.text[:e.pos])
 	after := string(e.text[e.pos:])
-	lines := strings.Split(ansi.Hardwrap(before+"▏"+after, w, true), "\n")
+	lines := strings.Split(ansi.Hardwrap(before+caret+after, w, true), "\n")
 	cursorRow := strings.Count(ansi.Hardwrap(before+"▏", w, true), "\n")
 	start := max(0, min(max(0, len(lines)-maxLines), cursorRow-maxLines+1))
 	return lines[start:min(len(lines), start+maxLines)]
@@ -167,11 +170,21 @@ func (m *Model) footer(c *Chat, t *thread) []string {
 		return append(rows, low.Render(" ↑↓ choose   Enter confirm   Esc stop turn"))
 	}
 	rows := []string{}
-	for _, s := range editLines(t.draft, m.width-2, min(4, max(1, m.height/6))) {
+	if t.busy {
+		rows = append(rows, "  "+mint.Render(t.work.indicator())+" "+low.Render(crop(line(t.work.label()), max(1, m.width-7))))
+	}
+	caret := "▏"
+	if m.caretHidden || m.nav.focus {
+		caret = " "
+	}
+	for _, s := range renderEditor(t.draft, m.width-2, min(4, max(1, m.height/6)), caret) {
 		if len(t.draft.text) == 0 && len(t.pics) == 0 {
 			s += " Message Δf…"
 		}
 		rows = append(rows, "  "+mint.Bold(true).Render("┃")+promptFill.Render(fill(" "+s, max(1, m.width-5))))
+	}
+	if t.reading > 0 {
+		rows = append(rows, low.Render("   Reading attachment…"))
 	}
 	if len(t.pics) > 0 {
 		names := make([]string, 0, len(t.pics))
@@ -188,7 +201,7 @@ func (m *Model) footer(c *Chat, t *thread) []string {
 	}
 	hints := m.commandHints(t, min(5, max(0, m.height-10)))
 	rows = append(rows, hints...)
-	return rows
+	return append(rows, composerActions())
 }
 
 func (m *Model) panel() []string {
@@ -200,6 +213,8 @@ func (m *Model) panel() []string {
 		return m.mcpPanel()
 	}
 	switch d.kind {
+	case "tool-log":
+		return m.toolLogPanel()
 	case "history":
 		return m.historyPanel()
 	case "commands", "config-choice", "cmd-output", "cmd-wait":
@@ -216,7 +231,7 @@ func (m *Model) panel() []string {
 			" Ctrl+B / Alt+←→  Switch workspace",
 			" Ctrl+T           New chat and provider",
 			" Ctrl+Y           Find a saved conversation",
-			" Ctrl+D           Expand or collapse tool results",
+			" F7 / Ctrl+D      Inspect tool inputs and results",
 			" Ctrl+K           Close chat or workspace tab",
 			" Tab / Shift+Tab  Switch chat",
 			" Ctrl+L           Sign in to a provider",
@@ -225,7 +240,7 @@ func (m *Model) panel() []string {
 			" Ctrl+J           Add a line to the message",
 			" Mouse drag       Select text, then Ctrl+C to copy",
 			" F8               Choose text to copy from chat",
-			" Ctrl+P / Ctrl+V  Paste screenshot, files or text",
+			" F4 / Ctrl+P      Paste screenshot, files or text",
 			" Ctrl+F           Attach an image by path",
 			" Ctrl+X           Remove the last attachment",
 			" PgUp / PgDn      Scroll chat",
@@ -239,7 +254,10 @@ func (m *Model) panel() []string {
 			title = " Sign in"
 		}
 		rows := []string{mint.Bold(true).Render(title), ""}
-		for i, name := range []string{"Claude Code", "Codex"} {
+		capacity := max(1, m.height-10)
+		start := max(0, d.pick-capacity+1)
+		for i := start; i < min(start+capacity, len(d.providers)); i++ {
+			name := line(d.providers[i].Name)
 			if i == d.pick {
 				rows = append(rows, chatOn.Render(" › "+name+" "))
 			} else {
@@ -249,6 +267,9 @@ func (m *Model) panel() []string {
 		hint := " ↑↓ select   Enter start   L sign in   Esc back"
 		if d.kind == "login" {
 			hint = " ↑↓ select   Enter sign in   Esc back"
+		}
+		if m.status != "" {
+			rows = append(rows, alert.Render(" ! "+line(m.status)))
 		}
 		return append(rows, "", low.Render(hint))
 	case "workspace", "file":
@@ -322,6 +343,10 @@ func activeStatus(t *thread) string {
 		return ""
 	}
 	switch {
+	case t.openState == "viewing":
+		return "◇ viewing snapshot"
+	case t.openState == "unavailable":
+		return "◇ unavailable"
 	case t.question != nil:
 		return "◇ question"
 	case len(t.pending) > 0:
@@ -417,12 +442,12 @@ func (m *Model) paneRows(compact bool) []string {
 	for len(rows) < m.height-1 {
 		rows = append(rows, "")
 	}
-	hints := "  F3 navigator   / commands   ^P attach   ^G keys"
+	hints := "  F3 navigator   / commands   Ctrl+P attach   Ctrl+G keys"
 	if t != nil && len(t.entries) > 0 {
-		hints = "  F3 navigator   / commands   ^D details   ^G keys"
+		hints = "  F3 navigator   / commands   F7 tool calls   Ctrl+G keys"
 	}
 	if t != nil && t.busy {
-		hints = "  Esc stop   ^D details   F3 navigator"
+		hints = "  Esc stop   Ctrl+D details   F3 navigator"
 	}
 	if t != nil && t.scroll > 0 {
 		hints = "  PgUp/PgDn scroll   Ctrl+End latest"

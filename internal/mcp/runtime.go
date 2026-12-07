@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -101,12 +102,19 @@ func expand(src string) (string, error) {
 type headersTransport struct {
 	headers  http.Header
 	endpoint string
+	sse      bool
 	login    func(http.Header) error
 }
 
 func (t headersTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.String() != t.endpoint {
-		return http.DefaultTransport.RoundTrip(r)
+		if !t.sse {
+			return http.DefaultTransport.RoundTrip(r)
+		}
+		base, err := url.Parse(t.endpoint)
+		if err != nil || !strings.EqualFold(base.Scheme, r.URL.Scheme) || !strings.EqualFold(base.Host, r.URL.Host) || r.URL.User != nil {
+			return nil, errors.New("MCP SSE endpoint changed origin")
+		}
 	}
 	r = r.Clone(r.Context())
 	for name, values := range t.headers {
@@ -120,7 +128,10 @@ func (t headersTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 func transport(s scope, e entry) (sdk.Transport, error) {
-	cfg := e.Config
+	cfg, err := e.modConfig()
+	if err != nil {
+		return nil, err
+	}
 	if cfg.Command != "" {
 		path := cfg.Command
 		if !filepath.IsAbs(path) && strings.ContainsAny(path, `/\`) {
@@ -128,6 +139,9 @@ func transport(s scope, e entry) (sdk.Transport, error) {
 		}
 		cmd := exec.Command(path, cfg.Args...)
 		cmd.Dir = s.workspace
+		if e.modDir != "" {
+			cmd.Dir = e.modDir
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		// MCP stdio transports inherit the OS/runtime environment. Pass
 		// application credentials only when named in the server declaration.
@@ -138,7 +152,11 @@ func transport(s scope, e entry) (sdk.Transport, error) {
 			}
 		}
 		for k, raw := range cfg.Env {
-			v, err := expand(raw)
+			expandValue := expand
+			if e.modDir != "" {
+				expandValue = modExpand
+			}
+			v, err := expandValue(raw)
 			if err != nil {
 				return nil, err
 			}
@@ -148,13 +166,24 @@ func transport(s scope, e entry) (sdk.Transport, error) {
 	}
 	headers := http.Header{}
 	for k, raw := range cfg.Headers {
-		v, err := expand(raw)
+		v := raw
+		var err error
+		if e.modDir == "" {
+			v, err = expand(raw)
+		}
 		if err != nil {
 			return nil, err
 		}
 		headers.Set(k, v)
 	}
-	client := &http.Client{Transport: headersTransport{headers: headers, endpoint: cfg.URL, login: func(h http.Header) error { return authHeader(s, e, h) }}, Timeout: 45 * time.Second, CheckRedirect: func(r *http.Request, prev []*http.Request) error { return http.ErrUseLastResponse }}
+	client := &http.Client{Transport: headersTransport{headers: headers, endpoint: cfg.URL, sse: e.Transport == "sse", login: func(h http.Header) error { return authHeader(s, e, h) }}, Timeout: 45 * time.Second, CheckRedirect: func(r *http.Request, prev []*http.Request) error { return http.ErrUseLastResponse }}
+	if e.modDir != "" {
+		client.Timeout = 0
+	} // The per-operation context owns mod timeouts.
+	if e.Transport == "sse" {
+		client.Timeout = 0
+		return &sdk.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: client}, nil
+	}
 	return &sdk.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: client, DisableStandaloneSSE: true, MaxRetries: -1}, nil
 }
 func (e *endpoint) connect(ctx context.Context, s scope, decl entry) error {
@@ -166,7 +195,7 @@ func (e *endpoint) connect(ctx context.Context, s scope, decl entry) error {
 	if err != nil {
 		return err
 	}
-	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.2"}, nil)
+	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.3"}, nil)
 	session, err := client.Connect(ctx, t, nil)
 	if err != nil {
 		return err
@@ -192,12 +221,37 @@ func toolName(server, tool string) string {
 	return fmt.Sprintf("%s_%x", prefix[:min(47, len(prefix))], h[:8])
 }
 func discover(ctx context.Context, s scope, decl entry) ([]Tool, error) {
+	defaultStartup := 10 * time.Second
+	if decl.modDir != "" {
+		defaultStartup = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, msTimeout(decl.mod.Startup, defaultStartup))
+	defer cancel()
+	restarts := 0
+	if decl.modDir != "" && decl.Transport == "stdio" {
+		restarts = 1
+		if decl.mod.Restart != nil {
+			restarts = int(*decl.mod.Restart)
+		}
+	}
+	for i := 0; ; i++ {
+		ts, err := listOnce(ctx, s, decl)
+		if err == nil || i >= restarts || ctx.Err() != nil {
+			return ts, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func listOnce(ctx context.Context, s scope, decl entry) ([]Tool, error) {
 	if decl.Status != "configured" {
 		return nil, fmt.Errorf("%s is %s", decl.Name, decl.Status)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	e := connection(s, decl.Name)
+	e := modConnection(ctx, s, decl)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.connect(ctx, s, decl); err != nil {
@@ -241,18 +295,26 @@ func discover(ctx context.Context, s scope, decl entry) ([]Tool, error) {
 
 // Tools contacts only profile and explicitly approved project declarations.
 // Returns available tools as well as a diagnostic if another server failed.
+var ErrRequiredServer = errors.New("required MCP server is unavailable")
+
 func Tools(ctx context.Context, workspace string) ([]Tool, error) {
+	return ToolsFor(ctx, workspace, nil)
+}
+
+// ToolsFor contacts only the servers admitted by the selected agent profile.
+func ToolsFor(ctx context.Context, workspace string, allows func(string) bool) ([]Tool, error) {
 	s, err := resolve(workspace)
 	if err != nil {
 		return nil, err
 	}
-	entries, err := s.entries()
-	if err != nil {
-		return nil, err
-	}
+	entries, loadErr := s.entries()
+	retireChangedMods(s, entries)
 	var tools []Tool
-	var reports []error
+	reports := []error{loadErr}
 	for _, e := range entries {
+		if allows != nil && !allows(e.Name) {
+			continue
+		}
 		if e.Status != "configured" {
 			continue
 		}
@@ -261,6 +323,9 @@ func Tools(ctx context.Context, workspace string) ([]Tool, error) {
 		}
 		ts, err := discover(ctx, s, e)
 		if err != nil {
+			if e.mod.Required {
+				err = errors.Join(ErrRequiredServer, err)
+			}
 			reports = append(reports, fmt.Errorf("%s: %w", e.Name, err))
 			continue
 		}
@@ -282,14 +347,14 @@ func Call(ctx context.Context, workspace, name string, arguments json.RawMessage
 		return "", err
 	}
 	entries, err := s.entries()
-	if err != nil {
+	if len(entries) == 0 && err != nil {
 		return "", err
 	}
 	for _, decl := range entries {
 		if decl.Status != "configured" {
 			continue
 		}
-		e := connection(s, decl.Name)
+		e := modConnection(ctx, s, decl)
 		e.mu.Lock()
 		key, ok := e.names[name]
 		if !ok || e.session == nil || e.fingerprint != decl.Fingerprint {
@@ -297,7 +362,11 @@ func Call(ctx context.Context, workspace, name string, arguments json.RawMessage
 			continue
 		}
 		defer e.mu.Unlock()
-		turn, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defaultTimeout := 45 * time.Second
+		if decl.modDir != "" {
+			defaultTimeout = 5 * time.Minute
+		}
+		turn, cancel := context.WithTimeout(ctx, msTimeout(decl.mod.Timeout, defaultTimeout))
 		defer cancel()
 		res, err := e.session.CallTool(turn, &sdk.CallToolParams{Name: key, Arguments: arguments})
 		if err != nil {

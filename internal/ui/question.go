@@ -183,7 +183,7 @@ func (m *Model) questionRows(q *questionPage) []string {
 		hint += "   ← previous"
 	}
 	if q.editing {
-		hint = "Enter answer   ^J newline   Esc options"
+		hint = "Enter answer   Ctrl+J newline   Esc options"
 	}
 	tail := strings.Split(ansi.Wrap("  "+hint, max(1, m.width-1), ""), "\n")
 	if q.notice != "" {

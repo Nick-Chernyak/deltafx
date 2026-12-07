@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"deltafx/internal/conversation"
+	"deltafx/internal/hooks"
 	"deltafx/internal/skills"
 	"encoding/json"
 	"errors"
@@ -30,8 +31,8 @@ type toolboxRequest struct {
 func (c *Client) performTool(ctx context.Context, outer conversation.Call, known map[string]bool, tools []conversation.Tool) (output toolOutput, runErr error) {
 	call := outer
 	var inspect *toolboxRequest
-	if c.j.ParentID != "" && !workerMayUse(call.Name) {
-		return toolOutput{}, errors.New("tool unavailable to a read-only worker")
+	if !c.allowsWorkerTool(call.Name) {
+		return toolOutput{}, errors.New("tool unavailable to this worker")
 	}
 	if call.Name == "toolbox" && known["toolbox"] {
 		var r toolboxRequest
@@ -56,9 +57,16 @@ func (c *Client) performTool(ctx context.Context, outer conversation.Call, known
 			if !known["read_tool_result"] {
 				tools = append(tools, recallTool())
 			}
-			if c.j.Mode != "read-only" {
+			if c.workerAccess() != "read-only" {
 				tools = append(tools, installSkillTool(), visionTool())
 			}
+			visible := tools[:0]
+			for _, t := range tools {
+				if c.allowsWorkerTool(t.Name) {
+					visible = append(visible, t)
+				}
+			}
+			tools = visible
 			inspect = &r
 		} else if r.Run == "toolbox" {
 			return toolOutput{}, errors.New("toolbox cannot call itself")
@@ -70,7 +78,10 @@ func (c *Client) performTool(ctx context.Context, outer conversation.Call, known
 			}
 		}
 	}
-	if c.j.Mode == "read-only" && needsReview(call.Name) {
+	if !c.allowsWorkerTool(call.Name) {
+		return toolOutput{}, errors.New("tool unavailable to this worker")
+	}
+	if c.workerAccess() == "read-only" && needsReview(call.Name) {
 		return toolOutput{}, errors.New("blocked by read-only mode")
 	}
 	installSkill := outer.Name == "toolbox" && known["toolbox"] && call.Name == "install_skill"
@@ -79,21 +90,29 @@ func (c *Client) performTool(ctx context.Context, outer conversation.Call, known
 		return toolOutput{}, errors.New("unknown tool")
 	}
 	hookInput := map[string]any{"tool_name": call.Name, "tool_use_id": call.ID, "tool_input": call.Arguments}
-	defer func() {
-		if runErr != nil {
-			hookInput["error"] = runErr.Error()
-			c.observeHook(ctx, "PostToolUseFailure", hookInput)
-		} else {
-			hookInput["tool_response"] = clampText(output.text, 32<<10)
-			c.observeHook(ctx, "PostToolUse", hookInput)
-		}
-	}()
-	if err := c.runHook(ctx, "PreToolUse", hookInput); err != nil {
+	pre, err := c.dispatchHook(ctx, "PreToolUse", hookInput)
+	if err != nil {
 		return toolOutput{}, err
 	}
-	if inspect != nil {
-		return textOutput(c.inspectToolbox(*inspect, tools))
+	if err = pre.Blocked(); err != nil {
+		return toolOutput{stop: pre.Stop}, err
 	}
+	if pre.Input != nil {
+		call.Arguments = pre.Input
+		hookInput["tool_input"] = pre.Input
+		if inspect != nil {
+			var revised toolboxRequest
+			if err := json.Unmarshal(call.Arguments, &revised); err != nil {
+				return toolOutput{}, err
+			}
+			if revised.Run != "" || ((revised.Open == "") == (revised.Search == nil)) {
+				return toolOutput{}, errors.New("toolbox inspection must still open or search after a hook rewrite")
+			}
+			inspect = &revised
+		}
+	}
+	preNote := hookNote("PreToolUse", call.Name, pre.Context)
+	defer c.afterTool(ctx, hookInput, preNote, &output, &runErr)
 	dir, scoped, outside, err := readLocation(c.j.Workspace, call)
 	if err != nil {
 		return toolOutput{}, err
@@ -101,10 +120,20 @@ func (c *Client) performTool(ctx context.Context, outer conversation.Call, known
 	if outside && (!c.interactive || c.j.ParentID != "") {
 		return toolOutput{}, errors.New("external paths require interactive review in the parent chat")
 	}
-	if needsReview(call.Name) || outside {
-		if err := c.approve(ctx, call); err != nil {
+	if needsReview(call.Name) || outside || pre.Decision == hooks.Ask {
+		mandatory := outside || call.Name == "web_search" || strings.HasPrefix(call.Name, "mcp__")
+		if err := c.approveTool(ctx, call, pre.Decision, mandatory); err != nil {
 			return toolOutput{}, err
 		}
+	}
+	if ctx.Err() != nil {
+		return toolOutput{}, ctx.Err()
+	}
+	if needsReview(call.Name) && c.workerAccess() == "read-only" {
+		return toolOutput{}, errors.New("worker permission changed to read-only")
+	}
+	if inspect != nil {
+		return textOutput(c.inspectToolbox(*inspect, tools))
 	}
 	if call.Name == "vision" {
 		return textOutput(c.vision(ctx, call.Arguments))
@@ -180,7 +209,7 @@ func (c *Client) inspectToolbox(r toolboxRequest, tools []conversation.Tool) (st
 		}
 		found = append(found, item{t.Name, "tool", t.Description, t.InputSchema})
 	}
-	if r.Server == "" && (r.Kind == "" || r.Kind == "skill") {
+	if r.Server == "" && (r.Kind == "" || r.Kind == "skill") && ((r.Open != "" && c.allowsWorkerTool("skill")) || (r.Search != nil && c.allowsWorkerTool("skill_search"))) {
 		if r.Open != "" {
 			matches, err := cat.Search(r.Open, 100)
 			if err != nil {

@@ -69,22 +69,59 @@ type cachedSelection struct {
 	s  Selection
 }
 
+type catalogLookup struct {
+	done      chan struct{}
+	selection Selection
+	err       error
+}
+
 var modelCache = struct {
 	sync.Mutex
-	items map[[2]string]cachedSelection
-}{items: map[[2]string]cachedSelection{}}
+	items   map[[2]string]cachedSelection
+	running map[[2]string]*catalogLookup
+}{items: map[[2]string]cachedSelection{}, running: map[[2]string]*catalogLookup{}}
 
 func Discover(ctx context.Context, provider, model string) (Selection, error) {
 	if model == "default" {
 		model = ""
 	}
+	if provider != "claude" && provider != "codex" {
+		return discoverMod(ctx, provider, model)
+	}
 	key := [2]string{provider, model}
 	modelCache.Lock()
-	v, ok := modelCache.items[key]
-	modelCache.Unlock()
-	if ok && time.Since(v.at) < time.Minute {
+	if v, ok := modelCache.items[key]; ok && time.Since(v.at) < time.Minute {
+		modelCache.Unlock()
 		return v.s, nil
 	}
+	if flight := modelCache.running[key]; flight != nil {
+		modelCache.Unlock()
+		select {
+		case <-ctx.Done():
+			return Selection{}, ctx.Err()
+		case <-flight.done:
+			return flight.selection, flight.err
+		}
+	}
+	flight := &catalogLookup{done: make(chan struct{})}
+	modelCache.running[key] = flight
+	modelCache.Unlock()
+	s, err := discoverCLI(ctx, provider, model)
+	if err == nil {
+		saveDisplayCatalog(provider, model, s)
+	}
+	modelCache.Lock()
+	if err == nil {
+		modelCache.items[key] = cachedSelection{time.Now(), s}
+	}
+	flight.selection, flight.err = s, err
+	delete(modelCache.running, key)
+	close(flight.done)
+	modelCache.Unlock()
+	return s, err
+}
+
+func discoverCLI(ctx context.Context, provider, model string) (Selection, error) {
 	var s Selection
 	var err error
 	switch provider {
@@ -102,9 +139,6 @@ func Discover(ctx context.Context, provider, model string) (Selection, error) {
 	if err != nil {
 		return s, err
 	}
-	modelCache.Lock()
-	modelCache.items[key] = cachedSelection{time.Now(), s}
-	modelCache.Unlock()
 	return s, nil
 }
 

@@ -19,8 +19,15 @@ func (a *app) agentCommand(id, arg string) (string, error) {
 	if len(args) > 1 {
 		name = args[1]
 	}
+	if action == "profiles" && name == "" {
+		workspace, _, err := a.info(id)
+		if err != nil {
+			return "", err
+		}
+		return engine.WorkerProfiles(workspace.Path)
+	}
 	if len(args) > 2 || (action != "status" && action != "list" && action != "stop" && action != "close" && action != "open") || ((action == "stop" || action == "close" || action == "open") && name == "") {
-		return "", errors.New("use /agents, /agents status [name], or /agents open|stop|close <name>")
+		return "", errors.New("use /agents, /agents profiles, /agents status [name], or /agents open|stop|close <name>")
 	}
 	if action == "close" {
 		var result string

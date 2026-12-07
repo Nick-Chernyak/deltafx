@@ -46,6 +46,7 @@ func imageFile(workspace string, args json.RawMessage) (*Image, error) {
 }
 
 type toolOutput struct {
+	stop   string
 	text   string
 	images []Image
 }

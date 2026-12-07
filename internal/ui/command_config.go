@@ -35,7 +35,11 @@ func (m *Model) inspectSettings(id string) tea.Cmd {
 	}
 	t.settingsRev++
 	revision := t.settingsRev
-	return func() tea.Msg { o, err := m.act.InspectSettings(id); return settingsLoaded{id, revision, o, err} }
+	live := func() tea.Msg { o, err := m.act.InspectSettings(id); return settingsLoaded{id, revision, o, err} }
+	if m.act.CachedSettings != nil && len(t.settings) == 0 {
+		return tea.Sequence(func() tea.Msg { return settingsLoaded{id, revision, m.act.CachedSettings(id), nil} }, live)
+	}
+	return live
 }
 
 func (m *Model) settingsLoaded(v settingsLoaded) {
@@ -47,12 +51,34 @@ func (m *Model) settingsLoaded(v settingsLoaded) {
 		return
 	}
 	t.applySettings(v.options)
+	if view := m.configView; v.err == nil && m.dialog.kind == "config-choice" && view != nil && view.id == v.id {
+		for _, o := range v.options {
+			if o.ID == view.option.ID {
+				old := view.filtered(string(m.dialog.input.text))
+				selected := ""
+				if m.dialog.pick < len(old) {
+					selected = old[m.dialog.pick].Value
+				}
+				view.option = o
+				m.dialog.pick = 0
+				for i, item := range view.filtered(string(m.dialog.input.text)) {
+					if item.Value == selected {
+						m.dialog.pick = i
+						break
+					}
+				}
+			}
+		}
+	}
 	if v.err != nil && t.model == "" {
 		t.model = "Model unavailable"
 	}
 }
 
 func (t *thread) applySettings(options []ConfigOption) {
+	if len(options) > 0 && (options[0].ID == "model" || options[0].ID == "effort") {
+		t.settings = options
+	}
 	for _, o := range options {
 		value := o.EffectiveValue
 		if value == "" && o.CurrentValue != "default" {
@@ -101,6 +127,18 @@ func (m *Model) configure(id, key, value string) tea.Cmd {
 	}
 	m.begin("cmd-wait")
 	serial := m.dialog.serial
+	if value == "" && (key == "model" || key == "effort") {
+		if t := m.threads[id]; t != nil && len(t.settings) > 0 {
+			options := t.settings
+			return func() tea.Msg { return configResult{id, key, value, serial, options, nil} }
+		}
+		if m.act.InspectSettings != nil {
+			return func() tea.Msg {
+				options, err := m.act.InspectSettings(id)
+				return configResult{id, key, value, serial, options, err}
+			}
+		}
+	}
 	return func() tea.Msg {
 		options, err := m.act.Configure(id, key, value)
 		return configResult{id, key, value, serial, options, err}
@@ -120,7 +158,9 @@ func (m *Model) configReceived(v configResult) tea.Cmd {
 		t.status = v.err.Error()
 		return nil
 	}
-	t.settingsRev++
+	if v.value != "" {
+		t.settingsRev++
+	}
 	t.applySettings(v.options)
 	for _, o := range v.options {
 		if o.ID != v.key {
@@ -246,7 +286,7 @@ func (m *Model) optionPanel() []string {
 // dialogs keep their own explicit keyboard confirmation.
 func (m *Model) optionMouse(v tea.MouseMsg) tea.Cmd {
 	view := m.configView
-	if view == nil || (view.option.ID != "model" && view.option.ID != "effort") {
+	if view == nil || (view.option.ID != "model" && view.option.ID != "effort" && view.option.ID != "theme") {
 		return nil
 	}
 	items := view.filtered(string(m.dialog.input.text))

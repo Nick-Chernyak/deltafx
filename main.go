@@ -13,10 +13,11 @@ import (
 	"deltafx/internal/catalog"
 	"deltafx/internal/engine"
 	"deltafx/internal/mcp"
+	"deltafx/internal/mods"
 	"deltafx/internal/ui"
 )
 
-const versionBanner = "Δf 0.2 · Go harness · Windows"
+const versionBanner = "Δf 0.3 · Go harness · Windows"
 
 func main() {
 	if err := run(); err != nil {
@@ -25,7 +26,11 @@ func main() {
 	}
 }
 func run() error {
+	defer mods.Close()
 	defer mcp.Close()
+	if len(os.Args) > 1 && (os.Args[1] == "mod" || os.Args[1] == "mods") {
+		return modCLI(os.Args[2:])
+	}
 	if len(os.Args) > 1 && (os.Args[1] == "--mcp" || os.Args[1] == "mcp") {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -38,7 +43,7 @@ func run() error {
 	}
 	flags := flag.NewFlagSet("dfx", flag.ContinueOnError)
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: dfx [project-directory]\n       dfx mcp <command>\n\nOpen a workspace, or resume your previous tabs. Type /help in a chat.")
+		fmt.Fprintln(flags.Output(), "Usage: dfx [project-directory]\n       dfx mcp <command>\n       dfx mod <command>\n\nOpen a workspace, or resume your previous tabs. Type /help in a chat.")
 	}
 	version := flags.Bool("version", false, "Show version")
 	if err := flags.Parse(os.Args[1:]); err != nil {

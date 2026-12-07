@@ -22,10 +22,8 @@ func (a *app) deleteChat(id string) (ui.State, error) {
 			return ui.State{}, err
 		}
 		owned := make(map[string]bool)
-		for _, s := range sessions {
-			if s.ParentID == c.Session {
-				owned[s.ID] = true
-			}
+		for _, s := range engine.OwnedSessions(sessions, c.Session) {
+			owned[s.ID] = true
 		}
 		for _, tab := range w.Chats {
 			if owned[tab.Session] {

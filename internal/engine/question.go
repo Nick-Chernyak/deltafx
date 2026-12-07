@@ -82,6 +82,14 @@ func (c *Client) askQuestions(ctx context.Context, call conversation.Call) (stri
 	if err = ctx.Err(); err != nil {
 		return "", err
 	}
+	if c.questionGate != nil {
+		select {
+		case c.questionGate <- struct{}{}:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		defer func() { <-c.questionGate }()
+	}
 	q := &pendingQuestion{id: makeID(), questions: questions, result: make(chan string, 1)}
 	c.mu.Lock()
 	c.question = q
@@ -94,6 +102,7 @@ func (c *Client) askQuestions(ctx context.Context, call conversation.Call) (stri
 		c.mu.Unlock()
 	}()
 	c.emit(Event{Kind: "question", RequestID: q.id, ToolID: call.ID, Questions: questions})
+	defer c.emit(Event{Kind: "request-ended", RequestID: q.id})
 	select {
 	case result := <-q.result:
 		return result, nil

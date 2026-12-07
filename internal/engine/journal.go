@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -29,20 +30,25 @@ type Summary struct {
 	ParentID  string    `json:"parent,omitempty"`
 }
 
+var ErrSessionInUse = errors.New("this chat is open in another window")
+
 var ErrSessionMissing = errors.New("session not found")
 
 type journal struct {
 	Summary
-	AgentName   string                 `json:"agentName,omitempty"`
-	AgentStatus string                 `json:"agentStatus,omitempty"`
-	AgentResult string                 `json:"agentResult,omitempty"`
-	AgentCallID string                 `json:"agentCallId,omitempty"`
-	Children    map[string]string      `json:"children,omitempty"`
-	Version     int                    `json:"version"`
-	Mode        string                 `json:"mode,omitempty"`
-	Messages    []conversation.Message `json:"messages"`
-	Checkpoint  *checkpoint            `json:"checkpoint,omitempty"`
-	Changes     []fileChange           `json:"changes,omitempty"`
+	WorkerProfile     *workerProfile         `json:"workerProfile,omitempty"`
+	AgentMail         []string               `json:"agentMail,omitempty"`
+	AgentInstructions string                 `json:"agentInstructions,omitempty"`
+	AgentName         string                 `json:"agentName,omitempty"`
+	AgentStatus       string                 `json:"agentStatus,omitempty"`
+	AgentResult       string                 `json:"agentResult,omitempty"`
+	AgentCallID       string                 `json:"agentCallId,omitempty"`
+	Children          map[string]string      `json:"children,omitempty"`
+	Version           int                    `json:"version"`
+	Mode              string                 `json:"mode,omitempty"`
+	Messages          []conversation.Message `json:"messages"`
+	Checkpoint        *checkpoint            `json:"checkpoint,omitempty"`
+	Changes           []fileChange           `json:"changes,omitempty"`
 }
 
 func ProfileDir() (string, error) { return profile.Dir() }
@@ -75,19 +81,38 @@ func lockJournal(id string) (*os.File, error) {
 	}
 	if err = windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{}); err != nil {
 		f.Close()
-		return nil, fmt.Errorf("could not lock the chat (it may be open in another window): %w", err)
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+			return nil, ErrSessionInUse
+		}
+		return nil, fmt.Errorf("lock saved chat: %w", err)
 	}
 	return f, nil
+}
+func openJournalReader(path string) (*os.File, error) {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), path), nil
 }
 func readJournal(id string) (journal, error) {
 	_, p, err := journalPaths(id)
 	if err != nil {
 		return journal{}, err
 	}
-	data, err := os.ReadFile(p)
+	f, err := openJournalReader(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return journal{}, ErrSessionMissing
 	}
+	if err != nil {
+		return journal{}, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return journal{}, err
 	}
@@ -131,16 +156,14 @@ func saveJournal(j *journal) error {
 // The encoder writes the summary first. Reading just that header keeps the
 // history picker fast even when earlier chats contain many screenshots.
 func readSummary(dir, id string) (Summary, error) {
+	return readSessionHeader(dir, id, nil)
+}
+func readSessionHeader(dir, id string, extra map[string]any) (Summary, error) {
 	var s Summary
-	name, err := windows.UTF16PtrFromString(filepath.Join(dir, id+".json"))
+	f, err := openJournalReader(filepath.Join(dir, id+".json"))
 	if err != nil {
 		return s, err
 	}
-	h, err := windows.CreateFile(name, windows.GENERIC_READ, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
-	if err != nil {
-		return s, err
-	}
-	f := os.NewFile(uintptr(h), id)
 	defer f.Close()
 	d := json.NewDecoder(f)
 	if _, err = d.Token(); err != nil {
@@ -164,6 +187,9 @@ func readSummary(dir, id string) (Summary, error) {
 			v, ok = &s.Model, true
 		case "effort":
 			v, ok = &s.Effort, true
+		}
+		if !ok {
+			v, ok = extra[key]
 		}
 		if !ok {
 			var discard json.RawMessage
@@ -212,6 +238,32 @@ func History(workspace string) ([]Summary, error) {
 	sort.Slice(result, func(i, j int) bool { return result[i].Updated.After(result[j].Updated) })
 	return result, nil
 }
+
+// OwnedSessions returns worker descendants, including closed names, parent first.
+func OwnedSessions(sessions []Summary, id string) []Summary {
+	byParent := make(map[string][]Summary)
+	for _, s := range sessions {
+		if s.ParentID != "" {
+			byParent[s.ParentID] = append(byParent[s.ParentID], s)
+		}
+	}
+	seen := map[string]bool{id: true}
+	var owned []Summary
+	queue := []string{id}
+	for len(queue) > 0 {
+		children := byParent[queue[0]]
+		queue = queue[1:]
+		for _, child := range children {
+			if !seen[child.ID] {
+				seen[child.ID] = true
+				owned = append(owned, child)
+				queue = append(queue, child.ID)
+			}
+		}
+	}
+	return owned
+}
+
 func DeleteSession(id, workspace string) error {
 	l, err := lockJournal(id)
 	if err != nil {
@@ -225,7 +277,7 @@ func DeleteSession(id, workspace string) error {
 	if !strings.EqualFold(j.Workspace, workspace) {
 		return errors.New("session belongs to a different workspace")
 	}
-	if j.ParentID == "" {
+	{
 		// Closed workers disappear from the parent's live registry. Their
 		// immutable parent in each journal also covers those older workers.
 		sessions, err := History(workspace)
@@ -233,10 +285,7 @@ func DeleteSession(id, workspace string) error {
 			return err
 		}
 		var owned []string
-		for _, s := range sessions {
-			if s.ParentID != id || s.ID == id {
-				continue
-			}
+		for _, s := range OwnedSessions(sessions, id) {
 			guard, err := lockJournal(s.ID)
 			if err != nil {
 				return fmt.Errorf("close worker %s before deleting its parent: %w", s.ID, err)
@@ -253,14 +302,14 @@ func DeleteSession(id, workspace string) error {
 			if err != nil {
 				return err
 			}
-			if locked.ParentID == id && strings.EqualFold(locked.Workspace, workspace) {
+			if locked.ParentID == s.ParentID && strings.EqualFold(locked.Workspace, workspace) {
 				owned = append(owned, p)
 			}
 		}
 		// Preflight every lock before removing any files. Keep the parent on
 		// any I/O failure, so an explicit retry can finish the remainder.
-		for _, p := range owned {
-			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		for i := len(owned) - 1; i >= 0; i-- {
+			if err := os.Remove(owned[i]); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
