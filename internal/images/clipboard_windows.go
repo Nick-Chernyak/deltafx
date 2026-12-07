@@ -1,12 +1,10 @@
 package images
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
-	"image/png"
 	"runtime"
 	"time"
 	"unicode/utf16"
@@ -77,7 +75,7 @@ func Clipboard() ([]Image, error) {
 			wide, _ := windows.UTF16PtrFromString(name)
 			format, _, _ := regFormat.Call(uintptr(unsafe.Pointer(wide)))
 			if format != 0 && available(format) {
-				raw, err = readMemory(format, 20<<20)
+				raw, err = readMemory(format, MaxSourceBytes)
 				if err == nil {
 					return nil
 				}
@@ -112,30 +110,14 @@ func Clipboard() ([]Image, error) {
 	if paths != nil {
 		return ReadFiles(paths)
 	}
-	if raw != nil && len(raw) <= maxFile {
+	if raw != nil {
 		img, err := FromBytes("screenshot.png", raw)
 		if err != nil {
 			return nil, err
 		}
 		return []Image{img}, nil
 	}
-	var screenshot image.Image
-	if raw != nil {
-		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
-		if err != nil {
-			return nil, err
-		}
-		if err := bitmapSize(cfg.Width, cfg.Height); err != nil {
-			return nil, err
-		}
-		screenshot, err = png.Decode(bytes.NewReader(raw))
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		screenshot = pixels
-	}
-	img, err := encodeScreenshot(screenshot)
+	img, err := encodeScreenshot(pixels)
 	if err != nil {
 		return nil, err
 	}
@@ -152,10 +134,10 @@ func clipboardFiles() ([]string, error) {
 
 func dropPaths(handle uintptr) ([]string, error) {
 	count, _, _ := dragFile.Call(handle, 0xffffffff, 0, 0)
-	if count == 0 || count > maxFiles {
-		return nil, fmt.Errorf("copy between 1 and %d image files", maxFiles)
+	if count == 0 {
+		return nil, errors.New("copy at least one image file")
 	}
-	paths := make([]string, 0, count)
+	var paths []string
 	for i := uintptr(0); i < count; i++ {
 		length, _, _ := dragFile.Call(handle, i, 0, 0)
 		if length == 0 || length > 32767 {
@@ -219,7 +201,7 @@ func ClipboardText() (string, error) {
 }
 
 func bitmapSize(w, h int) error {
-	if w <= 0 || h <= 0 || w > maxSide || h > maxSide || w*h > maxClipboardPixels {
+	if w <= 0 || h <= 0 || w > maxClipboardPixels/h {
 		return errors.New("clipboard image is too large; copy a smaller region")
 	}
 	return nil

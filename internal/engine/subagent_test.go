@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,7 +65,6 @@ func TestSubagentParallelHandoffAndResume(t *testing.T) {
 	})
 	c.j.Model, c.j.Effort = "test-model", "high"
 	release := make(chan struct{})
-	var once sync.Once
 	turn := 0
 	c.complete = func(ctx context.Context, r conversation.Request, _ func(string)) (conversation.Reply, error) {
 		isParent := r.Messages[0].Text == "private-parent-text"
@@ -101,8 +101,7 @@ func TestSubagentParallelHandoffAndResume(t *testing.T) {
 		case 1:
 			return conversation.Reply{Calls: []conversation.Call{workerCall("message", "verify", "Read fact.txt")}}, nil
 		case 2:
-			once.Do(func() { close(release) })
-			return conversation.Reply{Text: "Premature"}, nil
+			return conversation.Reply{Text: "Checking in the background"}, nil
 		case 3:
 			for _, m := range r.Messages {
 				if m.Role == "tool" && m.Name == "subagent" && strings.Contains(m.Text, "Read 1: blue-heron") {
@@ -117,8 +116,15 @@ func TestSubagentParallelHandoffAndResume(t *testing.T) {
 	if err := c.Prompt(ctx, "private-parent-text", nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := seen.Load("Premature"); ok {
-		t.Fatal("displayed a final result before handoff")
+	if _, ok := seen.Load("Checking in the background"); !ok {
+		t.Fatal("parent final response was withheld until its worker finished")
+	}
+	close(release)
+	if err := c.waitChildren(ctx, "verify"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RunInput(ctx, ReportPrompt(), nil); err != nil {
+		t.Fatal(err)
 	}
 	for _, text := range []string{"Confirmed blue-heron", "verify · read_file · fact.txt"} {
 		if _, ok := seen.Load(text); !ok {
@@ -168,7 +174,7 @@ func TestSubagentStopCanBeMonitoredWhileParentBusy(t *testing.T) {
 	if err != nil || !strings.Contains(s, "running") {
 		t.Fatal(s, err)
 	}
-	if msg, err := c.messageAgent(ctx, "id-2", "inspect", "Other"); err != nil || !strings.Contains(msg, "Queued") {
+	if msg, err := c.messageAgent(ctx, "id-2", "inspect", "Other"); err != nil || !strings.Contains(msg, "Sent") {
 		t.Fatal("failed to queue overlapping worker message", msg, err)
 	}
 	if _, err = c.StopAgent("inspect"); err != nil {
@@ -185,6 +191,185 @@ func TestSubagentStopCanBeMonitoredWhileParentBusy(t *testing.T) {
 		t.Fatal("accepted invalid worker name")
 	}
 	c.Close()
+}
+
+func TestWaitAnyAndSteerDifferentWorkerInSameBatch(t *testing.T) {
+	c := openTestChat(t, testWorkspace(t), "", nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	started := make(chan string, 2)
+	steps := 0
+	c.complete = func(ctx context.Context, req conversation.Request, _ func(string)) (conversation.Reply, error) {
+		switch req.Messages[0].Text {
+		case "delegate":
+			steps++
+			switch steps {
+			case 1:
+				return conversation.Reply{Calls: []conversation.Call{workerCall("message", "alpha", "slow"), workerCall("message", "beta", "changeable")}}, nil
+			case 2:
+				for range 2 {
+					select {
+					case <-started:
+					case <-ctx.Done():
+						return conversation.Reply{}, ctx.Err()
+					}
+				}
+				return conversation.Reply{Calls: []conversation.Call{workerCall("wait", "", ""), workerCall("message", "beta", "new scope")}}, nil
+			default:
+				for _, m := range req.Messages {
+					if m.Role == "tool" && strings.Contains(m.Text, "interim on new scope") {
+						return conversation.Reply{Text: "received while both still working"}, nil
+					}
+				}
+				return conversation.Reply{}, errors.New("wait resumed without the interim report")
+			}
+		case "slow", "changeable":
+			if len(req.Messages) == 1 {
+				started <- req.Messages[0].Text
+			} else if m := req.Messages[len(req.Messages)-1]; m.Role == "user" && strings.Contains(m.Text, "new scope") && m.Steering {
+				return conversation.Reply{Calls: []conversation.Call{workerCall("message", "parent", "interim on new scope")}}, nil
+			}
+			<-ctx.Done()
+			return conversation.Reply{}, ctx.Err()
+		}
+		return conversation.Reply{}, errors.New("unexpected new worker turn")
+	}
+	if err := c.Prompt(ctx, "delegate", nil); err != nil {
+		t.Fatal(err)
+	}
+	if steps != 3 {
+		t.Fatalf("parent took %d steps", steps)
+	}
+	for _, name := range []string{"alpha", "beta"} {
+		r, err := c.agentReports(name)
+		if err != nil || len(r) != 1 || r[0].Status != "running" {
+			t.Fatalf("wait consumed completion, %s: %v %v", name, r, err)
+		}
+	}
+}
+
+func TestSixWorkersRunWithoutAssignmentDeadline(t *testing.T) {
+	c := openTestChat(t, testWorkspace(t), "", nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	started := make(chan bool, 6)
+	c.complete = func(ctx context.Context, req conversation.Request, _ func(string)) (conversation.Reply, error) {
+		_, hasDeadline := ctx.Deadline()
+		started <- hasDeadline
+		<-ctx.Done()
+		return conversation.Reply{}, ctx.Err()
+	}
+	for _, name := range []string{"one", "two", "three", "four", "five", "six"} {
+		if _, err := c.messageAgent(ctx, name, name, "wait"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 6 {
+		select {
+		case <-ctx.Done():
+			t.Fatal("six different worker model requests did not overlap")
+		case timed := <-started:
+			if timed {
+				t.Fatal("worker inherited a per-assignment deadline")
+			}
+		}
+	}
+}
+
+func TestSubagentOpenNameLimitCountsIdleNamesPerParent(t *testing.T) {
+	c := openTestChat(t, testWorkspace(t), "", nil)
+	for i := range 255 {
+		name := fmt.Sprintf("idle-%d", i)
+		c.children.workers[name] = &childWorker{name: name, status: "done"}
+	}
+	c.complete = func(ctx context.Context, req conversation.Request, chunk func(string)) (conversation.Reply, error) {
+		return conversation.Reply{Text: "done"}, nil
+	}
+	if _, err := c.messageAgent(t.Context(), "last", "last", "work"); err != nil {
+		t.Fatal("256th child", err)
+	}
+	if _, err := c.messageAgent(t.Context(), "extra", "extra", "work"); err == nil || !strings.Contains(err.Error(), "256") {
+		t.Fatal("257th child", err)
+	}
+}
+
+func TestNestedWorkerReportsAfterItsOwnerFinishesReply(t *testing.T) {
+	root := openTestChat(t, testWorkspace(t), "", nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	leafRelease := make(chan struct{})
+	root.complete = func(ctx context.Context, req conversation.Request, _ func(string)) (conversation.Reply, error) {
+		contains := func(role, text string) bool {
+			for _, m := range req.Messages {
+				if m.Role == role && strings.Contains(m.Text, text) {
+					return true
+				}
+			}
+			return false
+		}
+		switch req.Messages[0].Text {
+		case "root":
+			if contains("tool", "leaf checked") {
+				return conversation.Reply{Text: "received leaf result"}, nil
+			}
+			if contains("tool", "coordinator waiting") {
+				return conversation.Reply{Text: "received interim"}, nil
+			}
+			if contains("tool", "started") {
+				return conversation.Reply{Text: "parent finished dispatch"}, nil
+			}
+			return conversation.Reply{Calls: []conversation.Call{workerCall("message", "coordinator", "coordinate")}}, nil
+		case "coordinate":
+			if contains("tool", "leaf checked") {
+				return conversation.Reply{Text: "leaf checked through coordinator"}, nil
+			}
+			if contains("tool", "started") {
+				return conversation.Reply{Text: "coordinator waiting"}, nil
+			}
+			return conversation.Reply{Calls: []conversation.Call{workerCall("message", "leaf", "inspect")}}, nil
+		case "inspect":
+			for _, tool := range req.Tools {
+				if tool.Name == "subagent" {
+					return conversation.Reply{}, errors.New("third-level delegation is enabled")
+				}
+			}
+			select {
+			case <-leafRelease:
+				return conversation.Reply{Text: "leaf checked"}, nil
+			case <-ctx.Done():
+				return conversation.Reply{}, ctx.Err()
+			}
+		}
+		return conversation.Reply{}, errors.New("unexpected agent")
+	}
+	if err := root.Prompt(ctx, "root", nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(root.j.Messages[len(root.j.Messages)-1].Text, "received interim") {
+		wait, err := root.agentWait("coordinator")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := wait(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := root.RunInput(ctx, ReportPrompt(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := root.j.Messages[len(root.j.Messages)-1].Text; got != "received interim" {
+		t.Fatal(got)
+	}
+	close(leafRelease)
+	if err := root.waitChildren(ctx, "coordinator"); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.RunInput(ctx, ReportPrompt(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := root.j.Messages[len(root.j.Messages)-1].Text; got != "received leaf result" {
+		t.Fatal(got)
+	}
 }
 
 func TestLiveSubagentReadsProject(t *testing.T) {

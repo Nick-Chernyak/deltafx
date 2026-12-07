@@ -75,6 +75,25 @@ func TestPermissionRequiresExplicitSelectionAndTargetsOriginalChat(t *testing.T)
 	}
 }
 
+func TestWorkerPromptsOutliveParentTurn(t *testing.T) {
+	m := testUI(Actions{})
+	m.record(Event{ChatID: "one", Kind: "permission", RequestID: "reviewer/permission"})
+	m.record(Event{ChatID: "one", Kind: "question", RequestID: "tester/question", Questions: []Question{{Question: "Which case?"}}})
+	for _, kind := range []string{"done", "reset", "ready", "background-started", "done"} {
+		m.record(Event{ChatID: "one", Kind: kind})
+	}
+	thread := m.threads["one"]
+	if len(thread.pending) != 1 || thread.question == nil || thread.question.request != "tester/question" {
+		t.Fatal("parent turn removed a live worker request")
+	}
+	for _, id := range []string{"reviewer/permission", "tester/question"} {
+		m.record(Event{ChatID: "one", Kind: "request-ended", RequestID: id})
+	}
+	if len(thread.pending) != 0 || thread.question != nil {
+		t.Fatal("ended worker request still visible")
+	}
+}
+
 func TestEventsMergeAndEscapeTerminalControls(t *testing.T) {
 	m := testUI(Actions{})
 	m.record(Event{ChatID: "one", Kind: "text", Text: "before ", MessageID: "a"})

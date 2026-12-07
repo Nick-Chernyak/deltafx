@@ -148,6 +148,10 @@ type rejectedInput struct {
 }
 
 func (c *Client) prepareStep(ctx context.Context, req conversation.Request, budget *stepBudget, rejected *rejectedInput, known map[string]bool) (conversation.Request, error) {
+	req, err := c.projectRequestImages(ctx, req)
+	if err != nil {
+		return req, err
+	}
 	size := estimateRequest(req)
 	force := rejected != nil
 	if !force && !budget.tight(size) {
@@ -162,6 +166,10 @@ func (c *Client) prepareStep(ctx context.Context, req conversation.Request, budg
 			return req, err
 		}
 		req.Messages = c.j.modelHistory()
+		req, err = c.projectRequestImages(ctx, req)
+		if err != nil {
+			return req, err
+		}
 		budget.lastUsage = 0
 	}
 	shortened := false
@@ -176,6 +184,10 @@ func (c *Client) prepareStep(ctx context.Context, req conversation.Request, budg
 		}
 		c.j = next
 		req.Messages = c.j.modelHistory()
+		req, err = c.projectRequestImages(ctx, req)
+		if err != nil {
+			return req, err
+		}
 		packed = estimateRequest(req)
 		budget.lastUsage = 0
 	}
@@ -191,7 +203,7 @@ func (c *Client) prepareStep(ctx context.Context, req conversation.Request, budg
 
 // An incomplete response has no admitted calls. Only visible partial text
 // can be continued, and a second output cut is returned to the caller.
-func (c *Client) noteOutputCut(reply conversation.Reply, streamed, msgID string, held, recover bool) error {
+func (c *Client) noteOutputCut(reply conversation.Reply, streamed, msgID string, recover bool) error {
 	text := reply.Text
 	if text == "" {
 		text = streamed
@@ -200,7 +212,7 @@ func (c *Client) noteOutputCut(reply conversation.Reply, streamed, msgID string,
 		if err := c.add(conversation.Message{Role: "assistant", Text: text}); err != nil {
 			return err
 		}
-		c.finishText(msgID, text, streamed, held)
+		c.finishText(msgID, text, streamed)
 	}
 	if !recover {
 		return nil

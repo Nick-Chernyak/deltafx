@@ -97,6 +97,7 @@ func (a *app) withClient(id string, timeout time.Duration, fn func(context.Conte
 		delete(a.chats, id)
 	}
 	a.mu.Unlock()
+	a.wakeForReports(id, false)
 	return err
 }
 

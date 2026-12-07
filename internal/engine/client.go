@@ -3,11 +3,13 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +29,7 @@ const inlineToolResultBytes = 48 << 10
 
 type Option struct{ ID, Name, Kind string }
 type Event struct {
+	Prompt                                           *Followup
 	ToolName, Input                                  string
 	Questions                                        []Question
 	Kind, Text, MessageID, ToolID, Status, RequestID string
@@ -34,10 +37,10 @@ type Event struct {
 }
 type completion func(context.Context, conversation.Request, func(string)) (conversation.Reply, error)
 type Client struct {
+	inputMu      sync.Mutex
 	hookState    hookState
 	owner        *Client // non-nil while this worker is dispatched by its parent
 	questionGate chan struct{}
-	workerSlots  chan struct{}
 	closeOnce    sync.Once
 	monitors     monitorGroup
 	interactive  bool
@@ -50,6 +53,7 @@ type Client struct {
 	j            journal
 	emit         func(Event)
 	complete     completion
+	fetch        func(context.Context, json.RawMessage) (string, error)
 	review       reviewFunc
 	cancel       context.CancelFunc
 	done         chan struct{}
@@ -82,7 +86,7 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{workerSlots: make(chan struct{}, maxChildren), questionGate: make(chan struct{}, 1), interactive: interactive, ID: id, lock: lock, emit: emit, complete: providers.Complete}
+	c := &Client{questionGate: make(chan struct{}, 1), interactive: interactive, ID: id, lock: lock, emit: emit, complete: providers.Complete, fetch: fetchURL}
 	if fresh {
 		c.j = journal{Summary: Summary{ID: id, Workspace: abs, Provider: provider, Title: "New chat"}, Version: 1, Mode: "auto"}
 		err = saveJournal(&c.j)
@@ -422,11 +426,36 @@ func (c *Client) beginOperation(parent context.Context) (context.Context, func()
 		close(done)
 		c.mu.Unlock()
 	}
-	return ctx, finish, nil
+	return context.WithValue(ctx, imageCacheKey{}, &imageProjectionCache{}), finish, nil
 }
 
 func (c *Client) Prompt(parent context.Context, text string, images []Image) error {
 	return c.PromptWithSteering(parent, text, images, nil)
+}
+
+func modelStepLimit() (uint64, error) {
+	if n, err := strconv.ParseUint(strings.TrimSpace(os.Getenv("FX_MAX_AGENT_STEPS")), 10, 64); err == nil {
+		return n, nil
+	}
+	dir, err := ProfileDir()
+	if err != nil {
+		return 0, err
+	}
+	f, err := os.Open(filepath.Join(dir, "settings.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	var settings struct {
+		Steps uint64 `json:"max_agent_steps"`
+	}
+	if err := json.NewDecoder(f).Decode(&settings); err != nil {
+		return 0, fmt.Errorf("read max_agent_steps from settings.json: %w", err)
+	}
+	return settings.Steps, nil
 }
 
 func (c *Client) nameFromPrompt(text string) error {
@@ -441,8 +470,13 @@ func (c *Client) nameFromPrompt(text string) error {
 }
 
 func (c *Client) PromptWithSteering(parent context.Context, text string, images []Image, queue *SteeringQueue) (turnErr error) {
+	return c.RunInput(parent, Followup{Text: text, Images: images}, queue)
+}
+
+func (c *Client) RunInput(parent context.Context, input Followup, queue *SteeringQueue) (turnErr error) {
+	text, images := input.Text, input.Images
 	defer queue.close()
-	if strings.TrimSpace(text) == "" && len(images) == 0 {
+	if !input.background && strings.TrimSpace(text) == "" && len(images) == 0 {
 		return errors.New("empty message")
 	}
 	ctx, finish, err := c.beginOperation(mcp.WithSession(parent, c.ID))
@@ -462,6 +496,19 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 			turnErr = errors.Join(turnErr, c.preserveInterruptedReply())
 		}
 	}()
+	if input.background {
+		if !c.HasPendingReports() {
+			return nil
+		}
+		// Reports are tool output. Only actual user input supplies the review goal.
+		var goal []string
+		for _, m := range c.j.Messages[lastUserTurn(c.j.Messages):] {
+			if m.Role == "user" && !m.Recovery {
+				goal = append(goal, m.Text)
+			}
+		}
+		text = strings.Join(goal, "\n\n")
+	}
 	ctx = c.startReviewTurn(ctx, text)
 	c.hookState.turnID = len(c.j.Messages) + 1
 	defer func() { c.hookState.turnID = 0 }()
@@ -482,9 +529,13 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		c.hookState.started = true
 	}
 	c.hookState.deniedRetries = 0
-	user, skillInputs, err := c.submittedPrompt(ctx, Followup{Text: text, Images: images})
-	if err != nil {
-		return err
+	user := conversation.Message{Role: "user", Recovery: true, Text: "Background tool output has arrived. Read the updated worker or monitor result and continue the user's task."}
+	skillInputs := text
+	if !input.background {
+		user, skillInputs, err = c.submittedPrompt(ctx, input)
+		if err != nil {
+			return err
+		}
 	}
 	c.emit(Event{Kind: "phase", Text: "Loading workspace instructions and skills"})
 	messageInstructions, err := c.messageInstructions(skillInputs)
@@ -506,7 +557,9 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 			// A worker profile can disable toolbox and explicitly grant direct MCP tools.
 			var direct []mcp.Tool
 			direct, err = mcp.ToolsFor(ctx, c.j.Workspace, c.j.WorkerProfile.allowsServer)
+			catalog.direct = make(map[string]mcp.Tool, len(direct))
 			for _, t := range direct {
+				catalog.direct[t.Name] = t
 				tools = append(tools, mcpDefinition(t))
 			}
 		}
@@ -531,6 +584,10 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 	for _, t := range tools {
 		known[t.Name] = true
 	}
+	var delegation string
+	if known["subagent"] {
+		delegation = c.workerGuidance()
+	}
 	instructions := workspaceInstructions(c.j.Workspace)
 	if instructions != "" {
 		out, err := c.dispatchHook(ctx, "InstructionsLoaded", map[string]any{"load_reason": "session_start", "file_path": filepath.Join(c.j.Workspace, "AGENTS.md")})
@@ -546,6 +603,7 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 	if err := c.add(user); err != nil {
 		return err
 	}
+	c.settleInput(input.ID)
 	c.hookState.nextContext = ""
 	continuations := 0
 	silentSteps := 0
@@ -554,7 +612,11 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 	budget := stepBudget{window: window, output: output}
 	var rejected *rejectedInput
 	retriedOverflow, continuedCut := false, false
-	for step := 0; step < 40; {
+	stepLimit, err := modelStepLimit()
+	if err != nil {
+		return err
+	}
+	for step := uint64(0); stepLimit == 0 || step < stepLimit; {
 		if err := c.collectMonitorReports(); err != nil {
 			return err
 		}
@@ -575,10 +637,9 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 			tools = append(tools, recallTool())
 			known["read_tool_result"] = true
 		}
-		holdOutput := c.hasUnreportedWorkers()
 		msgID := fmt.Sprint(len(c.j.Messages))
 		var streamed strings.Builder
-		system := c.workerPrompt(systemPrompt) + runtimeContext(c.j.Workspace, c.j.Mode) + scopedGuidance + instructions + "\n" + messageInstructions
+		system := c.workerPrompt(systemPrompt) + runtimeContext(c.j.Workspace, c.j.Mode) + delegation + scopedGuidance + instructions + "\n" + messageInstructions
 		system = joinHookNotes(system, c.hookState.startContext)
 		requestCtx, endRequest := queue.interruptible(ctx)
 		if requestCtx.Err() != nil {
@@ -624,7 +685,7 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		savedBytes := 0
 		var lastSave time.Time
 		flushDraft := func() {
-			if holdOutput || draftErr != nil || savedBytes == streamed.Len() {
+			if draftErr != nil || savedBytes == streamed.Len() {
 				return
 			}
 			draftErr = appendJournalDraft(&c.j, streamed.String()[savedBytes:])
@@ -636,11 +697,9 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		}
 		reply, err := c.complete(modelCtx, req, func(delta string) {
 			streamed.WriteString(delta)
-			if !holdOutput {
-				c.emit(Event{Kind: "text", MessageID: msgID, Text: delta})
-				if streamed.Len()-savedBytes >= 8<<10 || time.Since(lastSave) >= time.Second {
-					flushDraft()
-				}
+			c.emit(Event{Kind: "text", MessageID: msgID, Text: delta})
+			if streamed.Len()-savedBytes >= 8<<10 || time.Since(lastSave) >= time.Second {
+				flushDraft()
 			}
 		})
 		if err != nil || ctx.Err() != nil {
@@ -662,7 +721,7 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		c.observeHook(ctx, "PostModelRequest", map[string]any{"provider": c.j.Provider, "model": reply.Model, "success": err == nil, "outcome": outcome, "input_tokens": u.Input, "output_tokens": u.Output, "cache_read_tokens": u.CacheRead, "cache_write_tokens": u.CacheWrite, "reasoning_tokens": u.Reasoning})
 		if err != nil {
 			if outcome == "steered" {
-				if streamed.Len() > 0 && !holdOutput {
+				if streamed.Len() > 0 {
 					if err := c.add(conversation.Message{Role: "assistant", Text: streamed.String()}); err != nil {
 						return err
 					}
@@ -681,7 +740,7 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 				continue
 			}
 			if errors.As(err, &cut) && cut.Reason == "max_output_tokens" {
-				if e := c.noteOutputCut(reply, streamed.String(), msgID, holdOutput, !continuedCut); e != nil {
+				if e := c.noteOutputCut(reply, streamed.String(), msgID, !continuedCut); e != nil {
 					return e
 				}
 				if !continuedCut {
@@ -700,14 +759,11 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		if reply.ContextWindow > 0 {
 			budget.window = reply.ContextWindow
 		}
-		if reply.Text == "" {
+		if reply.Text == "" && !reply.FinalText {
 			reply.Text = streamed.String()
 		}
 		if reply.Model != "" {
 			c.emit(Event{Kind: "model", Text: reply.Model, Status: reply.Effort})
-		}
-		if len(reply.Calls) > 32 {
-			return errors.New("provider returned too many tool calls")
 		}
 		for i := range reply.Calls {
 			if reply.Calls[i].ID == "" {
@@ -715,6 +771,9 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 			}
 		}
 		if strings.TrimSpace(reply.Text) == "" && len(reply.Calls) == 0 {
+			if reply.FinalText {
+				c.finishText(msgID, reply.Text, streamed.String())
+			}
 			if _, pending := queue.peek(); pending {
 				continue
 			}
@@ -737,27 +796,10 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		} else {
 			silentSteps = 0
 		}
-		if holdOutput && len(reply.Calls) == 0 {
-			waitCtx, endWait := queue.interruptible(ctx)
-			err := c.waitChildren(waitCtx, "")
-			if endWait() && ctx.Err() == nil {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			delivered, err := c.collectReports(ctx)
-			if err != nil {
-				return err
-			}
-			if delivered {
-				continue
-			}
-		}
 		if err := c.add(conversation.Message{Role: "assistant", Text: reply.Text, Calls: reply.Calls, ProviderReplay: reply.ProviderReplay}); err != nil {
 			return err
 		}
-		c.finishText(msgID, reply.Text, streamed.String(), holdOutput)
+		c.finishText(msgID, reply.Text, streamed.String())
 		if len(reply.Calls) == 0 {
 			if _, pending := queue.peek(); pending {
 				continue
@@ -777,16 +819,31 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 		stopReason := ""
 		var hookCalls []map[string]any
 		scopes := newScopedBatch(&c.j)
+		var group []toolJob
 		for i, call := range reply.Calls {
 			hookCalls = append(hookCalls, map[string]any{"tool_name": call.Name, "tool_use_id": call.ID, "tool_input": call.Arguments})
-			c.emit(toolStarted(call))
+			if len(group) == 0 && stopReason == "" {
+				if n := readGroupLen(reply.Calls[i:]); n >= 2 {
+					group = c.runReadGroup(ctx, reply.Calls[i:i+n], known, tools, queue, scopes, &catalog)
+				} else if n := agentGroupLen(reply.Calls[i:]); n >= 2 {
+					group = c.runAgentGroup(ctx, reply.Calls[i:i+n], known, tools, queue, scopes, &catalog)
+				}
+			}
 			var output toolOutput
 			var toolErr error
-			if stopReason == "" {
-				output, toolErr = c.performToolWithSteering(ctx, call, known, tools, queue, scopes, &catalog)
-				stopReason = output.stop
+			if len(group) > 0 {
+				output, toolErr = group[0].output, group[0].err
+				group = group[1:]
 			} else {
-				toolErr = fmt.Errorf("hook stopped the turn: %s", stopReason)
+				c.emit(toolStarted(call))
+				if stopReason == "" {
+					output, toolErr = c.performToolWithSteering(ctx, call, known, tools, queue, scopes, &catalog)
+				} else {
+					toolErr = fmt.Errorf("hook stopped the turn: %s", stopReason)
+				}
+			}
+			if stopReason == "" {
+				stopReason = output.stop
 			}
 			result := output.text
 			status := "finished"
@@ -798,11 +855,19 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 				if errors.Is(toolErr, errSteered) {
 					status = "cancelled"
 				}
-				result = strings.TrimSpace(result + "\n" + toolErr.Error())
+				if !errors.Is(toolErr, mcp.ErrToolFailure) || result == "" {
+					result = strings.TrimSpace(result + "\n" + toolErr.Error())
+				}
 			}
 			saved := ""
 			if len(result) > inlineToolResultBytes {
-				saved = clampText(result, 256<<10)
+				if output.saveFull && len(result) <= maxUndoFile {
+					saved = result
+				} else if output.saveFull {
+					saved = clampText(result, maxUndoFile-len("…"))
+				} else {
+					saved = clampText(result, 256<<10)
+				}
 				result = clampText(result, inlineToolResultBytes) + fmt.Sprintf("\n[read_tool_result handle T%d]", len(c.j.Messages)+1)
 			}
 			msg := conversation.Message{Role: "tool", Name: call.Name, CallID: call.ID, Outcome: status, Review: output.review, Text: result, SavedOutput: saved, Images: output.images}
@@ -831,16 +896,13 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 			}
 		}
 	}
-	return errors.New("stopped after 40 model steps; inspect the chat before continuing")
+	return fmt.Errorf("stopped at the configured limit of %d model steps", stepLimit)
 }
 
 // A terminal response can supply message boundaries or text missed by deltas.
 // Keep the visible reply identical to the one committed to the journal.
-func (c *Client) finishText(id, final, streamed string, held bool) {
-	if held {
-		streamed = ""
-	}
-	if final == "" || final == streamed {
+func (c *Client) finishText(id, final, streamed string) {
+	if final == streamed {
 		return
 	}
 	ev := Event{Kind: "text", MessageID: id}

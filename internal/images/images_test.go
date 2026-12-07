@@ -51,13 +51,16 @@ func TestReadFilesKeepsOrderAndRejectsPartialBatch(t *testing.T) {
 	}
 }
 
-func TestRejectsImagesThatExceedACPFrame(t *testing.T) {
-	data := strings.Repeat("A", maxEncoded)
-	batch := []Image{{Data: data}, {Data: data}}
-	if err := ValidateBatch(batch[:1]); err != nil {
+func TestCaptureLimitIsPerOriginal(t *testing.T) {
+	data := strings.Repeat("A", base64.StdEncoding.EncodedLen(MaxSourceBytes))
+	batch := make([]Image, 21)
+	for i := range batch {
+		batch[i].Data = data
+	}
+	if err := ValidateBatch(batch); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateBatch(batch); err == nil {
-		t.Fatal("accepted oversized batch")
+	if err := ValidateBatch([]Image{{Data: data + "AAAA"}}); err == nil {
+		t.Fatal("accepted oversized image")
 	}
 }

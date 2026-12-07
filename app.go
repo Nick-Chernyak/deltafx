@@ -16,11 +16,13 @@ import (
 )
 
 type chatProcess struct {
-	client   *engine.Client
-	loading  bool
-	working  bool
-	cancel   context.CancelFunc
-	steering *engine.SteeringQueue
+	client      *engine.Client
+	loading     bool
+	working     bool
+	publishing  bool
+	reportReady bool
+	cancel      context.CancelFunc
+	steering    *engine.SteeringQueue
 	// Input admitted after the engine closed this queue and before the app
 	// published turn completion. It follows everything still in steering.
 	late []engine.Followup
@@ -56,6 +58,7 @@ func screenState(st catalog.State) ui.State {
 
 func (a *app) actions() ui.Actions {
 	return ui.Actions{
+		ForkPoints: a.forkPoints, ForkBefore: a.forkBefore,
 		ProviderOptions: func() ([]ui.Option, error) {
 			choices, err := providers.ModChoices()
 			var opts []ui.Option
@@ -72,7 +75,7 @@ func (a *app) actions() ui.Actions {
 			return screenState(s), err
 		},
 		NewChat: func(w, p string) (ui.State, error) { s, err := a.store.NewChat(w, p); return screenState(s), err },
-		Select:  a.store.Select, Activate: a.activate, Send: a.send, Steer: a.steer, Cancel: a.cancelTurn, CancelRequest: a.cancelRequest, Answer: a.answer, CloseTab: a.closeTab,
+		Select:  a.store.Select, Activate: a.activate, Send: a.send, Steer: a.steer, Withdraw: a.withdraw, DraftReceived: engine.ForgetInput, Cancel: a.cancelTurn, CancelRequest: a.cancelRequest, Answer: a.answer, CloseTab: a.closeTab,
 		Direct: a.direct, Configure: a.configure, CachedSettings: a.cachedSettings, InspectSettings: a.inspectSettings, MCPCommand: a.mcpCommand,
 		MCPChanged: func(id string, global bool) {
 			if global {
@@ -150,13 +153,55 @@ func (a *app) openWithEmitter(w catalog.Workspace, c *catalog.Chat, emit func(en
 
 func (a *app) chatEmitter(id string) func(engine.Event) {
 	return func(raw engine.Event) {
+		if raw.Kind == "report-ready" {
+			a.wakeForReports(id, true)
+			return
+		}
 		ev := ui.Event{ToolName: raw.ToolName, Input: raw.Input, Questions: raw.Questions, ChatID: id, Kind: raw.Kind, Text: raw.Text, RequestID: raw.RequestID,
 			MessageID: raw.MessageID, ToolID: raw.ToolID, Status: raw.Status}
+		if raw.Prompt != nil {
+			ev.Prompt = composerInput(*raw.Prompt)
+		}
 		for _, o := range raw.Options {
 			ev.Options = append(ev.Options, ui.Option{ID: o.ID, Name: o.Name, Kind: o.Kind})
 		}
 		a.emit(ev)
 	}
+}
+
+// Reports stay with the engine until its next model step. An idle chat needs
+// a turn of its own; a busy one rechecks after its current turn or command.
+func (a *app) wakeForReports(id string, notified bool) {
+	if a.ctx.Err() != nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	p := a.chats[id]
+	if a.ctx.Err() != nil || p == nil {
+		return
+	}
+	p.reportReady = p.reportReady || notified
+	if !p.reportReady || p.client == nil || p.loading || p.working || p.publishing {
+		return
+	}
+	p.reportReady = false
+	if !p.client.HasPendingReports() {
+		return
+	}
+	w, c, err := a.info(id)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	queue := &engine.SteeringQueue{}
+	client := p.client
+	p.working, p.cancel, p.steering = true, cancel, queue
+	a.wg.Add(1)
+	go func() {
+		a.emit(ui.Event{ChatID: id, Kind: "background-started"})
+		a.runPrompts(w, c, p, client, ctx, cancel, queue, engine.ReportPrompt())
+	}()
 }
 
 func (a *app) activate(id string) error {
@@ -213,6 +258,9 @@ func (a *app) activate(id string) error {
 				a.emit(ui.Event{ChatID: id, Kind: "notice", Text: "The previous turn ended before it was saved. This tab is ready for a new message."})
 			}
 		}
+		if client != nil && err == nil {
+			a.restoreInputs(id, client)
+		}
 		a.mu.Lock()
 		p.client, p.loading = client, false
 		if client == nil {
@@ -226,6 +274,7 @@ func (a *app) activate(id string) error {
 			a.emit(ui.Event{ChatID: id, Kind: "viewing"})
 		default:
 			a.emit(ui.Event{ChatID: id, Kind: "ready"})
+			a.wakeForReports(id, true)
 		}
 	}()
 	return nil
@@ -258,13 +307,45 @@ func (a *app) send(id, text string, pics []images.Image) error {
 		a.mu.Unlock()
 		return errors.New("this chat is busy; your draft is still here")
 	}
+	// Acquire the session writer before acknowledging any input, even on a
+	// brand new tab. Deliver open/replay events from the background as usual.
+	client := p.client
+	var startup []engine.Event
+	if client == nil {
+		emit := a.chatEmitter(id)
+		opening := true
+		client, err = a.openWithEmitter(w, &c, func(ev engine.Event) {
+			if opening {
+				startup = append(startup, ev)
+				return
+			}
+			emit(ev)
+		})
+		opening = false
+		if err != nil {
+			delete(a.chats, id)
+			a.mu.Unlock()
+			return err
+		}
+		p.client = client
+	}
+	prompt, err := client.AcceptInput(text, engineImages(pics))
+	if err != nil {
+		a.mu.Unlock()
+		return err
+	}
 	turnCtx, cancel := context.WithCancel(a.ctx)
 	queue := &engine.SteeringQueue{}
 	p.working, p.cancel, p.steering = true, cancel, queue
-	client := p.client
 	a.wg.Add(1)
 	a.mu.Unlock()
-	go a.runPrompts(w, c, p, client, turnCtx, cancel, queue, engine.Followup{Text: text, Images: engineImages(pics)})
+	go func() {
+		emit := a.chatEmitter(id)
+		for _, ev := range startup {
+			emit(ev)
+		}
+		a.runPrompts(w, c, p, client, turnCtx, cancel, queue, prompt)
+	}()
 	return nil
 }
 
@@ -283,12 +364,12 @@ func (a *app) runPrompts(w catalog.Workspace, c catalog.Chat, p *chatProcess, cl
 			turnErr = turnCtx.Err()
 		}
 		if turnErr == nil {
-			turnErr = client.PromptWithSteering(turnCtx, prompt.Text, prompt.Images, queue)
+			turnErr = client.RunInput(turnCtx, prompt, queue)
 		}
 		pending := queue.CloseAndDrain()
 		stopped := turnCtx.Err() != nil
 		cancel()
-		if turnErr == nil && c.Title == "New chat" {
+		if !prompt.IsReport() && turnErr == nil && c.Title == "New chat" {
 			title := chatTitle(prompt.Text, len(prompt.Images))
 			if manual, ok := client.ManualTitle(); ok {
 				title = manual
@@ -318,6 +399,11 @@ func (a *app) runPrompts(w catalog.Workspace, c catalog.Chat, p *chatProcess, cl
 		if turnErr != nil {
 			if stopped {
 				status = "cancelled"
+				if a.ctx.Err() == nil {
+					if err := engine.ForgetInput(c.Session, prompt.ID); err != nil {
+						a.emit(ui.Event{ChatID: id, Kind: "notice", Text: err.Error()})
+					}
+				}
 				a.emit(ui.Event{ChatID: id, Kind: "notice", Text: "Turn cancelled."})
 			} else {
 				status = "failed"
@@ -340,14 +426,21 @@ func (a *app) runPrompts(w catalog.Workspace, c catalog.Chat, p *chatProcess, cl
 			continue
 		}
 		p.client, p.working, p.cancel, p.steering = client, false, nil, nil
+		p.publishing = true
 		if client == nil {
 			delete(a.chats, id)
 		}
 		a.mu.Unlock()
 		for _, update := range pending {
-			a.emit(ui.Event{ChatID: id, Kind: "steer-returned", Text: update.Text})
+			a.emit(ui.Event{ChatID: id, Kind: "steer-returned", Text: update.Text, SessionID: c.Session, Prompt: composerInput(update)})
 		}
-		a.emit(ui.Event{ChatID: id, Kind: "done", Status: status})
+		a.emit(ui.Event{ChatID: id, Kind: "done", Status: status, SessionID: c.Session, RequestID: prompt.ID})
+		a.mu.Lock()
+		p.publishing = false
+		a.mu.Unlock()
+		if turnErr == nil || stopped {
+			a.wakeForReports(id, false)
+		}
 		if errors.Is(turnErr, engine.ErrSessionInUse) && c.Session != "" {
 			a.emit(ui.Event{ChatID: id, Kind: "reset"})
 			if e := engine.ViewSnapshot(c.Session, w.Path, c.Provider, a.chatEmitter(id)); e == nil {
@@ -380,7 +473,7 @@ func (a *app) reopenCancelled(w catalog.Workspace, chat *catalog.Chat) *engine.C
 func engineImages(pics []images.Image) []engine.Image {
 	attachments := make([]engine.Image, 0, len(pics))
 	for _, pic := range pics {
-		attachments = append(attachments, engine.Image{Data: pic.Data, MIME: pic.MIME})
+		attachments = append(attachments, engine.Image{Data: pic.Data, MIME: pic.MIME, Name: pic.Name})
 	}
 	return attachments
 }
@@ -395,8 +488,11 @@ func (a *app) steer(id, text string, pics []images.Image) error {
 	if p == nil || p.steering == nil {
 		return errors.New("no active turn to update; your draft is still here")
 	}
-	f := engine.Followup{Text: text, Images: engineImages(pics)}
-	if err := p.steering.Enqueue(f.Text, f.Images); !errors.Is(err, engine.ErrSteeringClosed) {
+	f, err := p.client.AcceptInput(text, engineImages(pics))
+	if err != nil {
+		return err
+	}
+	if err := p.steering.EnqueueInput(f); !errors.Is(err, engine.ErrSteeringClosed) {
 		return err
 	}
 	p.late = append(p.late, f)

@@ -47,7 +47,7 @@ func TestUpstreamModStdioFixture(t *testing.T) {
 		t.Fatal(tools, err)
 	}
 	result, err := Call(ctx, w, "mcp__probe__echo", json.RawMessage(`{}`))
-	if err != nil || !strings.Contains(result, "ECHO reviewed pinned-v1") {
+	if err != nil || !strings.Contains(result.Text, "ECHO reviewed pinned-v1") {
 		t.Fatal(result, err)
 	}
 	other := WithSession(context.Background(), "second-chat")
@@ -65,7 +65,7 @@ func TestUpstreamModStdioFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err = Call(ctx, w, "mcp__probe__echo", json.RawMessage(`{}`))
-	if err != nil || !strings.Contains(result, "pinned-v2") {
+	if err != nil || !strings.Contains(result.Text, "pinned-v2") {
 		t.Fatal(result, err)
 	}
 	run("disable", "alpha")

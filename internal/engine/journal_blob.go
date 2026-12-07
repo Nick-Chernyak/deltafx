@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"deltafx/internal/conversation"
+	"deltafx/internal/images"
 )
 
 type blobRef struct {
@@ -20,7 +21,10 @@ type blobRef struct {
 // an image returned by a tool and later pasted by the user, share one file.
 type imageBlob struct {
 	blobRef
-	MIME string `json:"mime"`
+	MIME   string `json:"mime"`
+	Name   string `json:"name,omitempty"`
+	Width  int    `json:"width,omitempty"`
+	Height int    `json:"height,omitempty"`
 }
 
 type storedMessage struct {
@@ -41,7 +45,8 @@ func storeMessage(dir string, m conversation.Message) (storedMessage, error) {
 		if err != nil {
 			return storedMessage{}, err
 		}
-		record.ImageBlobs = append(record.ImageBlobs, imageBlob{MIME: img.MIME, blobRef: blobRef{SHA256: hash, Bytes: len(data)}})
+		w, h, _ := images.Dimensions(data)
+		record.ImageBlobs = append(record.ImageBlobs, imageBlob{MIME: img.MIME, Name: img.Name, Width: w, Height: h, blobRef: blobRef{SHA256: hash, Bytes: len(data)}})
 	}
 	if m.SavedOutput != "" {
 		hash, err := writeBlob(dir, []byte(m.SavedOutput))
@@ -64,7 +69,7 @@ func loadMessage(dir string, record storedMessage) (conversation.Message, error)
 		if err != nil {
 			return m, err
 		}
-		m.Images = append(m.Images, conversation.Image{MIME: ref.MIME, Data: base64.StdEncoding.EncodeToString(data)})
+		m.Images = append(m.Images, conversation.Image{MIME: ref.MIME, Name: ref.Name, Data: base64.StdEncoding.EncodeToString(data)})
 	}
 	if ref := record.OutputBlob; ref != nil {
 		data, err := readBlob(dir, ref.SHA256, ref.Bytes)
@@ -110,7 +115,7 @@ func blobDirectory(dir string, create bool) (*os.Root, error) {
 }
 
 func readBlob(dir, hash string, size int) ([]byte, error) {
-	if !validBlobHash(hash) || size < 0 || size > maxUndoFile {
+	if !validBlobHash(hash) || size < 0 || size > images.MaxSourceBytes {
 		return nil, errors.New("invalid session blob reference")
 	}
 	root, err := blobDirectory(dir, false)
@@ -145,8 +150,8 @@ func verifiedBlob(root *os.Root, hash string, size int) ([]byte, error) {
 }
 
 func writeBlob(dir string, data []byte) (string, error) {
-	if len(data) > maxUndoFile {
-		return "", errors.New("session blob exceeds 16 MiB")
+	if len(data) > images.MaxSourceBytes {
+		return "", errors.New("session blob exceeds 20 MiB")
 	}
 	hash := contentDigest(data)
 	root, err := blobDirectory(dir, true)

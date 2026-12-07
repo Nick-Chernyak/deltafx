@@ -51,10 +51,11 @@ func TestFinalTextReconcilesStream(t *testing.T) {
 		{"reading\n\ndone", "reading", "\n\ndone", ""},
 		{"reading\n\ndone", "readingdone", "reading\n\ndone", "replace"},
 		{"done", "done", "", ""},
+		{"", "intermediate preview", "", "replace"},
 	} {
 		var got Event
 		client := &Client{emit: func(e Event) { got = e }}
-		client.finishText("msg", tt.final, tt.stream, false)
+		client.finishText("msg", tt.final, tt.stream)
 		if got.Text != tt.want || got.Status != tt.status || (tt.want != "" && got.MessageID != "msg") {
 			t.Fatalf("reconciling %q with %q: %#v", tt.final, tt.stream, got)
 		}
@@ -151,7 +152,7 @@ func TestTurnReviewsEachMutationAndStreamsAnswer(t *testing.T) {
 			return conversation.Reply{}, nil
 		}
 	}
-	if err := client.Prompt(context.Background(), "perform changes", []Image{{Data: "YQ==", MIME: "image/png"}, {Data: "Yg==", MIME: "image/png"}}); err != nil {
+	if err := client.Prompt(context.Background(), "perform changes", visionFixtures(t)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "denied.txt")); !errors.Is(err, os.ErrNotExist) {

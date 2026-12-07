@@ -15,7 +15,6 @@ import (
 	"unicode/utf8"
 
 	"deltafx/internal/conversation"
-	"deltafx/internal/mcp"
 	"deltafx/internal/skills"
 	"deltafx/internal/winproc"
 )
@@ -91,9 +90,6 @@ func actionLabel(call conversation.Call) string {
 func execute(ctx context.Context, workspace string, call conversation.Call, registered map[string]bool) (string, error) {
 	if !registered[call.Name] {
 		return "", errors.New("unknown tool")
-	}
-	if strings.HasPrefix(call.Name, "mcp_") {
-		return mcp.Call(ctx, workspace, call.Name, call.Arguments)
 	}
 	var a toolArgs
 	if err := json.Unmarshal(call.Arguments, &a); err != nil {

@@ -57,6 +57,10 @@ func (c *Client) recordUsage(purpose, outcome string, req conversation.Request, 
 
 // Auxiliary calls have their own journal events and share the chat's totals.
 func (c *Client) auxiliaryCompletion(ctx context.Context, purpose string, req conversation.Request) (conversation.Reply, error) {
+	req, err := c.projectRequestImages(ctx, req)
+	if err != nil {
+		return conversation.Reply{}, err
+	}
 	reply, err := c.complete(ctx, req, nil)
 	if e := c.recordUsage(purpose, modelOutcome(err), req, reply); e != nil {
 		return conversation.Reply{}, e

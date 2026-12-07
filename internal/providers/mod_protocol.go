@@ -40,6 +40,10 @@ func protocolBody(protocol string, req conversation.Request) (object, string, er
 	anth := protocol == "anthropic-messages"
 	path := "/chat/completions"
 	body := object{"model": req.Model, "stream": false}
+	if protocol == "openai-chat-completions" {
+		body["stream"] = true
+		body["stream_options"] = object{"include_usage": true}
+	}
 	var msgs []object
 	if anth {
 		path = "/messages"

@@ -70,7 +70,7 @@ func (c *Client) executeCall(ctx context.Context, call conversation.Call, known 
 	case "web_search":
 		return c.webSearch(ctx, call.Arguments)
 	case "web_fetch":
-		return fetchURL(ctx, call.Arguments)
+		return c.fetch(ctx, call.Arguments)
 	case "ask_user_question":
 		return c.askQuestions(ctx, call)
 	case "subagent":

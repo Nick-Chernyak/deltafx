@@ -77,7 +77,7 @@ func legacyMessage(root *os.Root, role string, data json.RawMessage, listed []st
 		var err error
 		switch {
 		case pic.Blob != "":
-			raw, err = legacyBlob(root, pic.Blob, listed, 4<<20)
+			raw, err = legacyBlob(root, pic.Blob, listed, images.MaxSourceBytes)
 		case pic.Inline != "":
 			raw, err = base64.StdEncoding.DecodeString(pic.Inline)
 		default:

@@ -240,6 +240,8 @@ func (m *Model) panel() []string {
 		return m.mcpPanel()
 	}
 	switch d.kind {
+	case "fork-reading":
+		return []string{low.Render(" Reading previous user requests…")}
 	case "rename":
 		return m.renamePanel()
 	case "tool-log":
@@ -271,6 +273,7 @@ func (m *Model) panel() []string {
 			" Ctrl+L           Sign in to a provider",
 			"",
 			" Enter            Send, or steer the current turn",
+			uiLabel(" ↑ / ↓            Recall queued input or browse sent messages"),
 			" Ctrl+Enter / Ctrl+J   Add a line to the message",
 			" Mouse drag       Release to copy selected chat text",
 			" F8               Choose text to copy from chat",

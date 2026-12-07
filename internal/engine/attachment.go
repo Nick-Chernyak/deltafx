@@ -35,7 +35,7 @@ func imageFile(workspace string, args json.RawMessage) (*Image, error) {
 		return nil, err
 	}
 	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 4<<20))
+	b, err := io.ReadAll(io.LimitReader(f, images.MaxSourceBytes+1))
 	if err != nil {
 		return nil, err
 	}
@@ -43,10 +43,11 @@ func imageFile(workspace string, args json.RawMessage) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Image{Data: image.Data, MIME: image.MIME}, nil
+	return &Image{Data: image.Data, MIME: image.MIME, Name: image.Name}, nil
 }
 
 type toolOutput struct {
+	saveFull bool
 	deferred bool
 	review   *conversation.ToolReview
 	stop     string

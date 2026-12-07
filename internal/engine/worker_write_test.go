@@ -150,7 +150,22 @@ func TestWorkerProfileIsCapturedAndEnforcedAfterResume(t *testing.T) {
 	}
 	c := openTestChat(t, ws, "", nil)
 	c.complete = func(_ context.Context, r conversation.Request, _ func(string)) (conversation.Reply, error) {
-		if !strings.Contains(r.System, marker) || !strings.Contains(r.System, "one assignment") || r.Effort != "low" {
+		if !strings.Contains(r.System, "reader (from this repository): read-only profile") || strings.Contains(r.System, marker) {
+			t.Fatal("the first parent request should show the profile description only", r.System)
+		}
+		for _, tool := range r.Tools {
+			if tool.Name == "subagent" && strings.Contains(tool.Description, "idle worker") && strings.Contains(tool.Description, "short status") {
+				return conversation.Reply{Text: "ready"}, nil
+			}
+		}
+		t.Fatal("missing delegation tool and lifecycle guidance")
+		return conversation.Reply{}, nil
+	}
+	if err := c.Prompt(t.Context(), "What profiles are available?", nil); err != nil {
+		t.Fatal(err)
+	}
+	c.complete = func(_ context.Context, r conversation.Request, _ func(string)) (conversation.Reply, error) {
+		if !strings.Contains(r.System, marker) || !strings.Contains(r.System, "one assignment") || r.Effort != "low" || strings.Contains(r.System, "Agent profiles for new subagents") {
 			return conversation.Reply{}, errors.New("profile prompt/settings missing")
 		}
 		for _, tool := range r.Tools {
@@ -170,6 +185,15 @@ func TestWorkerProfileIsCapturedAndEnforcedAfterResume(t *testing.T) {
 	}
 	if report, err := c.WorkerSummary("one"); err != nil || !strings.Contains(report, "applied profile") {
 		t.Fatal(report, err)
+	}
+	c.complete = func(_ context.Context, r conversation.Request, _ func(string)) (conversation.Reply, error) {
+		if !strings.Contains(r.System, "one: idle, last work done. For: one assignment") {
+			t.Fatal("missing existing worker", r.System)
+		}
+		return conversation.Reply{Text: "ready"}, nil
+	}
+	if err := c.Prompt(t.Context(), "Continue", nil); err != nil {
+		t.Fatal(err)
 	}
 	if err = os.Remove(filepath.Join(dir, "profile.json")); err != nil {
 		t.Fatal(err)

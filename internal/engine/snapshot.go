@@ -87,7 +87,7 @@ func (j *journal) replay(emit func(Event)) {
 			if len(m.Images) > 0 {
 				text += fmt.Sprintf("  [%d image(s)]", len(m.Images))
 			}
-			emit(Event{Kind: "user", Text: text, MessageID: msgID})
+			emit(Event{Kind: "user", Text: text, MessageID: msgID, Prompt: &Followup{ID: m.InputID, Text: m.Text, Images: m.Images}})
 		case "assistant":
 			if m.Text != "" {
 				emit(Event{Kind: "text", Text: m.Text, MessageID: msgID})

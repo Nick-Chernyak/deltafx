@@ -136,7 +136,7 @@ func TestLazyCatalogPaginationAndRefresh(t *testing.T) {
 		lastTool = tools[360]
 	}
 	last := "mcp__catalog__tool_359"
-	if got, err := CallOnServer(ctx, work, "catalog", lastTool, json.RawMessage(`{}`)); err != nil || got != "tool_359" {
+	if got, err := CallOnServer(ctx, work, "catalog", lastTool, json.RawMessage(`{}`)); err != nil || got.Text != "tool_359" {
 		t.Fatal(got, err)
 	}
 	if n := count("list "); n != 40 {
@@ -184,7 +184,7 @@ func TestLazyCatalogPaginationAndRefresh(t *testing.T) {
 	decl := decls[1]
 	startup := uint32(1)
 	decl.mod.Startup = &startup
-	if tools, err := listOnce(ctx, s, decl); len(tools) != 1 || err != nil {
+	if catalog, err := listOnce(ctx, s, decl); err != nil || len(catalog.Tools) != 1 {
 		t.Fatal("startup timeout applied to catalog pages", err)
 	}
 	change("cycle")

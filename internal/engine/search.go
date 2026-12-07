@@ -98,7 +98,7 @@ func (g fileGlob) matches(name string) bool {
 }
 
 type searchResult struct {
-	out                                        strings.Builder
+	out                                        bytes.Buffer
 	seen, shown, files, skipped, offset, limit int
 	count, grep                                bool
 }
@@ -159,7 +159,9 @@ func searchFiles(ctx context.Context, root *os.Root, name string, a toolArgs) (s
 			return "", errors.New("grep_files requires a nonempty pattern")
 		}
 		if a.CaseInsensitive {
-			needle = strings.ToLower(needle)
+			folded := []byte(needle)
+			lowerASCII(folded)
+			needle = string(folded)
 		}
 	} else if name == "glob_files" && filter == "" {
 		return "", errors.New("glob_files requires a pattern")
@@ -186,7 +188,8 @@ func searchFiles(ctx context.Context, root *os.Root, name string, a toolArgs) (s
 	if a.HeadLimit != nil {
 		results.limit = min(*a.HeadLimit, 100)
 	}
-	err = fs.WalkDir(root.FS(), base, func(p string, d fs.DirEntry, err error) error {
+	var reader *bufio.Reader
+	err = walkSearchPaths(ctx, root, base, func(p string, d fs.DirEntry, err error) error {
 		if stop := ctx.Err(); stop != nil {
 			return stop
 		}
@@ -195,15 +198,6 @@ func searchFiles(ctx context.Context, root *os.Root, name string, a toolArgs) (s
 				return err
 			}
 			results.skipped++
-			return nil
-		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "node_modules", ".zig-cache":
-				if p != base {
-					return fs.SkipDir
-				}
-			}
 			return nil
 		}
 		if !d.Type().IsRegular() {
@@ -223,57 +217,27 @@ func searchFiles(ctx context.Context, root *os.Root, name string, a toolArgs) (s
 			}
 			return err
 		}
-		info, err := d.Info()
-		if err != nil || info.Size() > 1<<20 {
-			results.skipped++
-			return nil
-		}
 		f, err := root.Open(p)
 		if err != nil {
 			results.skipped++
 			return nil
 		}
-		data, err := io.ReadAll(io.LimitReader(f, (1<<20)+1))
-		f.Close()
-		if err != nil || len(data) > 1<<20 {
-			results.skipped++
-			return nil
+		defer f.Close()
+		if reader == nil {
+			reader = bufio.NewReaderSize(f, 64<<10)
+		} else {
+			reader.Reset(f)
 		}
-		if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-			return nil
-		}
-		lines := strings.Split(string(data), "\n")
-		seenInFile := false
-		lastWritten := -1
-		for index, line := range lines {
-			text := line
-			if a.CaseInsensitive {
-				text = strings.ToLower(text)
+		seen, shown, files, size := results.seen, results.shown, results.files, results.out.Len()
+		text, err := streamGrep(ctx, reader, p, a, needle, &results)
+		if err != nil || !text {
+			results.seen, results.shown, results.files = seen, shown, files
+			results.out.Truncate(size)
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			if !strings.Contains(text, needle) {
-				continue
-			}
-			if !seenInFile {
-				seenInFile = true
-				results.files++
-			}
-			show, err := results.next()
 			if err != nil {
-				return err
-			}
-			if a.Mode == "files_with_matches" {
-				if show {
-					fmt.Fprintln(&results.out, p)
-				}
-				break
-			}
-			if !show {
-				continue
-			}
-			radius := min(a.ContextLines, 5)
-			for j := max(lastWritten+1, index-radius); j <= min(len(lines)-1, index+radius); j++ {
-				fmt.Fprintf(&results.out, "%s:%d: %s\n", p, j+1, clampText(strings.TrimSuffix(lines[j], "\r"), 220))
-				lastWritten = j
+				results.skipped++
 			}
 		}
 		return nil
@@ -295,7 +259,7 @@ func searchFiles(ctx context.Context, root *os.Root, name string, a toolArgs) (s
 		output = "(no matches)"
 	}
 	if results.skipped > 0 {
-		output += fmt.Sprintf("\n[%d oversized or inaccessible paths omitted]", results.skipped)
+		output += fmt.Sprintf("\n[%d inaccessible paths omitted]", results.skipped)
 	}
 	return output, nil
 }

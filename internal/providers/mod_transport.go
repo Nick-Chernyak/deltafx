@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"deltafx/internal/conversation"
@@ -111,6 +112,19 @@ func (r modRoute) headers(ctx context.Context) (http.Header, error) {
 }
 
 func (r modRoute) jsonRequest(ctx context.Context, path string, body object, dest any) error {
+	return r.request(ctx, path, body, "application/json", func(_ http.Header, reader io.Reader) error {
+		b, err := io.ReadAll(reader)
+		if err != nil {
+			return err
+		}
+		if json.Unmarshal(b, dest) != nil {
+			return errors.New("configured provider returned invalid JSON")
+		}
+		return nil
+	})
+}
+
+func (r modRoute) request(ctx context.Context, path string, body object, accept string, receive func(http.Header, io.Reader) error) error {
 	var data io.Reader
 	method := "GET"
 	if body != nil {
@@ -129,7 +143,7 @@ func (r modRoute) jsonRequest(ctx context.Context, path string, body object, des
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Accept", accept)
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
@@ -142,46 +156,53 @@ func (r modRoute) jsonRequest(ctx context.Context, path string, body object, des
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if body != nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge) {
-			var failure struct {
+		failure := &providerHTTPError{code: resp.StatusCode, retryAfter: resp.Header.Get("Retry-After")}
+		if body != nil && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge || resp.StatusCode == http.StatusTooManyRequests) {
+			var data struct {
 				Error struct{ Code, Type, Message string }
 			}
-			if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&failure) == nil {
-				if err := codexContextError(failure.Error.Code); err != nil {
+			if json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&data) == nil {
+				if err := codexContextError(data.Error.Code); err != nil {
 					return err
 				}
-				if r.Protocol == "anthropic-messages" && failure.Error.Type == "invalid_request_error" && strings.HasPrefix(strings.ToLower(failure.Error.Message), "prompt is too long:") {
+				if r.Protocol == "anthropic-messages" && data.Error.Type == "invalid_request_error" && strings.HasPrefix(strings.ToLower(data.Error.Message), "prompt is too long:") {
 					return &conversation.ContextLimitError{Message: "configured provider rejected the input length"}
 				}
+				failure.quota = exhaustedQuota(data.Error.Code) || exhaustedQuota(data.Error.Type)
 			}
 		}
-		return fmt.Errorf("configured provider returned HTTP %d", resp.StatusCode)
+		return failure
 	}
 	// Bound idle time during the body as well as total response size.
-	timer := time.AfterFunc(msOr(r.Timeouts.Stall, 60*time.Second), func() { resp.Body.Close() })
+	var stalled atomic.Bool
+	timer := time.AfterFunc(msOr(r.Timeouts.Stall, 60*time.Second), func() { stalled.Store(true); resp.Body.Close() })
 	defer timer.Stop()
-	var b bytes.Buffer
-	buf := make([]byte, 32<<10)
-	for {
-		n, readErr := resp.Body.Read(buf)
-		if n > 0 {
-			timer.Reset(msOr(r.Timeouts.Stall, 60*time.Second))
-			if b.Len()+n > 16<<20 {
-				return errors.New("provider response exceeds 16 MiB")
-			}
-			b.Write(buf[:n])
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return readErr
-		}
+	err = receive(resp.Header, &providerReader{body: resp.Body, idle: msOr(r.Timeouts.Stall, 60*time.Second), timer: timer})
+	if err != nil && stalled.Load() {
+		return errProviderStall
 	}
-	if err = json.Unmarshal(b.Bytes(), dest); err != nil {
-		return errors.New("configured provider returned invalid JSON")
+	return err
+}
+
+var errProviderStall = errors.New("configured provider response stalled")
+
+type providerReader struct {
+	body  io.Reader
+	total int
+	idle  time.Duration
+	timer *time.Timer
+}
+
+func (r *providerReader) Read(p []byte) (int, error) {
+	n, err := r.body.Read(p)
+	r.total += n
+	if r.total > maxEventSize {
+		return 0, errors.New("provider response exceeds 16 MiB")
 	}
-	return nil
+	if n > 0 {
+		r.timer.Reset(r.idle)
+	}
+	return n, err
 }
 
 func configuredComplete(ctx context.Context, req conversation.Request, chunk func(string)) (conversation.Reply, error) {
@@ -258,19 +279,24 @@ func (r modRoute) complete(ctx context.Context, req conversation.Request, chunk 
 			body[k] = v
 		}
 	}
-	var raw json.RawMessage
-	if err := r.jsonRequest(ctx, path, body, &raw); err != nil {
-		return conversation.Reply{}, err
+	var reply conversation.Reply
+	if r.Protocol == "openai-chat-completions" {
+		reply, err = r.chatCompletion(ctx, path, body, chunk)
+	} else {
+		var raw json.RawMessage
+		if err := r.jsonRequest(ctx, path, body, &raw); err != nil {
+			return conversation.Reply{}, err
+		}
+		reply, err = protocolReply(r.Protocol, raw)
+		if err == nil && chunk != nil && reply.Text != "" {
+			chunk(reply.Text)
+		}
 	}
-	reply, err := protocolReply(r.Protocol, raw)
 	reply.ContextWindow = m.ContextWindow
 	if reply.Model == "" {
 		reply.Model = model
 	}
 	reply.Effort = req.Effort
-	if err == nil && chunk != nil && reply.Text != "" {
-		chunk(reply.Text)
-	}
 	return reply, err
 }
 

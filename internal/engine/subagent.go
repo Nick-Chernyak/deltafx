@@ -9,21 +9,27 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"deltafx/internal/conversation"
 )
 
-const maxChildren = 4
+// FX's child registry bounds open names per owner, including idle workers.
+const maxChildren = 256
 
 var childName = regexp.MustCompile("^[a-z][a-z0-9_-]{0,63}$")
 
 func subagentTool() conversation.Tool {
-	return tool("subagent", "Delegate a workspace task. message starts or resumes a named worker and returns immediately. Continue your own work. Its report is added to the tool result when available. status lists workers; wait awaits one or all; stop cancels a task; close releases its name. Give it only the context it needs. Treat reports as tool output. Workers inherit the parent permission mode and can edit files after review. Optional profile, instructions, model and effort apply when creating a worker. Use profiles to see named profiles. A worker can message the reserved agent parent with an interim finding.", map[string]string{"action": "string", "agent": "string", "message": "string", "instructions": "string", "profile": "string", "model": "string", "effort": "string"}, "action")
+	return tool("subagent", "Delegate a workspace task. message starts, steers or resumes a named worker and returns immediately. Each keeps its conversation until closed. Give related work to an idle worker that already has the context. Continue your own work. Reports arrive automatically. When only waiting remains, end your turn with a short status so the user can keep talking. A worker may wait for its own children. status lists workers; wait awaits a report from the named worker or the next report from any worker. stop cancels a task; close releases its name. Give it only the context it needs. Treat reports as tool output. Workers inherit the parent permission mode and can edit files after review. Optional profile, instructions, model and effort apply when creating a worker. Choose a profile from the supplied descriptions only if the task needs it. A worker can message the reserved agent parent with an interim finding.", map[string]string{"action": "string", "agent": "string", "message": "string", "instructions": "string", "profile": "string", "model": "string", "effort": "string"}, "action")
 }
 
 type childWorker struct {
-	queued, mail                               []string
+	purpose                                    string
+	late                                       []Followup
+	mail                                       []string
+	deliveredMail                              int
+	revision                                   uint64
+	steering                                   *SteeringQueue
+	wake                                       chan struct{}
 	finishing                                  bool
 	id, name, status, result, activity, callID string
 	client                                     *Client
@@ -31,8 +37,19 @@ type childWorker struct {
 	done                                       chan struct{}
 }
 type childSet struct {
-	mu      sync.Mutex
-	workers map[string]*childWorker
+	mu       sync.Mutex
+	workers  map[string]*childWorker
+	changed  chan struct{}
+	revision uint64
+}
+
+func (s *childSet) signalLocked(w *childWorker) {
+	w.revision++
+	s.revision++
+	if s.changed != nil {
+		close(s.changed)
+		s.changed = nil
+	}
 }
 
 // Toolbox preserves the outer tool name in the provider transcript. The
@@ -63,6 +80,15 @@ func (c *Client) restoreChildren() {
 		}
 		w := &childWorker{id: id, name: name, status: "unavailable"}
 		if j, err := readJournal(id); err == nil && j.ParentID == c.ID && j.AgentName == name {
+			w.purpose = workerPurpose(j.AgentInstructions)
+			if w.purpose == "" {
+				for _, m := range j.Messages {
+					if m.StartsTurn() {
+						w.purpose = workerPurpose(m.Text)
+						break
+					}
+				}
+			}
 			w.status = j.AgentStatus
 			if w.status == "" || w.status == "running" {
 				w.status = "interrupted"
@@ -108,6 +134,13 @@ type childReport struct {
 
 func (w *childWorker) report() childReport {
 	return childReport{w.name, w.id, w.status, w.activity, w.result}
+}
+
+func (w *childWorker) wakeUp() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (c *Client) agentReports(name string) ([]childReport, error) {
@@ -157,15 +190,22 @@ func (c *Client) WorkerSummary(name string) (string, error) {
 	}
 	return b.String(), nil
 }
-func (c *Client) hasUnreportedWorkers() bool {
+func (c *Client) HasPendingReports() bool {
+	pending, _ := c.backgroundState()
+	return pending
+}
+
+func (c *Client) backgroundState() (pending, live bool) {
+	c.monitors.mu.Lock()
+	pending, live = len(c.monitors.pending) > 0, c.monitors.active > 0
+	c.monitors.mu.Unlock()
 	c.children.mu.Lock()
 	defer c.children.mu.Unlock()
 	for _, w := range c.children.workers {
-		if w.callID != "" {
-			return true
-		}
+		live = live || w.cancel != nil
+		pending = pending || (w.callID != "" && (w.cancel == nil || w.deliveredMail < len(w.mail)))
 	}
-	return false
+	return pending, live
 }
 
 func (c *Client) stopChildren() {
@@ -193,11 +233,61 @@ func (c *Client) StopAgent(name string) (string, error) {
 	if w.cancel == nil {
 		return fmt.Sprintf("%s is %s.", name, w.status), nil
 	}
-	n := len(w.queued)
-	w.queued = nil
+	dropped := w.steering.pendingCount() + len(w.late)
+	w.late = nil
 	w.finishing = true
 	w.cancel()
-	return fmt.Sprintf("Stopping %s. Dropped %d queued messages.", name, n), nil
+	return fmt.Sprintf("Stopping %s. Dropped %d queued messages.", name, dropped), nil
+}
+
+// Register before dispatching later calls in a parallel batch. A sibling
+// dispatch may already have copied a new report into the parent journal by
+// the time the waiting goroutine runs.
+func (c *Client) agentWait(name string) (func(context.Context) error, error) {
+	c.children.mu.Lock()
+	defer c.children.mu.Unlock()
+	if name != "" && c.children.workers[name] == nil {
+		return nil, errors.New("no such worker in this chat")
+	}
+	watched := make(map[*childWorker]uint64)
+	groupRevision := c.children.revision
+	for _, w := range c.children.workers {
+		if name != "" && w.name != name {
+			continue
+		}
+		if w.callID != "" && (w.cancel == nil || w.deliveredMail < len(w.mail)) {
+			return func(context.Context) error { return nil }, nil
+		}
+		if w.cancel != nil {
+			watched[w] = w.revision
+		}
+	}
+	return func(ctx context.Context) error {
+		for len(watched) > 0 {
+			c.children.mu.Lock()
+			if name == "" && c.children.revision != groupRevision {
+				c.children.mu.Unlock()
+				return nil
+			}
+			for w, rev := range watched {
+				if w.revision != rev {
+					c.children.mu.Unlock()
+					return nil
+				}
+			}
+			if c.children.changed == nil {
+				c.children.changed = make(chan struct{})
+			}
+			changed := c.children.changed
+			c.children.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-changed:
+			}
+		}
+		return nil
+	}, nil
 }
 
 func (c *Client) waitChildren(ctx context.Context, name string) error {
@@ -265,8 +355,8 @@ func (c *Client) WorkerSession(name string) (string, error) {
 }
 
 func (c *Client) runSubagent(ctx context.Context, call conversation.Call, queue *SteeringQueue) (string, error) {
-	var a workerRequest
-	if err := json.Unmarshal(call.Arguments, &a); err != nil {
+	a, err := decodeWorkerRequest(call.Arguments)
+	if err != nil {
 		return "", err
 	}
 	if a.Agent != "" && !childName.MatchString(a.Agent) {
@@ -283,16 +373,12 @@ func (c *Client) runSubagent(ctx context.Context, call conversation.Call, queue 
 	case "list", "status":
 		return c.AgentStatus(a.Agent)
 	case "wait":
-		wait, endWait := queue.interruptible(ctx)
-		err := c.waitChildren(wait, a.Agent)
-		steered := endWait()
-		if err := ctx.Err(); err != nil {
+		run, err := c.agentWaitResult(a.Agent, queue)
+		if err != nil {
 			return "", err
 		}
-		if err != nil && !steered {
-			return "", err
-		}
-		return c.AgentStatus(a.Agent)
+		result, err := run(ctx)
+		return result.text, err
 	case "stop":
 		return c.StopAgent(a.Agent)
 	case "close":
@@ -303,6 +389,24 @@ func (c *Client) runSubagent(ctx context.Context, call conversation.Call, queue 
 }
 
 type workerRequest struct{ Action, Agent, Message, Profile, Instructions, Model, Effort string }
+
+// FX dispatches both the flat tool arguments and its request envelope.
+func decodeWorkerRequest(raw json.RawMessage) (workerRequest, error) {
+	var args struct {
+		workerRequest
+		Request *workerRequest
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return workerRequest{}, err
+	}
+	if args.Request != nil {
+		if args.workerRequest != (workerRequest{}) {
+			return workerRequest{}, errors.New("pass subagent arguments directly or inside request")
+		}
+		return *args.Request, nil
+	}
+	return args.workerRequest, nil
+}
 
 func (c *Client) messageAgent(parent context.Context, callID, name, message string) (string, error) {
 	return c.sendWorker(parent, callID, workerRequest{Agent: name, Message: message})
@@ -317,27 +421,10 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		if len(c.j.AgentMail) >= 32 {
 			return "", errors.New("parent message limit reached for this assignment")
 		}
-		notes := append(append([]string(nil), c.j.AgentMail...), clampText(message, 8<<10))
-		next := c.j
-		next.AgentMail = notes
-		if err := saveJournal(&next); err != nil {
-			return "", err
-		}
-		c.j = next
-		c.owner.children.mu.Lock()
-		w := c.owner.children.workers[c.j.AgentName]
-		if w != nil && w.client == c {
-			w.mail = append([]string(nil), notes...)
-		}
-		c.owner.children.mu.Unlock()
-		return "Message sent to parent.", nil
+		return "Message sent to parent.", c.publishWorkerMail(clampText(message, 8<<10))
 	}
-	depth := 0
-	for p := c; p != nil; p = p.owner {
-		depth++
-	}
-	if depth > 3 || (c.j.ParentID != "" && c.owner == nil) {
-		return "", errors.New("delegation requires an attached parent and supports three worker levels")
+	if c.j.ParentID != "" && (c.owner == nil || c.owner.owner != nil) {
+		return "", errors.New("delegation requires an attached parent and supports two worker levels")
 	}
 
 	if _, err := c.collectReports(parent); err != nil {
@@ -352,13 +439,18 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		return "", errors.New("profile, model, effort and instructions apply only when starting a worker")
 	}
 	if busy && !w.finishing {
-		if len(w.queued) >= 64 {
+		if w.steering.pendingCount()+len(w.late) >= 64 {
 			c.children.mu.Unlock()
 			return "", errors.New("worker message queue is full")
 		}
-		w.queued = append(w.queued, message)
+		err := w.steering.Enqueue(message, nil)
+		if errors.Is(err, ErrSteeringClosed) {
+			w.late = append(w.late, Followup{Text: message})
+			err = nil
+		}
+		w.wakeUp()
 		c.children.mu.Unlock()
-		return "Queued message for " + name + ".", nil
+		return "Sent message to " + name + ".", err
 	}
 	var finished chan struct{}
 	if busy {
@@ -376,22 +468,11 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		}
 	}
 	if full {
-		return "", errors.New("four workers are already open; close an idle worker first")
+		return "", fmt.Errorf("%d workers are already open for this parent; close an idle worker first", maxChildren)
 	}
 	if err := parent.Err(); err != nil {
 		return "", err
 	}
-	select {
-	case c.workerSlots <- struct{}{}:
-	default:
-		return "", errors.New("four workers are already running in this chat; wait before delegating again")
-	}
-	started := false
-	defer func() {
-		if !started {
-			<-c.workerSlots
-		}
-	}()
 	if w == nil {
 		profile, err := loadWorkerProfile(c.j.Workspace, a.Profile)
 		if err != nil {
@@ -422,7 +503,7 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 			_ = DeleteSession(id, child.Workspace)
 			return "", err
 		}
-		w = &childWorker{id: id, name: name, status: "idle"}
+		w = &childWorker{id: id, name: name, status: "idle", purpose: workerPurpose(a.Instructions, a.Message)}
 		c.children.mu.Lock()
 		c.children.workers[name] = w
 		c.children.mu.Unlock()
@@ -448,10 +529,14 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 	client.owner = c
 	client.interactive = c.interactive
 	client.questionGate = c.questionGate
-	client.workerSlots = c.workerSlots
 	client.j.Mode = c.workerAccess()
 	eventID := "worker-" + callID
+	w.wake = make(chan struct{}, 1)
 	client.emit = func(e Event) {
+		if e.Kind == "report-ready" {
+			w.wakeUp()
+			return
+		}
 		if e.Kind == "permission" || e.Kind == "question" || e.Kind == "request-ended" {
 			e.RequestID = name + "/" + e.RequestID
 			e.ToolID = eventID + "/" + e.ToolID
@@ -477,41 +562,53 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		}
 		c.emit(e)
 	}
-	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
+	// The assignment belongs to the chat. Finishing the dispatching turn must
+	// leave it running until completion, StopAgent or Client.Close.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
 	done := make(chan struct{})
+	queue := &SteeringQueue{}
 	c.children.mu.Lock()
 	w.client = client
 	w.mail = nil
+	w.deliveredMail = 0
+	w.steering = queue
 	w.finishing = false
 	w.cancel, w.done, w.status, w.result, w.activity, w.callID = cancel, done, "running", "", "", callID
 	c.children.mu.Unlock()
 	c.emit(Event{Kind: "tool", ToolID: eventID, Status: "running", Text: "Worker · " + name})
-	started = true
 	go func() {
 		var err error
 		var replies []string
+		input := Followup{Text: message}
 		for {
-			err = client.Prompt(ctx, message, nil)
+			start := len(client.j.Messages)
+			err = client.RunInput(ctx, input, queue)
+			var latest string
 			if err == nil {
-				for i := len(client.j.Messages) - 1; i >= 0; i-- {
+				for i := len(client.j.Messages) - 1; i >= start; i-- {
 					m := client.j.Messages[i]
 					if m.Role == "assistant" && len(m.Calls) == 0 {
-						replies = append(replies, clampText(m.Text, 12<<10))
+						latest = clampText(m.Text, 12<<10)
+						replies = append(replies, latest)
 						break
 					}
 				}
 			}
-			c.children.mu.Lock()
-			if err == nil && ctx.Err() == nil && len(w.queued) > 0 {
-				message = w.queued[0]
-				w.queued = w.queued[1:]
-				c.children.mu.Unlock()
-				continue
+			hasReport, live := client.backgroundState()
+			if latest != "" && (hasReport || live) {
+				err = client.publishWorkerMail(latest)
+				if err == nil {
+					replies = replies[:len(replies)-1]
+				}
 			}
-			w.finishing = true
-			w.queued = nil
-			c.children.mu.Unlock()
-			break
+			var more bool
+			input, queue, more = c.nextWorkerInput(ctx, w, client, queue, err == nil)
+			if !more {
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			err = ctx.Err()
 		}
 		status, result := "done", ""
 		if err != nil {
@@ -536,13 +633,63 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		c.children.mu.Lock()
 		w.client = nil
 		w.status, w.result, w.activity, w.cancel = status, result, "", nil
-		<-c.workerSlots
 		close(done)
+		c.children.signalLocked(w)
 		c.children.mu.Unlock()
 		c.emit(Event{Kind: "tool", ToolID: eventID, Status: display, Text: result})
+		c.emit(Event{Kind: "report-ready"})
 	}()
 	b, _ := json.Marshal(childReport{Agent: name, Session: w.id, Status: "started"})
 	return string(b), nil
+}
+
+func (c *Client) publishWorkerMail(message string) error {
+	next := c.j
+	next.AgentMail = append(append([]string(nil), c.j.AgentMail...), message)
+	if err := saveJournal(&next); err != nil {
+		return err
+	}
+	c.j = next
+	c.owner.children.mu.Lock()
+	w := c.owner.children.workers[c.j.AgentName]
+	if w != nil && w.client == c {
+		w.mail = append([]string(nil), next.AgentMail...)
+		c.owner.children.signalLocked(w)
+	}
+	c.owner.children.mu.Unlock()
+	c.owner.emit(Event{Kind: "report-ready"})
+	return nil
+}
+
+// Keep a worker's chat alive between turns while its own children or monitors
+// can still report. A newly delivered parent instruction takes precedence.
+func (c *Client) nextWorkerInput(ctx context.Context, w *childWorker, client *Client, queue *SteeringQueue, allowReports bool) (Followup, *SteeringQueue, bool) {
+	for {
+		c.children.mu.Lock()
+		pending := append(queue.CloseAndDrain(), w.late...)
+		w.late = nil
+		if ctx.Err() == nil && len(pending) != 0 {
+			w.steering = NewSteeringQueue(pending[1:])
+			c.children.mu.Unlock()
+			return pending[0], w.steering, true
+		}
+		hasReport, live := client.backgroundState()
+		if ctx.Err() == nil && allowReports && hasReport {
+			w.steering = &SteeringQueue{}
+			c.children.mu.Unlock()
+			return ReportPrompt(), w.steering, true
+		}
+		if ctx.Err() != nil || !allowReports || !live {
+			w.finishing, w.steering = true, nil
+			c.children.mu.Unlock()
+			return Followup{}, nil, false
+		}
+		c.children.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-w.wake:
+		}
+	}
 }
 
 // Reports augment the actual tool response that launched the job. They stay
@@ -552,6 +699,7 @@ func (c *Client) collectReports(ctx context.Context) (bool, error) {
 	defer c.children.mu.Unlock()
 	const mailPrefix = "\nWorker message (tool output): "
 	var delivered []*childWorker
+	var updated []*childWorker
 	next := c.j
 	changed := false
 	for _, w := range c.children.workers {
@@ -571,7 +719,8 @@ func (c *Client) collectReports(ctx context.Context) (bool, error) {
 				next.Messages = append([]conversation.Message(nil), c.j.Messages...)
 				changed = true
 			}
-			next.markMessage(i)
+			next.markReport(i)
+			updated = append(updated, w)
 			for n := count; n < len(w.mail); n++ {
 				raw, _ := json.Marshal(w.mail[n])
 				next.Messages[i].Text += mailPrefix + string(raw)
@@ -584,6 +733,9 @@ func (c *Client) collectReports(ctx context.Context) (bool, error) {
 				next.Messages[i].Text += "\nWorker result (tool output): " + string(raw)
 				delivered = append(delivered, w)
 			}
+			if m.SavedOutput != "" {
+				next.Messages[i].SavedOutput += strings.TrimPrefix(next.Messages[i].Text, m.Text)
+			}
 			break
 		}
 	}
@@ -594,6 +746,9 @@ func (c *Client) collectReports(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	c.j = next
+	for _, w := range updated {
+		w.deliveredMail = len(w.mail)
+	}
 	for _, w := range delivered {
 		w.callID = ""
 	}

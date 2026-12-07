@@ -102,6 +102,12 @@ func manage(ctx context.Context, args []string, workspace string, w io.Writer) e
 		}
 		view := make([]Server, 0, len(entries))
 		for _, e := range entries {
+			if e.Status == "configured" {
+				endpoint := modConnection(ctx, s, e)
+				if catalog := endpoint.catalog.Load(); catalog != nil && catalog.fingerprint == e.Fingerprint && catalog.revision == endpoint.changes.Load() {
+					e.ToolsLeftOut = catalog.LeftOut
+				}
+			}
 			view = append(view, e.Server)
 		}
 		if jsonOut {
@@ -115,6 +121,9 @@ func manage(ctx context.Context, args []string, workspace string, w io.Writer) e
 		}
 		for _, e := range view {
 			_, _ = fmt.Fprintf(w, "%s  %s  %s  %s\n", e.Name, e.Source, e.Transport, e.Status)
+			if e.ToolsLeftOut != nil {
+				_, _ = fmt.Fprintln(w, e.ToolsLeftOut)
+			}
 		}
 		return nil
 	}
@@ -232,15 +241,19 @@ func manage(ctx context.Context, args []string, workspace string, w io.Writer) e
 			_, err = fmt.Fprintf(w, "%s · %s · %s\n%s\n", e.Name, e.Transport, e.Status, e.Target)
 			return err
 		}
-		tools, err := discover(ctx, s, e)
+		catalog, err := discover(ctx, s, e)
 		if err != nil {
 			return err
 		}
 		if jsonOut {
-			return json.NewEncoder(w).Encode(map[string]any{"server": e.Server, "tools": tools})
+			e.ToolsLeftOut = catalog.LeftOut
+			return json.NewEncoder(w).Encode(map[string]any{"server": e.Server, "tools": catalog.Tools})
 		}
-		_, _ = fmt.Fprintf(w, "%s · %s · %d tools\n", e.Name, e.Transport, len(tools))
-		for _, t := range tools {
+		_, _ = fmt.Fprintf(w, "%s · %s · %d tools\n", e.Name, e.Transport, len(catalog.Tools))
+		if catalog.LeftOut != nil {
+			_, _ = fmt.Fprintln(w, catalog.LeftOut)
+		}
+		for _, t := range catalog.Tools {
 			_, _ = fmt.Fprintf(w, "%s  %s\n", t.Name, t.Description)
 		}
 		return nil

@@ -37,6 +37,7 @@ type journalCursor struct {
 	State        eventState `json:"state"`
 	lastSnapshot int64
 	headOnly     bool
+	forkLastOps  *int // prefix inside the final frame when reading a fork point
 }
 
 // The common case is a single operation. Multiple changes made by one save

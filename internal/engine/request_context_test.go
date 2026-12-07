@@ -66,7 +66,7 @@ func TestCompactionDuringOneSteeredTurn(t *testing.T) {
 		}
 		return conversation.Reply{Text: "finished"}, nil
 	}
-	if err := c.PromptWithSteering(context.Background(), want, []Image{{Data: "YQ==", MIME: "image/png"}}, q); err != nil {
+	if err := c.PromptWithSteering(context.Background(), want, visionFixtures(t)[:1], q); err != nil {
 		t.Fatal(err)
 	}
 	if steps != 3 || len(c.j.Messages) != 7 || c.j.Messages[2].Text != data {

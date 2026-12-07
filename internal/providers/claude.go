@@ -112,6 +112,9 @@ func claudeComplete(ctx context.Context, req conversation.Request, chunk func(st
 		return conversation.Reply{}, err
 	}
 	args := []string{"-p", "--safe-mode", "--no-session-persistence", "--strict-mcp-config", "--disallowedTools", "mcp__*", "--tools", "", "--permission-mode", "dontAsk", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--system-prompt-file", f, "--json-schema", string(schema)}
+	if chunk != nil {
+		args = append(args, "--include-partial-messages")
+	}
 	if req.Model != "" && req.Model != "default" {
 		args = append(args, "--model", req.Model)
 	}
@@ -136,7 +139,7 @@ func claudeComplete(ctx context.Context, req conversation.Request, chunk func(st
 		return conversation.Reply{}, err
 	}
 	defer closeTree()
-	reply, err := readClaude(out, req.Tools)
+	reply, err := readClaudeStream(out, req.Tools, chunk)
 	if err != nil {
 		closeTree()
 	}
@@ -150,13 +153,14 @@ func claudeComplete(ctx context.Context, req conversation.Request, chunk func(st
 	if exitErr != nil {
 		return reply, fmt.Errorf("Claude Code stopped: %w", exitErr)
 	}
-	if chunk != nil && reply.Text != "" {
-		chunk(reply.Text)
-	}
 	return reply, nil
 }
 
 func readClaude(r io.Reader, tools []conversation.Tool) (conversation.Reply, error) {
+	return readClaudeStream(r, tools, nil)
+}
+
+func readClaudeStream(r io.Reader, tools []conversation.Tool, chunk func(string)) (conversation.Reply, error) {
 	type proposed struct{ Name, Arguments string }
 	type result struct {
 		Content string
@@ -164,11 +168,16 @@ func readClaude(r io.Reader, tools []conversation.Tool) (conversation.Reply, err
 	}
 	var reply conversation.Reply
 	var completed bool
+	var preview claudePreview
+	var streamed strings.Builder
+	block := -1
 	scan := bufio.NewScanner(r)
 	scan.Buffer(make([]byte, 64<<10), maxEventSize)
 	for scan.Scan() {
 		var event struct {
 			Type, Subtype, Result string
+			Event                 claudeStreamEvent
+			ParentToolUseID       string `json:"parent_tool_use_id"`
 			Model                 string
 			Message               struct {
 				Model string
@@ -180,6 +189,29 @@ func readClaude(r io.Reader, tools []conversation.Tool) (conversation.Reply, err
 			Structured *result `json:"structured_output"`
 		}
 		if json.Unmarshal(scan.Bytes(), &event) != nil {
+			continue
+		}
+		if chunk != nil && event.Type == "stream_event" && event.ParentToolUseID == "" {
+			e := event.Event
+			switch e.Type {
+			case "content_block_start":
+				if e.ContentBlock.Type == "tool_use" && e.ContentBlock.Name == "StructuredOutput" && streamed.Len() == 0 {
+					block, preview = e.Index, claudePreview{}
+				}
+			case "content_block_delta":
+				if block == e.Index && e.Delta.Type == "input_json_delta" {
+					if delta := preview.feed(e.Delta.Partial); delta != "" {
+						streamed.WriteString(delta)
+						chunk(delta)
+					}
+				}
+			case "content_block_stop":
+				if block == e.Index {
+					block = -1
+				}
+			case "message_stop", "message_start":
+				block = -1
+			}
 			continue
 		}
 		if event.Type == "system" && event.Subtype == "init" && event.Model != "" {
@@ -215,9 +247,7 @@ func readClaude(r io.Reader, tools []conversation.Tool) (conversation.Reply, err
 			return reply, errors.New("Claude did not return a structured response")
 		}
 		reply.Text = event.Structured.Content
-		if len(*event.Structured.Calls) > 32 {
-			return reply, errors.New("Claude proposed too many tools")
-		}
+		reply.FinalText = true
 		for _, c := range *event.Structured.Calls {
 			known := false
 			for _, t := range tools {
@@ -239,6 +269,11 @@ func readClaude(r io.Reader, tools []conversation.Tool) (conversation.Reply, err
 	}
 	if !completed {
 		return reply, errors.New("Claude Code returned no result; check claude auth status")
+	}
+	if chunk != nil {
+		if suffix, ok := strings.CutPrefix(reply.Text, streamed.String()); ok && suffix != "" {
+			chunk(suffix)
+		}
 	}
 	return reply, nil
 }

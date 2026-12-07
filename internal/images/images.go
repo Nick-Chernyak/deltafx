@@ -22,28 +22,15 @@ type Image struct {
 
 var ErrNoImage = errors.New("no image on clipboard")
 
-// Bound decoding, memory use and encoded request size for both providers.
-const (
-	maxEncoded = 5 << 20
-	maxFile    = maxEncoded / 4 * 3
-	maxBatch   = (8 << 20) - (512 << 10)
-	maxSide    = 8000
-	maxFiles   = 20
-)
+// Capture the original once. The request builder decides which bytes fit
+// the current model, taking the other images in its history into account.
+const MaxSourceBytes = 20 << 20
 
 func ValidateBatch(batch []Image) error {
-	if len(batch) > maxFiles {
-		return fmt.Errorf("attach up to %d images per message", maxFiles)
-	}
-	size := 0
 	for _, img := range batch {
-		if len(img.Data) > maxEncoded {
-			return fmt.Errorf("%s is too large for this chat", img.Name)
+		if len(img.Data) > base64.StdEncoding.EncodedLen(MaxSourceBytes) {
+			return fmt.Errorf("%s exceeds the per-image limit of 20 MiB", img.Name)
 		}
-		size += len(img.Data)
-	}
-	if size > maxBatch {
-		return errors.New("these images exceed the attachment limit; use smaller images or send them in separate messages")
 	}
 	return nil
 }
@@ -53,9 +40,6 @@ func ReadFiles(paths []string) ([]Image, error) {
 	if len(paths) == 0 {
 		return nil, errors.New("choose at least one image")
 	}
-	if len(paths) > maxFiles {
-		return nil, fmt.Errorf("attach up to %d images per message", maxFiles)
-	}
 	var result []Image
 	for _, path := range paths {
 		img, err := readFile(path)
@@ -63,9 +47,6 @@ func ReadFiles(paths []string) ([]Image, error) {
 			return nil, err
 		}
 		result = append(result, img)
-		if err := ValidateBatch(result); err != nil {
-			return nil, err
-		}
 	}
 	return result, nil
 }
@@ -84,10 +65,10 @@ func readFile(path string) (Image, error) {
 	if !info.Mode().IsRegular() {
 		return Image{}, fmt.Errorf("%s is not a regular file", name)
 	}
-	if info.Size() > maxFile {
-		return Image{}, fmt.Errorf("%s exceeds the per-image limit of 3.75 MiB; use a smaller copy", name)
+	if info.Size() > MaxSourceBytes {
+		return Image{}, fmt.Errorf("%s exceeds the per-image limit of 20 MiB", name)
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxFile+1))
+	raw, err := io.ReadAll(io.LimitReader(f, MaxSourceBytes+1))
 	if err != nil {
 		return Image{}, err
 	}
@@ -95,24 +76,26 @@ func readFile(path string) (Image, error) {
 }
 
 func FromBytes(name string, raw []byte) (Image, error) {
-	if len(raw) > maxFile {
-		return Image{}, fmt.Errorf("%s exceeds the per-image limit of 3.75 MiB", name)
+	if len(raw) > MaxSourceBytes {
+		return Image{}, fmt.Errorf("%s exceeds the per-image limit of 20 MiB", name)
 	}
-	var width, height int
-	var mime string
-	if w, h, ok := webpDimensions(raw); ok {
-		width, height, mime = w, h, "image/webp"
-	} else {
-		cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
-		if err != nil {
-			return Image{}, fmt.Errorf("%s: expected a PNG, JPEG, GIF, or WebP image", name)
-		}
-		width, height, mime = cfg.Width, cfg.Height, "image/"+format
-	}
-	if width <= 0 || height <= 0 || width > maxSide || height > maxSide {
-		return Image{}, fmt.Errorf("%s: the chat accepts images up to %d pixels per side", name, maxSide)
+	w, h, mime := Dimensions(raw)
+	if w <= 0 || h <= 0 {
+		return Image{}, fmt.Errorf("%s: expected a PNG, JPEG, GIF, or WebP image", name)
 	}
 	return Image{Name: name, MIME: mime, Data: base64.StdEncoding.EncodeToString(raw)}, nil
+}
+
+// Dimensions reads the canvas header without decompressing pixels.
+func Dimensions(raw []byte) (int, int, string) {
+	if w, h, ok := webpDimensions(raw); ok {
+		return w, h, "image/webp"
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return 0, 0, ""
+	}
+	return cfg.Width, cfg.Height, "image/" + format
 }
 
 // Read only the WebP canvas header. The bytes are passed to the provider.
@@ -151,7 +134,7 @@ func encodeScreenshot(pixels image.Image) (Image, error) {
 	if err := png.Encode(&out, pixels); err != nil {
 		return Image{}, err
 	}
-	if out.Len() <= maxFile {
+	if out.Len() <= MaxSourceBytes {
 		return FromBytes("screenshot.png", out.Bytes())
 	}
 	out.Reset()

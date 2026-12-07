@@ -33,6 +33,9 @@ func (c *Client) allowsWorkerTool(name string) bool {
 	if c.j.ParentID == "" {
 		return true
 	}
+	if name == "subagent" && (c.owner == nil || c.owner.owner != nil) {
+		return false
+	}
 	return c.j.WorkerProfile.allows(name)
 }
 
@@ -173,7 +176,15 @@ func loadWorkerProfile(workspace, name string) (*workerProfile, error) {
 	if err != nil {
 		return nil, err
 	}
+	return findWorkerProfile(folders, name)
+}
+
+func findWorkerProfile(folders []profileFolder, name string) (*workerProfile, error) {
+	var fromMod *workerProfile
 	for _, d := range folders {
+		if d.source == "project" && fromMod != nil {
+			return fromMod, nil
+		}
 		root, err := os.OpenRoot(d.root)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -205,7 +216,16 @@ func loadWorkerProfile(workspace, name string) (*workerProfile, error) {
 		if strings.TrimSpace(p.Description) == "" || (p.PromptMode != "" && p.PromptMode != "append" && p.PromptMode != "replace") {
 			return nil, fmt.Errorf("invalid description or prompt mode in profile %s", name)
 		}
-		return &p, nil
+		if !strings.HasPrefix(d.source, "mod ") {
+			return &p, nil
+		}
+		if fromMod != nil {
+			return nil, fmt.Errorf("more than one enabled mod provides worker profile %q", name)
+		}
+		fromMod = &p
+	}
+	if fromMod != nil {
+		return fromMod, nil
 	}
 	if name == "agent" {
 		return nil, nil
@@ -213,10 +233,10 @@ func loadWorkerProfile(workspace, name string) (*workerProfile, error) {
 	return nil, fmt.Errorf("unknown worker profile %q", name)
 }
 
-func WorkerProfiles(workspace string) (string, error) {
+func availableWorkerProfiles(workspace string) ([]workerProfile, error) {
 	folders, err := profileFolders(workspace)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	choices := map[string]bool{"main": true, "agent": true}
 	for _, d := range folders {
@@ -225,7 +245,7 @@ func WorkerProfiles(workspace string) (string, error) {
 			continue
 		}
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		f, err := root.Open(d.dir)
 		if err != nil {
@@ -233,13 +253,13 @@ func WorkerProfiles(workspace string) (string, error) {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			return "", err
+			return nil, err
 		}
 		rows, err := f.ReadDir(-1)
 		f.Close()
 		root.Close()
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		for _, row := range rows {
 			if row.IsDir() && childName.MatchString(row.Name()) {
@@ -252,13 +272,33 @@ func WorkerProfiles(workspace string) (string, error) {
 		names = append(names, name)
 	}
 	slices.Sort(names)
-	var out strings.Builder
+	var available []workerProfile
 	for _, name := range names {
-		p, err := loadWorkerProfile(workspace, name)
+		if name == "main" {
+			available = append(available, workerProfile{Name: "main", Source: "builtin"})
+			continue
+		}
+		p, err := findWorkerProfile(folders, name)
 		if err != nil {
-			return "", err
+			continue
 		}
 		if p == nil {
+			p = &workerProfile{Name: name, Source: "builtin", Description: "A copy of the agent that starts it"}
+		}
+		available = append(available, *p)
+	}
+	return available, nil
+}
+
+func WorkerProfiles(workspace string) (string, error) {
+	profiles, err := availableWorkerProfiles(workspace)
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	for _, p := range profiles {
+		name := p.Name
+		if p.Source == "builtin" {
 			fmt.Fprintf(&out, "%s · inherit parent settings\n", name)
 		} else {
 			fmt.Fprintf(&out, "%s · %s · %s\n", name, p.Source, p.Description)

@@ -16,6 +16,7 @@ import (
 type Server struct {
 	Name, Source, Transport, Status string
 	Target, Digest                  string
+	ToolsLeftOut                    *Omissions `json:"tools_left_out"`
 }
 
 type Request struct {
@@ -138,15 +139,16 @@ func (b *cappedOutput) Write(p []byte) (int, error) {
 
 // Capture keeps diagnostics separate so successful JSON survives warnings on stderr.
 func Capture(cmd *exec.Cmd) (output, diagnostics string, err error) {
-	var out, stderr cappedOutput
+	// A management catalog can contain many individually valid schemas.
+	// Only the diagnostic stream uses the same bound as the login helper.
+	var out bytes.Buffer
+	var stderr cappedOutput
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = 2 * time.Second
 	err = cmd.Run()
-	if out.clipped || stderr.clipped {
-		if err == nil {
-			err = errors.New("MCP output exceeded 128 KiB")
-		}
+	if stderr.clipped && err == nil {
+		err = errors.New("MCP diagnostics exceeded 128 KiB")
 	}
-	return strings.TrimSpace(out.buffer.String()), strings.TrimSpace(stderr.buffer.String()), err
+	return strings.TrimSpace(out.String()), strings.TrimSpace(stderr.buffer.String()), err
 }

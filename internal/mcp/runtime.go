@@ -25,6 +25,7 @@ import (
 
 type Tool struct {
 	Name, Description string
+	Server            string `json:"-"`
 	InputSchema       json.RawMessage
 	fingerprint       string
 }
@@ -36,7 +37,7 @@ type endpoint struct {
 	done        chan struct{}
 	changes     atomic.Uint64
 	listedAt    uint64
-	tools       []Tool
+	catalog     atomic.Pointer[Catalog]
 	names       map[string]string
 }
 
@@ -76,7 +77,7 @@ func (e *endpoint) close() {
 		e.session = nil
 	}
 	e.names = nil
-	e.tools = nil
+	e.catalog.Store(nil)
 	e.modDigest.Store(nil)
 }
 func Close() {
@@ -167,7 +168,11 @@ func (t headersTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			return resp, err
 		}
 	}
-	return http.DefaultTransport.RoundTrip(r)
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil && !t.sse {
+		observeHTTPPage(r, resp)
+	}
+	return resp, err
 }
 
 type streamBody struct {
@@ -215,7 +220,7 @@ func transport(s scope, e entry, startup *atomic.Pointer[context.Context]) (sdk.
 			}
 			cmd.Env = append(cmd.Env, k+"="+v)
 		}
-		return &sdk.CommandTransport{Command: cmd, TerminateDuration: 500 * time.Millisecond}, nil
+		return schemaTransport{&sdk.CommandTransport{Command: cmd, TerminateDuration: 500 * time.Millisecond}}, nil
 	}
 	headers := http.Header{}
 	for k, raw := range cfg.Headers {
@@ -233,7 +238,7 @@ func transport(s scope, e entry, startup *atomic.Pointer[context.Context]) (sdk.
 	// lasts for the session, including while the chat is idle.
 	client := &http.Client{Transport: headersTransport{headers: headers, endpoint: cfg.URL, sse: e.Transport == "sse", login: func(h http.Header) error { return authHeader(s, e, h) }, startup: startup}, CheckRedirect: func(r *http.Request, prev []*http.Request) error { return http.ErrUseLastResponse }}
 	if e.Transport == "sse" {
-		return &sdk.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: client}, nil
+		return schemaTransport{&sdk.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: client}}, nil
 	}
 	return &sdk.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: client, MaxRetries: -1}, nil
 }
@@ -256,18 +261,7 @@ func (e *endpoint) connect(ctx context.Context, s scope, decl entry) error {
 	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.7.6"}, &sdk.ClientOptions{
 		ToolListChangedHandler: func(context.Context, *sdk.ToolListChangedRequest) { e.changes.Add(1) },
 	})
-	// SDK v1.7 opens subscriptions/listen inside Connect. Its response may
-	// remain pending for the session's lifetime, while tools/list and
-	// tools/call must already be usable. Close cancels the listen context.
-	client.AddSendingMiddleware(func(next sdk.MethodHandler) sdk.MethodHandler {
-		return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
-			if method == "subscriptions/listen" {
-				go func() { _, _ = next(ctx, method, req) }()
-				return &sdk.SubscriptionsListenResult{}, nil
-			}
-			return next(ctx, method, req)
-		}
-	})
+	client.AddSendingMiddleware(exactSchemas)
 	session, err := client.Connect(ctx, t, nil)
 	if err != nil {
 		return err
@@ -301,7 +295,7 @@ func toolName(server, tool string) string {
 	}, server+"__"+tool)
 	return fmt.Sprintf("%s_%x", prefix[:min(47, len(prefix))], h[:8])
 }
-func discover(ctx context.Context, s scope, decl entry) ([]Tool, error) {
+func discover(ctx context.Context, s scope, decl entry) (*Catalog, error) {
 	restarts := 0
 	if decl.modDir != "" && decl.Transport == "stdio" {
 		restarts = 1
@@ -322,7 +316,7 @@ func discover(ctx context.Context, s scope, decl entry) ([]Tool, error) {
 	}
 }
 
-func listOnce(ctx context.Context, s scope, decl entry) ([]Tool, error) {
+func listOnce(ctx context.Context, s scope, decl entry) (*Catalog, error) {
 	if decl.Status != "configured" {
 		return nil, fmt.Errorf("%s is %s", decl.Name, decl.Status)
 	}
@@ -352,7 +346,7 @@ func (decl entry) operationTimeout() time.Duration {
 	return msTimeout(decl.mod.Timeout, timeout)
 }
 
-func (e *endpoint) list(ctx context.Context, decl entry) ([]Tool, error) {
+func (e *endpoint) list(ctx context.Context, decl entry) (*Catalog, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -360,10 +354,11 @@ func (e *endpoint) list(ctx context.Context, decl entry) ([]Tool, error) {
 	// The modern protocol has per-page TTLs, including zero. Let the SDK
 	// enforce them. Legacy catalogs stay fresh until a change notification.
 	if e.names != nil && e.listedAt == revision && e.session.InitializeResult().ProtocolVersion < "2026-07-28" {
-		return e.tools, nil
+		return e.catalog.Load(), nil
 	}
-	e.names, e.tools = nil, nil
-	var tools []Tool
+	e.names = nil
+	e.catalog.Store(nil)
+	catalog := &Catalog{fingerprint: decl.Fingerprint, revision: revision}
 	names := map[string]string{}
 	seenCursors := map[string]bool{}
 	cursor := ""
@@ -384,24 +379,24 @@ func (e *endpoint) list(ctx context.Context, decl entry) ([]Tool, error) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if t == nil || t.Name == "" {
+			schema, reason := catalogInput(t)
+			if reason != "" {
+				catalog.omit(reason)
 				continue
 			}
 			name := toolName(decl.Name, t.Name)
 			if _, dup := names[name]; dup {
+				catalog.omit("a name is used by two tools")
 				continue
 			}
-			schema, err := json.Marshal(t.InputSchema)
-			if err != nil || len(schema) > 64<<10 {
-				continue
-			}
-			tools = append(tools, Tool{Name: name, Description: t.Description, InputSchema: schema, fingerprint: decl.Fingerprint})
+			catalog.Tools = append(catalog.Tools, Tool{Name: name, Server: decl.Name, Description: t.Description, InputSchema: schema, fingerprint: decl.Fingerprint})
 			names[name] = t.Name
 		}
 		if page.NextCursor == "" {
-			sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
-			e.names, e.tools, e.listedAt = names, tools, revision
-			return tools, nil
+			sort.Slice(catalog.Tools, func(i, j int) bool { return catalog.Tools[i].Name < catalog.Tools[j].Name })
+			e.names, e.listedAt = names, revision
+			e.catalog.Store(catalog)
+			return catalog, nil
 		}
 		cursor = page.NextCursor
 		if seenCursors[cursor] {
@@ -458,6 +453,15 @@ func ServersFor(ctx context.Context, workspace string, allows func(string) bool)
 // ToolsForServer returns the selected configured server's complete catalog.
 // Callers must treat the returned tool definitions as read-only.
 func ToolsForServer(ctx context.Context, workspace, server string) ([]Tool, error) {
+	catalog, err := CatalogForServer(ctx, workspace, server)
+	if err != nil {
+		return nil, err
+	}
+	return catalog.Tools, nil
+}
+
+// CatalogForServer also reports definitions refused by the host.
+func CatalogForServer(ctx context.Context, workspace, server string) (*Catalog, error) {
 	s, entries, loadErr := configuredServers(ctx, workspace, func(name string) bool { return name == server })
 	if len(entries) == 0 {
 		return nil, errors.Join(loadErr, fmt.Errorf("MCP server %q is unavailable", server))
@@ -486,7 +490,10 @@ func ToolsFor(ctx context.Context, workspace string, allows func(string) bool) (
 			reports = append(reports, fmt.Errorf("%s: %w", e.Name, err))
 			continue
 		}
-		tools = append(tools, ts...)
+		tools = append(tools, ts.Tools...)
+		if ts.LeftOut != nil {
+			reports = append(reports, fmt.Errorf("%s: %s", e.Name, ts.LeftOut))
+		}
 	}
 	sort.Slice(tools, func(i, j int) bool { return tools[i].Name < tools[j].Name })
 	return tools, errors.Join(reports...)
@@ -494,41 +501,41 @@ func ToolsFor(ctx context.Context, workspace string, allows func(string) bool) (
 
 // Call must be reached through the harness's normal permission decision.
 // Verify the approved configuration still matches the advertised endpoint.
-func Call(ctx context.Context, workspace, name string, arguments json.RawMessage) (string, error) {
+func Call(ctx context.Context, workspace, name string, arguments json.RawMessage) (Result, error) {
 	return call(ctx, workspace, "", name, nil, arguments)
 }
 
 // CallOnServer executes the exact definition admitted by the caller.
-func CallOnServer(ctx context.Context, workspace, server string, approved Tool, arguments json.RawMessage) (string, error) {
+func CallOnServer(ctx context.Context, workspace, server string, approved Tool, arguments json.RawMessage) (Result, error) {
 	if server == "" || approved.fingerprint == "" {
-		return "", errors.New("MCP tool must be discovered and approved before calling")
+		return Result{}, errors.New("MCP tool must be discovered and approved before calling")
 	}
 	return call(ctx, workspace, server, approved.Name, &approved, arguments)
 }
 
-func call(ctx context.Context, workspace, server, name string, approved *Tool, arguments json.RawMessage) (string, error) {
-	var args map[string]any
+func call(ctx context.Context, workspace, server, name string, approved *Tool, arguments json.RawMessage) (Result, error) {
+	var args map[string]json.RawMessage
 	if err := json.Unmarshal(arguments, &args); err != nil || args == nil {
-		return "", errors.New("MCP arguments must be a JSON object")
+		return Result{}, errors.New("MCP arguments must be a JSON object")
 	}
 	s, err := resolve(workspace)
 	if err != nil {
-		return "", err
+		return Result{}, err
 	}
 	entries, err := s.entries()
 	if len(entries) == 0 && err != nil {
-		return "", err
+		return Result{}, err
 	}
 	for _, decl := range entries {
 		if decl.Status != "configured" || (server != "" && server != decl.Name) {
 			continue
 		}
 		if approved != nil && approved.fingerprint != decl.Fingerprint {
-			return "", errors.New("MCP server configuration changed; review the tool again")
+			return Result{}, errors.New("MCP server configuration changed; review the tool again")
 		}
 		e := modConnection(ctx, s, decl)
 		if err := e.lock(ctx); err != nil {
-			return "", err
+			return Result{}, err
 		}
 		_, ok := e.names[name]
 		if !ok || e.session == nil || e.fingerprint != decl.Fingerprint {
@@ -538,49 +545,26 @@ func call(ctx context.Context, workspace, server, name string, approved *Tool, a
 		defer e.unlock()
 		catalog, err := e.list(ctx, decl)
 		if err != nil {
-			return "", err
+			return Result{}, err
 		}
 		key, ok := e.names[name]
 		if !ok || e.listedAt != e.changes.Load() {
-			return "", errors.New("MCP tool catalog changed; retry discovery")
+			return Result{}, errors.New("MCP tool catalog changed; retry discovery")
 		}
 		if approved != nil {
-			i := sort.Search(len(catalog), func(i int) bool { return catalog[i].Name >= name })
-			if i == len(catalog) || catalog[i].Name != name || catalog[i].Description != approved.Description || !bytes.Equal(catalog[i].InputSchema, approved.InputSchema) {
-				return "", errors.New("MCP tool definition changed; review the tool again")
+			tools := catalog.Tools
+			i := sort.Search(len(tools), func(i int) bool { return tools[i].Name >= name })
+			if i == len(tools) || tools[i].Name != name || tools[i].Description != approved.Description || !bytes.Equal(tools[i].InputSchema, approved.InputSchema) {
+				return Result{}, errors.New("MCP tool definition changed; review the tool again")
 			}
 		}
 		turn, cancel := context.WithTimeout(ctx, decl.operationTimeout())
 		defer cancel()
 		res, err := e.session.CallTool(turn, &sdk.CallToolParams{Name: key, Arguments: arguments})
 		if err != nil {
-			return "", err
+			return Result{}, err
 		}
-		var texts []string
-		for _, content := range res.Content {
-			if t, ok := content.(*sdk.TextContent); ok {
-				texts = append(texts, t.Text)
-			}
-		}
-		output := strings.Join(texts, "\n")
-		if output == "" {
-			value := any(res.Content)
-			if res.StructuredContent != nil {
-				value = res.StructuredContent
-			}
-			raw, err := json.Marshal(value)
-			if err != nil {
-				return "", err
-			}
-			output = string(raw)
-		}
-		if len(output) > outputLimit {
-			output = output[:outputLimit] + "\n[truncated]"
-		}
-		if res.IsError {
-			return "", fmt.Errorf("MCP tool reported an error: %s", output)
-		}
-		return output, nil
+		return projectResult(res)
 	}
-	return "", errors.New("MCP tool configuration changed or is no longer approved; retry discovery")
+	return Result{}, errors.New("MCP tool configuration changed or is no longer approved; retry discovery")
 }

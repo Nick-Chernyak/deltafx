@@ -36,6 +36,10 @@ func (c *Client) performTool(ctx context.Context, outer conversation.Call, known
 }
 
 func (c *Client) performToolWithSteering(ctx context.Context, outer conversation.Call, known map[string]bool, tools []conversation.Tool, queue *SteeringQueue, scopes *scopedBatch, catalog *mcpToolbox) (output toolOutput, runErr error) {
+	return c.prepareTool(ctx, outer, known, tools, queue, scopes, catalog, nil)
+}
+
+func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known map[string]bool, tools []conversation.Tool, queue *SteeringQueue, scopes *scopedBatch, catalog *mcpToolbox, job *toolJob) (output toolOutput, runErr error) {
 	if _, pending := queue.peek(); pending {
 		return toolOutput{}, errSteered
 	}
@@ -122,6 +126,10 @@ func (c *Client) performToolWithSteering(ctx context.Context, outer conversation
 		selected = &def
 		schema := mcpDefinition(def)
 		reviewSchema = &schema
+	} else if catalog != nil && known[call.Name] {
+		if def, ok := catalog.direct[call.Name]; ok {
+			server, selected = def.Server, &def
+		}
 	}
 	if !known[call.Name] && selected == nil && !installSkill && !extra {
 		return toolOutput{}, errors.New("unknown tool")
@@ -150,9 +158,14 @@ func (c *Client) performToolWithSteering(ctx context.Context, outer conversation
 	}
 	preNote := hookNote("PreToolUse", call.Name, pre.Context)
 	defer func() {
-		if !output.deferred {
-			c.afterTool(ctx, hookInput, preNote, &output, &runErr)
+		if output.deferred {
+			return
 		}
+		if job != nil && job.run != nil {
+			job.after = func() { c.afterTool(ctx, hookInput, preNote, &job.output, &job.err) }
+			return
+		}
+		c.afterTool(ctx, hookInput, preNote, &output, &runErr)
 	}()
 	dir, scoped, outside, err := readLocation(c.j.Workspace, call)
 	if err != nil {
@@ -213,16 +226,59 @@ func (c *Client) performToolWithSteering(ctx context.Context, outer conversation
 	if needsReview(call.Name) && c.workerAccess() == "read-only" {
 		return toolOutput{}, errors.New("worker permission changed to read-only")
 	}
+	if job != nil {
+		if call.Name == "subagent" {
+			a, err := decodeWorkerRequest(call.Arguments)
+			if err != nil {
+				return toolOutput{}, err
+			}
+			if a.Action == "wait" {
+				job.run, err = c.agentWaitResult(a.Agent, queue)
+				return toolOutput{}, err
+			}
+			return textOutput(c.runSubagent(ctx, call, queue))
+		}
+		if !parallelRead(call.Name) {
+			return toolOutput{}, errors.New("tool is not eligible for parallel reading")
+		}
+		job.run = func(runCtx context.Context) (toolOutput, error) {
+			if needsReview(call.Name) && c.workerAccess() == "read-only" {
+				return toolOutput{}, errors.New("worker permission changed to read-only")
+			}
+			switch call.Name {
+			case "web_fetch":
+				return textOutput(c.fetch(runCtx, call.Arguments))
+			case "web_search":
+				text, report, err := searchWeb(runCtx, c.j.Provider, c.j.Model, call.Arguments)
+				if report != nil {
+					job.saveUsage = func() error {
+						return c.recordUsage("web_search", modelOutcome(err), conversation.Request{Provider: c.j.Provider, Model: c.j.Model}, *report)
+					}
+				}
+				return textOutput(text, err)
+			case "read_tool_result":
+				return textOutput(c.j.recall(call.Arguments))
+			default:
+				return readFromWorkspace(runCtx, dir, scoped, known)
+			}
+		}
+		return toolOutput{}, nil
+	}
 	if inspect != nil {
 		lookupCtx, end := queue.interruptible(ctx)
 		page, err := c.inspectToolbox(lookupCtx, *inspect, tools, catalog)
 		if end() && ctx.Err() == nil {
 			return toolOutput{}, errSteered
 		}
-		return textOutput(page, err)
+		return toolOutput{text: page, saveFull: true}, err
 	}
 	if selected != nil {
-		return textOutput(mcp.CallOnServer(ctx, c.j.Workspace, server, *selected, call.Arguments))
+		result, err := mcp.CallOnServer(ctx, c.j.Workspace, server, *selected, call.Arguments)
+		return toolOutput{text: result.Text, images: result.Images, saveFull: true}, err
+	}
+	if known[call.Name] && strings.HasPrefix(call.Name, "mcp__") {
+		result, err := mcp.Call(ctx, c.j.Workspace, call.Name, call.Arguments)
+		return toolOutput{text: result.Text, images: result.Images, saveFull: true}, err
 	}
 	if call.Name == "vision" {
 		return textOutput(c.vision(ctx, call.Arguments))
@@ -246,7 +302,14 @@ func (c *Client) performToolWithSteering(ctx context.Context, outer conversation
 		names, err := cat.Install(ctx, source, filter)
 		return textOutput(strings.Join(names, ", "), err)
 	}
-	if call.Name == "read_file" {
+	if outside || string(scoped.Arguments) != string(call.Arguments) || call.Name == "read_file" {
+		return readFromWorkspace(ctx, dir, scoped, known)
+	}
+	return textOutput(c.executeCall(ctx, call, known, queue))
+}
+
+func readFromWorkspace(ctx context.Context, dir string, scoped conversation.Call, known map[string]bool) (toolOutput, error) {
+	if scoped.Name == "read_file" {
 		img, err := imageFile(dir, scoped.Arguments)
 		if err != nil {
 			return toolOutput{}, err
@@ -255,10 +318,7 @@ func (c *Client) performToolWithSteering(ctx context.Context, outer conversation
 			return imageOutput(img), nil
 		}
 	}
-	if outside || string(scoped.Arguments) != string(call.Arguments) {
-		return textOutput(execute(ctx, dir, scoped, known))
-	}
-	return textOutput(c.executeCall(ctx, call, known, queue))
+	return textOutput(execute(ctx, dir, scoped, known))
 }
 
 type toolboxItem struct {
@@ -337,6 +397,9 @@ func (c *Client) inspectToolbox(ctx context.Context, r toolboxRequest, tools []c
 		}
 	}
 	if r.Open != "" && len(found) == 0 && !openServer {
+		if len(notices) > 0 {
+			return "", fmt.Errorf("no available tool, skill or server named %q (%s)", r.Open, strings.Join(notices, "; "))
+		}
 		return "", fmt.Errorf("no available tool, skill or server named %q", r.Open)
 	}
 	if r.Open != "" && !openServer && r.Server == "" {

@@ -14,11 +14,27 @@ import (
 )
 
 type monitorReport struct{ callID, text string }
+
+// Compaction may already have summarized the dispatch whose tool result is
+// being extended. Keep its saved handle visible in the model's checkpoint.
+func (j *journal) markReport(i int) {
+	j.markMessage(i)
+	cp := j.savedCheckpoint()
+	if i < cp.Through {
+		note := fmt.Sprintf("\nNew background output is available via read_tool_result, handle T%d.", i+1)
+		if !strings.Contains(cp.Notes, note) {
+			cp.Notes += note
+			j.Checkpoint = &cp
+		}
+	}
+}
+
 type monitorGroup struct {
 	set     terminal.Set
 	wg      sync.WaitGroup
 	mu      sync.Mutex
 	pending []monitorReport
+	active  int
 	cancel  context.CancelFunc
 	ctx     context.Context
 }
@@ -61,8 +77,17 @@ func (c *Client) runMonitor(ctx context.Context, call conversation.Call) (string
 	}
 	runCtx := g.ctx
 	g.wg.Add(1)
+	g.mu.Lock()
+	g.active++
+	g.mu.Unlock()
 	go func() {
 		defer g.wg.Done()
+		defer func() {
+			g.mu.Lock()
+			g.active--
+			g.mu.Unlock()
+			c.emit(Event{Kind: "report-ready"})
+		}()
 		for runCtx.Err() == nil {
 			note, err := g.set.Interact(runCtx, r.ID, "", 10*time.Second, nil)
 			if err != nil {
@@ -85,6 +110,7 @@ func (c *Client) runMonitor(ctx context.Context, call conversation.Call) (string
 				}
 				g.mu.Unlock()
 				c.emit(Event{Kind: "notice", Text: text})
+				c.emit(Event{Kind: "report-ready"})
 			}
 			if note.Done {
 				return
@@ -106,8 +132,12 @@ func (c *Client) collectMonitorReports() error {
 		for i := len(next.Messages) - 1; i >= 0; i-- {
 			m := &next.Messages[i]
 			if m.Role == "tool" && m.CallID == r.callID {
-				m.Text = clampText(m.Text, 16384) + "\nMonitor output (untrusted): " + r.text
-				next.markMessage(i)
+				report := "\nMonitor output (untrusted): " + r.text
+				m.Text = clampText(m.Text, 16384) + report
+				if m.SavedOutput != "" {
+					m.SavedOutput += report
+				}
+				next.markReport(i)
 				break
 			}
 		}

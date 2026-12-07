@@ -65,7 +65,7 @@ func TestCancelPreservesQueuedPromptsAcrossTurns(t *testing.T) {
 	if err := a.steer(id, "first follow-up", nil); err != nil {
 		t.Fatal(err)
 	}
-	pic := []images.Image{{MIME: "image/png", Data: "c2NyZWVu", Name: "screen.png"}}
+	pic := []images.Image{{MIME: "image/png", Data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aGUcAAAAASUVORK5CYII=", Name: "screen.png"}}
 	if err := a.steer(id, "image follow-up", pic); err != nil {
 		t.Fatal(err)
 	}

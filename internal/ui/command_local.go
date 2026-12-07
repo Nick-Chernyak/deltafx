@@ -60,7 +60,18 @@ func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 		m.chooseSetting(c.ID, choices)
 	case "rename":
 		return m.beginRename(tabRef{m.workspace().ID, c.ID}, arg)
-	case "mods", "hooks", "allowlist", "agents", "session", "status", "stats", "doctor", "version", "fork", "shell", "compact":
+	case "fork":
+		if m.act.ForkPoints == nil || m.act.ForkBefore == nil {
+			t.status = "Fork unavailable."
+			return nil
+		}
+		m.begin("fork-reading")
+		serial, id := m.dialog.serial, c.ID
+		return func() tea.Msg {
+			options, err := m.act.ForkPoints(id)
+			return forkOptions{serial, id, options, err}
+		}
+	case "mods", "hooks", "allowlist", "agents", "session", "status", "stats", "doctor", "version", "shell", "compact":
 		if m.act.Direct == nil {
 			t.status = "Harness unavailable."
 			return nil
@@ -124,6 +135,9 @@ func (m *Model) chooseSetting(id string, o ConfigOption) {
 }
 
 func (m *Model) applyChoice(id, key, value string) tea.Cmd {
+	if key == "fork-point" || strings.HasPrefix(key, "fork-workers/") {
+		return m.chooseForkPoint(id, key, value)
+	}
 	switch key {
 	case "theme":
 		return m.selectTheme(id, value)

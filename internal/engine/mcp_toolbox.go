@@ -16,7 +16,8 @@ import (
 // the conversation only when a model asks for them through toolbox.
 type mcpToolbox struct {
 	servers []string
-	origins map[string]string // also resolves normalized or shortened names
+	origins map[string]string   // also resolves normalized or shortened names
+	direct  map[string]mcp.Tool // selected definitions for profiles without toolbox
 }
 
 func (m *mcpToolbox) serverFor(name string) string {
@@ -32,11 +33,11 @@ func (m *mcpToolbox) serverFor(name string) string {
 	return match
 }
 
-func (m *mcpToolbox) load(ctx context.Context, c *Client, server string) ([]mcp.Tool, error) {
+func (m *mcpToolbox) load(ctx context.Context, c *Client, server string) (*mcp.Catalog, error) {
 	if c.workerAccess() == "read-only" || !slices.Contains(m.servers, server) {
 		return nil, fmt.Errorf("MCP server %q is unavailable", server)
 	}
-	return mcp.ToolsForServer(ctx, c.j.Workspace, server)
+	return mcp.CatalogForServer(ctx, c.j.Workspace, server)
 }
 
 func mcpDefinition(t mcp.Tool) conversation.Tool {
@@ -44,14 +45,17 @@ func mcpDefinition(t mcp.Tool) conversation.Tool {
 }
 
 func (m *mcpToolbox) resolve(ctx context.Context, c *Client, name, server string) (mcp.Tool, error) {
-	tools, err := m.load(ctx, c, server)
+	catalog, err := m.load(ctx, c, server)
 	if err != nil {
 		return mcp.Tool{}, err
 	}
-	for _, t := range tools {
+	for _, t := range catalog.Tools {
 		if t.Name == name && c.j.WorkerProfile.allowsMCP(server, name) {
 			return t, nil
 		}
+	}
+	if catalog.LeftOut != nil {
+		return mcp.Tool{}, fmt.Errorf("MCP tool %q is unavailable on %q (%s)", name, server, catalog.LeftOut)
 	}
 	return mcp.Tool{}, fmt.Errorf("MCP tool %q is unavailable on %q", name, server)
 }
@@ -81,7 +85,7 @@ func (m *mcpToolbox) items(ctx context.Context, c *Client, r toolboxRequest, que
 		if selected == "" && (query == "" || r.Kind == "mcp_server") {
 			continue
 		}
-		tools, err := m.load(ctx, c, server)
+		catalog, err := m.load(ctx, c, server)
 		if err != nil {
 			if ctx.Err() != nil || selected != "" || errors.Is(err, mcp.ErrRequiredServer) {
 				return nil, nil, err
@@ -89,7 +93,10 @@ func (m *mcpToolbox) items(ctx context.Context, c *Client, r toolboxRequest, que
 			notices = append(notices, fmt.Sprintf("%s: %v", server, err))
 			continue
 		}
-		for _, t := range tools {
+		if catalog.LeftOut != nil {
+			notices = append(notices, fmt.Sprintf("%s: %s", server, catalog.LeftOut))
+		}
+		for _, t := range catalog.Tools {
 			if !c.j.WorkerProfile.allowsMCP(server, t.Name) || (r.Open != "" && r.Open != server && r.Open != t.Name) {
 				continue
 			}

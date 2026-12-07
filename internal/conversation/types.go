@@ -6,6 +6,7 @@ import "encoding/json"
 type Image struct {
 	Data string `json:"data"`
 	MIME string `json:"mime"`
+	Name string `json:"name,omitempty"`
 }
 type Call struct {
 	ID        string          `json:"id"`
@@ -43,6 +44,7 @@ type ReplayPart struct {
 }
 
 type Message struct {
+	InputID        string          `json:"inputId,omitempty"`
 	ScopedRules    []ScopedRule    `json:"scopedRules,omitempty"`
 	ProviderReplay *ProviderReplay `json:"providerReplay,omitempty"`
 	Review         *ToolReview     `json:"review,omitempty"`
@@ -74,5 +76,6 @@ type Reply struct {
 	InputTokens, ContextWindow int
 	Model, Effort              string
 	Text                       string
+	FinalText                  bool // An explicitly empty final text also supersedes a streamed preview.
 	Calls                      []Call
 }

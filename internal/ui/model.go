@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -27,7 +28,13 @@ type State struct {
 	ActiveWorkspace string
 }
 type Option struct{ ID, Name, Kind string }
+type Input struct {
+	ID, Text string
+	Images   []images.Image
+}
 type Event struct {
+	Prompt                        *Input
+	SessionID                     string
 	ToolName, Input               string
 	Questions                     []Question
 	State                         *State
@@ -36,6 +43,8 @@ type Event struct {
 	Options                       []Option
 }
 type Actions struct {
+	ForkPoints      func(chatID string) ([]ConfigValue, error)
+	ForkBefore      func(chatID string, index int, includeWorkers *bool) (State, bool, error)
 	ProviderOptions func() ([]Option, error)
 	CachedSettings  func(string) []ConfigOption
 	UndoPreview     func(chatID string) (UndoPreview, error)
@@ -50,6 +59,8 @@ type Actions struct {
 	Select          func(workspaceID, chatID string) error
 	Send            func(chatID, text string, pics []images.Image) error
 	Steer           func(chatID, text string, pics []images.Image) error
+	Withdraw        func(chatID string) (*Input, error)
+	DraftReceived   func(sessionID, inputID string) error
 	Cancel          func(chatID string) error
 	CancelRequest   func(chatID, requestID string) error
 	Answer          func(chatID, requestID, optionID string) error
@@ -104,6 +115,9 @@ type thread struct {
 	sent          *savedDraft
 	steering      []savedDraft
 	waiting       []savedDraft
+	history       []savedDraft
+	historyBack   int
+	historyDraft  savedDraft
 	entries       []entry
 	pending       []Event
 	option        int
@@ -155,6 +169,18 @@ func (t *thread) finish(status string) {
 		t.switchDraft()
 		t.status = "Previous draft restored."
 	}
+}
+
+// A worker can still be waiting for its own answer after the parent's turn
+// ends or replays. Its request-ended event owns that prompt's lifetime.
+func (t *thread) finishParentRequests() {
+	if t.question != nil && !strings.Contains(t.question.request, "/") {
+		t.question = nil
+	}
+	if len(t.pending) > 0 && !strings.Contains(t.pending[0].RequestID, "/") {
+		t.option, t.details = -1, 0
+	}
+	t.pending = slices.DeleteFunc(t.pending, func(e Event) bool { return !strings.Contains(e.RequestID, "/") })
 }
 
 func (t *thread) switchDraft() {
@@ -352,6 +378,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) update(msg tea.Msg) tea.Cmd {
+	if v, ok := msg.(forkOptions); ok {
+		if m.dialog.kind != "fork-reading" || v.serial != m.dialog.serial {
+			return nil
+		}
+		m.dialog = dialog{}
+		if v.err != nil {
+			m.status = v.err.Error()
+			return nil
+		}
+		if len(v.options) == 0 {
+			m.status = "Send a message before forking this chat."
+			return nil
+		}
+		m.chooseSetting(v.chat, ConfigOption{ID: "fork-point", Name: "Fork before which message?", Options: v.options})
+		return nil
+	}
+	if v, ok := msg.(forkCreated); ok {
+		if v.ask {
+			m.chooseSetting(v.chat, ConfigOption{ID: fmt.Sprintf("fork-workers/%d", v.index), Name: "Include this conversation’s workers?", Options: []ConfigValue{{Value: "no", Name: "Conversation only"}, {Value: "yes", Name: "Include workers"}}})
+			return nil
+		}
+		return m.update(changed{state: v.state, err: v.err})
+	}
 	if v, ok := msg.(undoLoaded); ok {
 		return m.undoLoaded(v)
 	}
@@ -499,7 +548,7 @@ func (m *Model) record(ev Event) {
 	}
 	if m.stopGesture.thread == t {
 		switch ev.Kind {
-		case "done", "reset", "steer-started", "question", "permission", "request-ended", "busy":
+		case "done", "reset", "steer-started", "question", "permission", "request-ended", "busy", "background-started":
 			m.stopGesture = stopGesture{}
 		}
 	}
@@ -514,12 +563,13 @@ func (m *Model) record(ev Event) {
 			t.effort = line(ev.Status)
 		}
 	case "reset":
+		t.history, t.historyBack, t.historyDraft = nil, 0, savedDraft{}
 		t.openState = ""
 		t.failed = false
 		t.cancelled = false
 		t.feedback = turnFeedback{}
-		t.question = nil
-		t.entries, t.pending = nil, nil
+		t.finishParentRequests()
+		t.entries = nil
 		t.loading = true
 		t.scroll = 0
 		t.anchor = transcriptAnchor{}
@@ -579,6 +629,10 @@ func (m *Model) record(ev Event) {
 			}
 		}
 		t.pending = append(t.pending, ev)
+	case "background-started":
+		t.promptActive = true
+		t.startActivity(m.now())
+		t.busy = true
 	case "busy":
 		t.startActivity(m.now())
 		t.busy = true
@@ -592,14 +646,17 @@ func (m *Model) record(ev Event) {
 		}
 	case "done":
 		t.completeFeedback(ev.Status, m.now())
-		t.question = nil
+		t.finishParentRequests()
 		t.failed = ev.Status == "failed"
 		t.cancelled = ev.Status == "cancelled"
-		t.busy, t.promptActive, t.pending, t.option = false, false, nil, 0
+		t.busy, t.promptActive = false, false
 		if t.status == "Stopping turn…" {
 			t.status = ""
 		}
 		t.finish(ev.Status)
+		if ev.Status == "failed" {
+			m.receivedDraft(t, ev.SessionID, ev.RequestID)
+		}
 	case "steer-applied":
 		// Only the journalled event enters history, at its actual position
 		// between assistant steps. Replay emits the same text as a user row.
@@ -616,13 +673,27 @@ func (m *Model) record(ev Event) {
 		t.sent = nil
 		t.entries = append(t.entries, entry{Message: Message{"user", ev.Text}, id: ev.MessageID})
 	case "steer-returned":
-		if d, ok := t.popSteering(); ok && t.restoreDraft(d) {
+		d, ok := t.popSteering()
+		if !ok && ev.Prompt != nil {
+			d, ok = draftFromInput(ev.Prompt), true
+		}
+		if ok && t.restoreDraft(d) {
 			t.status = "Unsent follow-up restored. Enter to send."
+		}
+		if ev.Prompt != nil {
+			m.receivedDraft(t, ev.SessionID, ev.Prompt.ID)
+		}
+	case "restore-input":
+		if ev.Prompt != nil {
+			t.restoreDraft(draftFromInput(ev.Prompt))
+			t.status = "Recovered unsent input."
+			m.receivedDraft(t, ev.SessionID, ev.Prompt.ID)
 		}
 	case "steer-started":
 		// The engine promoted the oldest accepted input to a fresh turn.
 		// The composer can already contain later, unsubmitted text or images.
-		t.busy, t.promptActive, t.pending, t.question = false, false, nil, nil
+		t.finishParentRequests()
+		t.busy, t.promptActive = false, false
 		t.sent = nil
 		d, ok := t.popSteering()
 		if !ok {
@@ -690,10 +761,13 @@ func (m *Model) record(ev Event) {
 		t.entries = append(t.entries, e)
 		m.trackTool(ev.ChatID, len(t.entries)-1)
 	case "text", "thought", "user", "notice":
+		if ev.Kind == "user" && ev.Prompt != nil {
+			t.history = append(t.history, draftFromInput(ev.Prompt))
+		}
 		if ev.Kind == "text" && t.busy && !t.loading {
 			t.work.phase = "Writing reply"
 		}
-		if ev.Text == "" {
+		if ev.Text == "" && (ev.Kind != "text" || ev.Status != "replace" || ev.MessageID == "") {
 			return
 		}
 		last := len(t.entries) - 1
@@ -716,7 +790,9 @@ func (m *Model) record(ev Event) {
 			e.cacheLines = nil
 			return
 		}
-		t.entries = append(t.entries, entry{Message: Message{ev.Kind, ev.Text}, id: ev.MessageID})
+		if ev.Text != "" {
+			t.entries = append(t.entries, entry{Message: Message{ev.Kind, ev.Text}, id: ev.MessageID})
+		}
 	}
 }
 
@@ -980,7 +1056,7 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 	if c != nil {
 		t = m.threads[c.ID]
 	}
-	if t != nil && t.question == nil && len(t.pending) == 0 {
+	if t != nil && t.question == nil && len(t.pending) == 0 && !(t.historyBack > 0 && (k.Type == tea.KeyUp || k.Type == tea.KeyDown)) {
 		if ok, cmd := m.commandKey(k, t, c); ok {
 			return cmd
 		}
@@ -1073,6 +1149,8 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		return nil
 	}
 	switch k.String() {
+	case "up", "down":
+		return m.browseInput(c.ID, t, k)
 	case "f9":
 		t.toggleToolGroups()
 	case "f5":
@@ -1132,6 +1210,7 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 				return nil
 			}
 			t.steering = append(t.steering, savedDraft{t.draft, t.pics})
+			t.rememberInput()
 			t.draft, t.pics = editor{}, nil
 			t.status, m.status = "", ""
 			return nil
@@ -1144,6 +1223,7 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		m.startPrompt(t, savedDraft{t.draft, t.pics})
+		t.rememberInput()
 		t.draft = editor{}
 		t.pics = nil
 		m.status = ""

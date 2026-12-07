@@ -184,6 +184,12 @@ func replayEventFile(f *os.File, dir, id string, headOnly bool) (*journalCursor,
 // Replay only commits beyond this validated boundary; a stale history-picker
 // index uses the same checks as a complete chat restore.
 func replayEventTail(f *os.File, size int64, c *journalCursor, headOnly bool) (*journalCursor, error) {
+	return replayEventPrefix(f, size, c, headOnly, nil)
+}
+
+// A historical fork can end before a message inside a bulk import record.
+// Validate the full record, then fold exactly the events preceding that point.
+func replayEventPrefix(f *os.File, size int64, c *journalCursor, headOnly bool, stop func(*journalCursor, eventRecord) (int, bool)) (*journalCursor, error) {
 	reader := bufio.NewReader(io.NewSectionReader(f, c.Offset, size-c.Offset))
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -200,13 +206,24 @@ func replayEventTail(f *os.File, size int64, c *journalCursor, headOnly bool) (*
 		if record.Version != eventFormat || record.Seq != c.Seq+1 || len(record.Commit) != 24 || len(record.Events) == 0 || !bytes.HasSuffix(line, commitSuffix(record.Commit)) {
 			return nil, fmt.Errorf("invalid session record at byte %d", c.Offset)
 		}
-		if err = c.State.apply(record.Events, headOnly); err != nil {
+		ops := record.Events
+		finished := false
+		if stop != nil {
+			if n, ok := stop(c, record); ok {
+				ops, finished = ops[:n], true
+				c.forkLastOps = &n
+			}
+		}
+		if err = c.State.apply(ops, headOnly); err != nil {
 			return nil, fmt.Errorf("session record %d: %w", record.Seq, err)
 		}
 		c.Updated = record.At
 		c.Commit = record.Commit
 		c.Seq = record.Seq
 		c.Offset += int64(len(line))
+		if finished {
+			break
+		}
 	}
 	if c.Seq == 0 {
 		return nil, ErrSessionMissing

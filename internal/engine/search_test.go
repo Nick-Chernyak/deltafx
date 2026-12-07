@@ -3,10 +3,128 @@ package engine
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestGrepLargeTrackedIgnoredAndBinary(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git: %v: %s", err, out)
+		}
+	}
+	git("init", "--quiet")
+	for name, content := range map[string]string{
+		".gitignore":               "ignored/\nnode_modules/\n",
+		"large.txt":                strings.Repeat("x", 2<<20) + "\nunique-needle\n",
+		"node_modules/tracked.txt": "unique-needle",
+		"ignored/ignored.txt":      "unique-needle",
+		"binary.txt":               "unique-needle\n" + strings.Repeat("a", 68<<10) + "\x00",
+		"invalid.txt":              "unique-needle\n" + strings.Repeat("a", 70<<10) + "\xe2",
+		"boundary.txt":             strings.Repeat("x", (64<<10)-2) + "🌱UNIQUE-NEEDLE",
+	} {
+		file := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", "-f", "--", "large.txt", "node_modules/tracked.txt")
+	check := func(t *testing.T) {
+		t.Helper()
+		out, err := callBuiltin(t, dir, "grep_files", map[string]any{"pattern": "unique-needle", "mode": "files_with_matches"})
+		if err != nil || out != "[grep] 2 matching files\nlarge.txt\nnode_modules/tracked.txt\n" {
+			t.Fatalf("%s, %v", out, err)
+		}
+		out, err = callBuiltin(t, dir, "grep_files", map[string]any{"pattern": "x🌱unique-needle", "case_insensitive": true, "mode": "count"})
+		if err != nil || out != "[grep] count 1 matching lines in 1 files" {
+			t.Fatalf("%s, %v", out, err)
+		}
+	}
+	t.Run("with Git", check)
+	for _, v := range []string{"2", "3", "4"} {
+		if v == "3" {
+			// Git writes version 2 unless an entry actually needs extended flags.
+			git("update-index", "--skip-worktree", "large.txt")
+		}
+		git("update-index", "--index-version", v)
+		t.Run("without Git index v"+v, func(t *testing.T) {
+			index, err := os.ReadFile(filepath.Join(dir, ".git", "index"))
+			if err != nil || len(index) < 12 || index[7] != v[0]-'0' {
+				t.Fatalf("fixture did not create an index of version %s: %v", v, err)
+			}
+			t.Setenv("PATH", t.TempDir())
+			check(t)
+		})
+	}
+}
+
+func TestGrepPlainDirectoryUsesNestedIgnoreRules(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "notes"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{".gitignore": "\ufeff*.log\r\n", "notes/.gitignore": "\ufeff!kept.log\n/hidden\n", "notes/kept.log": "find-me", "notes/lost.log": "find-me", "notes/hidden": "find-me"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, base := range []string{".", "notes"} {
+		out, err := callBuiltin(t, dir, "grep_files", map[string]any{"path": base, "pattern": "find-me", "mode": "files_with_matches"})
+		if err != nil || out != "[grep] 1 matching files\nnotes/kept.log\n" {
+			t.Fatalf("%s, %v", out, err)
+		}
+	}
+}
+
+func TestGitlessSearchInLinkedSHA256Worktree(t *testing.T) {
+	dir := t.TempDir()
+	worktree := filepath.Join(t.TempDir(), "linked")
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("requires Git to build the worktree fixture")
+	}
+	git := func(cwd string, args ...string) {
+		t.Helper()
+		if out, err := exec.Command(gitPath, append([]string{"-C", cwd}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s (%v)", args, out, err)
+		}
+	}
+	git(dir, "init", "--quiet", "--object-format=sha256")
+	git(dir, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "--quiet", "-m", "fixture")
+	git(dir, "worktree", "add", "--quiet", "--detach", worktree)
+	if err := os.WriteFile(filepath.Join(worktree, ".gitignore"), []byte("*.log\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"tracked.log", "ignored.log"} {
+		if err := os.WriteFile(filepath.Join(worktree, name), []byte("marker"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(worktree, "add", "-f", "tracked.log")
+	t.Setenv("PATH", t.TempDir())
+	out, err := callBuiltin(t, worktree, "grep_files", map[string]any{"pattern": "marker", "mode": "files_with_matches"})
+	if err != nil || out != "[grep] 1 matching files\ntracked.log\n" {
+		t.Fatal(out, err)
+	}
+}
+
+func TestGrepTrailingNewlineEndsFileWithoutPhantomContext(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "one.txt"), []byte("match\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := callBuiltin(t, dir, "grep_files", map[string]any{"pattern": "match", "context_lines": 1})
+	if err != nil || out != "[grep] 1 matches\none.txt:1: match\n" {
+		t.Fatal(out, err)
+	}
+}
 
 func TestFXFileAndSearchContracts(t *testing.T) {
 	dir := t.TempDir()

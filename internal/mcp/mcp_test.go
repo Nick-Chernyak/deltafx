@@ -148,7 +148,7 @@ func TestStandaloneWindowsStdioTrustAndStreamableHTTP(t *testing.T) {
 	if result := run("show", "fixture", "--json"); !strings.Contains(result, "fixture_note") {
 		t.Fatalf("stdio tools: %s", result)
 	}
-	if got, err := Call(context.Background(), work, "mcp__fixture__fixture_note", json.RawMessage(`{}`)); err != nil || got != "from local stdio" {
+	if got, err := Call(context.Background(), work, "mcp__fixture__fixture_note", json.RawMessage(`{}`)); err != nil || got.Text != "from local stdio" {
 		t.Fatal(got, err)
 	}
 	peerHTTP := sdk.NewServer(&sdk.Implementation{Name: "fixture", Version: "1"}, nil)
@@ -178,7 +178,7 @@ func TestStandaloneWindowsStdioTrustAndStreamableHTTP(t *testing.T) {
 	if tools, err := Tools(context.Background(), work); err != nil || len(tools) != 2 {
 		t.Fatal(tools, err)
 	}
-	if got, err := Call(context.Background(), work, "mcp__httpfixture__echo", json.RawMessage(`{"word":"delta"}`)); err != nil || got != "delta" {
+	if got, err := Call(context.Background(), work, "mcp__httpfixture__echo", json.RawMessage(`{"word":"delta"}`)); err != nil || got.Text != "delta" {
 		t.Fatal(got, err)
 	}
 	run("reject", "fixture")
