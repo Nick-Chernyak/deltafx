@@ -19,8 +19,8 @@ type Chat struct {
 	Messages            []Message
 }
 type Workspace struct {
-	ID, Path, ActiveChat string
-	Chats                []Chat
+	ID, Path, Title, ActiveChat string
+	Chats                       []Chat
 }
 type State struct {
 	Workspaces      []Workspace
@@ -40,6 +40,7 @@ type Actions struct {
 	CachedSettings  func(string) []ConfigOption
 	UndoPreview     func(chatID string) (UndoPreview, error)
 	DeleteChat      func(chatID string) (State, error)
+	Rename          func(workspaceID, chatID, title string) (State, error)
 	CopyText        func(string) error
 	History         func(workspaceID string) ([]HistoryItem, error)
 	Resume          func(workspaceID, sessionID string) (State, error)
@@ -158,6 +159,7 @@ func (t *thread) switchDraft() {
 
 type dialog struct {
 	providers []Option
+	rename    renameForm
 	kind      string
 	input     editor
 	pick      int
@@ -194,6 +196,13 @@ func New(initial State, actions Actions) *Model {
 }
 
 func (m *Model) apply(s State) {
+	var keep tabRef
+	if m.nav.focus {
+		items := m.navItems()
+		if m.nav.cursor >= 0 && m.nav.cursor < len(items) {
+			keep = items[m.nav.cursor].target(m.state)
+		}
+	}
 	m.state = s
 	m.selection = nil
 	live := make(map[string]*thread, len(m.threads))
@@ -210,7 +219,11 @@ func (m *Model) apply(s State) {
 		}
 	}
 	m.threads = live
-	m.syncNavigator()
+	if keep.workspace == "" {
+		m.syncNavigator()
+	} else {
+		m.pointNavigator(keep)
+	}
 }
 
 func (m *Model) workspace() *Workspace {
@@ -364,6 +377,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			m.status = v.err.Error()
 		}
+	case renameResult:
+		m.renamed(v)
 	case changed:
 		m.dialog = dialog{}
 		if v.err != nil {
@@ -411,7 +426,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = v.err.Error()
 			break
 		}
-		m.dialog.input.insert(plain(v.text))
+		if m.dialog.kind == "rename" {
+			if !m.dialog.rename.saving {
+				m.insertName(v.text)
+			}
+		} else {
+			m.dialog.input.insert(plain(v.text))
+		}
 	case tea.MouseMsg:
 		return m, m.mouse(v)
 	case tea.KeyMsg:
@@ -698,6 +719,9 @@ func (m *Model) providerPicker() tea.Cmd {
 
 func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
 	d := &m.dialog
+	if d.kind == "rename" {
+		return m.renameKey(k)
+	}
 	if d.kind == "history" {
 		return m.historyKey(k)
 	}

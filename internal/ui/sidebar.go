@@ -22,6 +22,15 @@ type sidebar struct {
 
 type navItem struct{ wi, ci int }
 
+func (item navItem) target(s State) tabRef {
+	w := s.Workspaces[item.wi]
+	target := tabRef{workspace: w.ID}
+	if item.ci >= 0 {
+		target.chat = w.Chats[item.ci].ID
+	}
+	return target
+}
+
 func (m *Model) railWidth() int {
 	focused := m.nav.focus && m.dialog.kind == ""
 	if m.width < splitAt {
@@ -58,11 +67,19 @@ func (m *Model) navItems() []navItem {
 }
 
 func (m *Model) syncNavigator() {
+	var target tabRef
+	if w := m.workspace(); w != nil {
+		target = tabRef{w.ID, w.ActiveChat}
+	}
+	m.pointNavigator(target)
+}
+
+func (m *Model) pointNavigator(target tabRef) {
 	items := m.navItems()
 	m.nav.cursor = 0
 	for i, item := range items {
-		w := m.state.Workspaces[item.wi]
-		if w.ID == m.state.ActiveWorkspace && (item.ci < 0 || w.Chats[item.ci].ID == w.ActiveChat) {
+		row := item.target(m.state)
+		if row.workspace == target.workspace && (row.chat == "" || row.chat == target.chat) {
 			m.nav.cursor = i
 		}
 	}
@@ -154,11 +171,18 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 		m.nav.cursor -= m.navCapacity()
 	case "pgdown":
 		m.nav.cursor += m.navCapacity()
+	case "f2", "r", "R":
+		if len(items) > 0 {
+			return true, m.beginRename(items[m.nav.cursor].target(m.state), "")
+		}
 	case "i", "I":
 		if len(items) > 0 {
 			item := items[m.nav.cursor]
 			w := m.state.Workspaces[item.wi]
 			details := line(w.Path)
+			if w.Title != "" {
+				details = w.displayName() + "\n" + details
+			}
 			if item.ci >= 0 {
 				details += "\n\n" + navChatTitle(w.Chats[item.ci])
 			}
@@ -266,7 +290,7 @@ func (m *Model) sidebarRows(width int) []string {
 					}
 				}
 			}
-			name = "  " + arrow + " " + line(workName(w.Path))
+			name = "  " + arrow + " " + w.displayName()
 			style = navGroup
 		} else {
 			c := w.Chats[item.ci]
@@ -298,7 +322,11 @@ func (m *Model) sidebarRows(width int) []string {
 		rows[sidebarFirstRow+row] = fill(style.Render(left), textWidth) + tag + " "
 	}
 	if m.nav.focus {
-		rows[m.height-3] = fill(navMuted.Render("  I details · Esc back"), width)
+		hint := "  F2 rename"
+		if width >= 23 {
+			hint += " · I details"
+		}
+		rows[m.height-3] = fill(navMuted.Render(uiLabel(hint)), width)
 	}
 	rows[m.height-2] = navMuted.Render(fill(padBetween("  + New chat", "Ctrl+T ", width), width))
 	rows[m.height-1] = navMuted.Render(fill(padBetween("  History", "Ctrl+Y ", width), width))

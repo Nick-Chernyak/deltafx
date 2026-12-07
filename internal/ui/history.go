@@ -110,7 +110,7 @@ func (m *Model) historyPanel() []string {
 	}
 	title := " History"
 	if w := m.workspace(); w != nil {
-		title += low.Render(" · " + line(workName(w.Path)))
+		title += low.Render(" · " + w.displayName())
 	}
 	rows := []string{bold.Render(title), pickerFilter(d.input, m.width)}
 	switch {

@@ -153,23 +153,23 @@ func (a *app) direct(id, name, arg string) (string, error) {
 		if c.Session == "" {
 			return "This tab has no saved turns yet.", nil
 		}
+		if title, ok := engine.SavedName(c.Session, w.Path, c.Provider); ok {
+			c.Title = title
+		}
 		return fmt.Sprintf("%s\nSession  %s\nProvider  %s\nWorkspace  %s", c.Title, c.Session, c.Provider, w.Path), nil
-	case "stats", "rename", "fork":
+	case "rename":
+		if _, err := a.rename(w.ID, id, arg); err != nil {
+			return "", err
+		}
+		a.emit(ui.Event{ChatID: id, Kind: "title", Text: strings.TrimSpace(arg)})
+		return "Renamed the chat.", nil
+	case "stats", "fork":
 		var out string
 		var fork engine.Summary
 		err := a.withClient(id, 30*time.Second, func(ctx context.Context, client *engine.Client) error {
 			switch name {
 			case "stats":
 				out = client.Stats()
-			case "rename":
-				if err := client.Rename(arg); err != nil {
-					return err
-				}
-				if err := a.store.Rename(id, strings.TrimSpace(arg)); err != nil {
-					return err
-				}
-				a.emit(ui.Event{ChatID: id, Kind: "title", Text: strings.TrimSpace(arg)})
-				out = "Renamed the chat."
 			case "fork":
 				var err error
 				fork, err = client.Fork()

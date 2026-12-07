@@ -64,14 +64,32 @@ func (s *Store) ImportTabs(source string) error {
 type Workspace struct {
 	ID         string `json:"id"`
 	Path       string `json:"path"`
+	Title      string `json:"title,omitempty"`
 	ActiveChat string `json:"activeChat"`
 	Chats      []Chat `json:"chats"`
 }
 
+func (s *Store) RenameWorkspace(id, title string) (State, error) {
+	title, err := profile.DisplayTitle(title)
+	if err != nil {
+		return State{}, err
+	}
+	return s.edit(func(st *State) error {
+		for i := range st.Workspaces {
+			if st.Workspaces[i].ID == id {
+				st.Workspaces[i].Title = title
+				return nil
+			}
+		}
+		return errors.New("workspace not found")
+	})
+}
+
 type State struct {
-	Version         int         `json:"version"`
-	ActiveWorkspace string      `json:"activeWorkspace"`
-	Workspaces      []Workspace `json:"workspaces"`
+	Version         int               `json:"version"`
+	ActiveWorkspace string            `json:"activeWorkspace"`
+	Workspaces      []Workspace       `json:"workspaces"`
+	ClosedTitles    map[string]string `json:"closedWorkspaceTitles,omitempty"`
 }
 
 func (s State) FindChat(id string) (Workspace, Chat, bool) {
@@ -206,6 +224,13 @@ func (s *Store) Workspace(path, provider string) (State, error) {
 		}
 		chat := Chat{ID: newID(), Provider: provider, Title: "New chat"}
 		w := Workspace{ID: newID(), Path: abs, ActiveChat: chat.ID, Chats: []Chat{chat}}
+		for path, title := range st.ClosedTitles {
+			if strings.EqualFold(path, abs) {
+				w.Title = title
+				delete(st.ClosedTitles, path)
+				break
+			}
+		}
 		st.Workspaces = append(st.Workspaces, w)
 		st.ActiveWorkspace = w.ID
 		return nil
@@ -322,7 +347,10 @@ func (s *Store) ResetChat(id, session string) error {
 	})
 }
 func (s *Store) Rename(id, title string) error {
-	return s.changeChat(id, func(c *Chat) error { c.Title = title; return nil })
+	return s.changeChat(id, func(c *Chat) error {
+		c.Title, c.Pending = title, false
+		return nil
+	})
 }
 func (s *Store) Resume(workspace, id, provider, title string) (State, error) {
 	if id == "" || !validProvider(provider) {
@@ -360,6 +388,12 @@ func (s *Store) Close(workspace, chat string) (State, error) {
 				continue
 			}
 			if chat == "" {
+				if w.Title != "" {
+					if st.ClosedTitles == nil {
+						st.ClosedTitles = make(map[string]string)
+					}
+					st.ClosedTitles[w.Path] = w.Title
+				}
 				st.Workspaces = append(st.Workspaces[:i], st.Workspaces[i+1:]...)
 				if st.ActiveWorkspace == workspace {
 					st.ActiveWorkspace = ""

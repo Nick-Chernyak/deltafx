@@ -232,6 +232,8 @@ func (m *Model) panel() []string {
 		return m.mcpPanel()
 	}
 	switch d.kind {
+	case "rename":
+		return m.renamePanel()
 	case "tool-log":
 		return m.toolLogPanel()
 	case "history":
@@ -244,6 +246,7 @@ func (m *Model) panel() []string {
 			"",
 			" F3               Hide or show the workspace list",
 			" Ctrl+N           Focus or leave the workspace list",
+			" F2 (in list)     Rename the highlighted workspace or chat",
 			" I (in list)      Show full workspace path and chat title",
 			uiLabel(" ↑↓ / Enter       Browse the list / open a chat"),
 			uiLabel(" ← / →            Collapse or expand a workspace"),
@@ -313,6 +316,9 @@ func (m *Model) panel() []string {
 			return nil
 		}
 		labels := []string{"", "Workspace · " + line(w.Path)}
+		if w.Title != "" {
+			labels[1] = "Workspace · " + w.displayName() + " · " + line(w.Path)
+		}
 		if c := activeChat(w); c != nil {
 			labels[0] = "Chat · " + line(c.Title)
 		}
@@ -399,7 +405,7 @@ func (m *Model) header(w *Workspace, c *Chat, t *thread, compact bool) string {
 	space := max(1, m.width-ansi.StringWidth(lead+right)-1)
 	title := "Workspace"
 	if w != nil {
-		title = line(workName(w.Path))
+		title = w.displayName()
 	}
 	if c != nil {
 		chat := navChatTitle(*c)
@@ -430,7 +436,7 @@ func (m *Model) composer(c *Chat, t *thread) []string {
 	if m.selection != nil {
 		bar.rows[len(bar.rows)-1] = low.Render("  Release to copy   Esc cancel")
 	} else if m.nav.focus {
-		bar.rows[len(bar.rows)-1] = low.Render(uiLabel("  ↑↓ browse · Enter open · I inspect · Esc write"))
+		bar.rows[len(bar.rows)-1] = low.Render(uiLabel("  ↑↓ browse · F2 rename · Enter open · Esc write"))
 	}
 	return append(rows, bar.rows...)
 }

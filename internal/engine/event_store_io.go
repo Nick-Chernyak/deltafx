@@ -127,7 +127,7 @@ func writeCursorFile(dir, name string, c *journalCursor, durable bool) error {
 	return profile.Replace(f.Name(), filepath.Join(dir, name))
 }
 
-func loadCursorFile(id, dir, name string, log *os.File, size int64) *journalCursor {
+func loadCursorFile(id, dir, name string, log *os.File, size int64, headOnly bool) *journalCursor {
 	empty := &journalCursor{ID: id}
 	f, err := openJournalReader(filepath.Join(dir, name))
 	if err != nil {
@@ -143,7 +143,21 @@ func loadCursorFile(id, dir, name string, log *os.File, size int64) *journalCurs
 		return empty
 	}
 	var c journalCursor
-	if err = json.Unmarshal(snap.Cursor, &c); err != nil || c.ID != id || c.Seq < 1 || c.Offset <= 0 || c.Offset > size || !matchesAnchor(log, c.Offset, c.Commit) {
+	if headOnly {
+		// If header.json is missing, use the anchored full snapshot without
+		// decoding its message text, image references, or saved tool results.
+		head := struct {
+			*journalCursor
+			State struct {
+				Meta map[string]json.RawMessage `json:"meta"`
+			} `json:"state"`
+		}{journalCursor: &c}
+		err = json.Unmarshal(snap.Cursor, &head)
+		c.State.Meta = head.State.Meta
+	} else {
+		err = json.Unmarshal(snap.Cursor, &c)
+	}
+	if err != nil || c.ID != id || c.Seq < 1 || c.Offset <= 0 || c.Offset > size || !matchesAnchor(log, c.Offset, c.Commit) {
 		return empty
 	}
 	c.lastSnapshot = c.Seq
@@ -159,10 +173,10 @@ func replayEventFile(f *os.File, dir, id string, headOnly bool) (*journalCursor,
 	}
 	var c *journalCursor
 	if headOnly {
-		c = loadCursorFile(id, dir, "header.json", f, st.Size())
+		c = loadCursorFile(id, dir, "header.json", f, st.Size(), true)
 	}
 	if c == nil || c.Seq == 0 {
-		c = loadCursorFile(id, dir, "snapshot.json", f, st.Size())
+		c = loadCursorFile(id, dir, "snapshot.json", f, st.Size(), headOnly)
 	}
 	return replayEventTail(f, st.Size(), c, headOnly)
 }

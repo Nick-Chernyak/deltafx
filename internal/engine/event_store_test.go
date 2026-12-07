@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
@@ -24,6 +25,74 @@ func newJournalFixture(t *testing.T) (journal, string) {
 		t.Fatal(err)
 	}
 	return j, dir
+}
+
+func TestRenameSavedCommitsMetadataWithoutOpeningAttachmentsOrReplacingSnapshot(t *testing.T) {
+	j, dir := newJournalFixture(t)
+	read := func(path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	header := filepath.Join(dir, "header.json")
+	earlyHeader := read(header)
+	body := []byte("durable screenshot")
+	image := Image{Data: base64.StdEncoding.EncodeToString(body), MIME: "image/png"}
+	j.Messages = append(j.Messages, conversation.Message{Role: "user", Text: "before rename", Images: []Image{image}})
+	if err := saveJournal(&j); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 128; i++ {
+		if err := appendJournalDraft(&j, "x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snapshotPath := filepath.Join(dir, "snapshot.json")
+	before := read(snapshotPath)
+	// Force header replay across a snapshot boundary. A partial cursor must
+	// still never checkpoint itself as a complete transcript.
+	if err := os.WriteFile(header, earlyHeader, 0600); err != nil {
+		t.Fatal(err)
+	}
+	blob := filepath.Join(dir, "blobs", contentDigest(body))
+	if err := os.Rename(blob, blob+".offline"); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameSaved(j.ID, j.Workspace, j.Provider, "new title"); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(read(snapshotPath), before) {
+		t.Fatal("metadata-only rename replaced the full transcript snapshot")
+	}
+	log := read(filepath.Join(dir, "events.jsonl"))
+	var tx eventRecord
+	if err := json.Unmarshal(log[j.cursor.Offset:], &tx); err != nil || tx.Seq != j.cursor.Seq+1 || len(tx.Events) != 1 || tx.Events[0].Type != "session.set" ||
+		len(tx.Events[0].Set) != 2 || string(tx.Events[0].Set["title"]) != `"new title"` || string(tx.Events[0].Set["named"]) != "true" {
+		t.Fatalf("unexpected rename transaction: %+v, %v", tx, err)
+	}
+	if err := os.Remove(header); err != nil {
+		t.Fatal(err)
+	}
+	f, err := openJournalReader(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor, err := replayEventFile(f, dir, j.ID, true)
+	f.Close()
+	if err != nil || cursor.lastSnapshot != 128 || len(cursor.State.Messages) != 0 || cursor.State.Draft != "" || string(cursor.State.Meta["title"]) != `"new title"` {
+		t.Fatal("snapshot fallback must reconstruct only the latest metadata", err)
+	}
+	if err := os.Rename(blob+".offline", blob); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := readJournal(j.ID)
+	if err != nil || !saved.Named || saved.Title != "new title" || saved.Draft != j.Draft || len(saved.Messages) != 1 ||
+		saved.Messages[0].Text != "before rename" || len(saved.Messages[0].Images) != 1 || saved.Messages[0].Images[0] != image {
+		t.Fatal("could not restore the full renamed chat", err)
+	}
 }
 
 func TestEventStoreAppendsOnlyChangedPayload(t *testing.T) {

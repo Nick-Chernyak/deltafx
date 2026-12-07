@@ -122,7 +122,7 @@ func setDraft(t *thread, text string) {
 func opensPicker(name string) bool {
 	switch name {
 	case "model", "effort", "permissions", "settings", "history", "resume", "chats", "workspace",
-		"details", "keys", "new", "provider", "login", "theme", "copy", "image":
+		"details", "keys", "new", "provider", "login", "theme", "copy", "image", "rename":
 		return true
 	}
 	return false

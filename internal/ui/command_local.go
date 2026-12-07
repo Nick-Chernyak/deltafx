@@ -53,18 +53,15 @@ func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 				if other := m.threads[chat.ID]; other != nil && other.busy {
 					title += " · working"
 				}
-				choices.Options = append(choices.Options, engine.ConfigValue{Value: chat.ID, Name: workName(w.Path) + " / " + title, Description: chat.Provider})
+				choices.Options = append(choices.Options, engine.ConfigValue{Value: chat.ID, Name: w.displayName() + " / " + title, Description: chat.Provider})
 			}
 		}
 		m.chooseSetting(c.ID, choices)
-	case "mods", "hooks", "allowlist", "agents", "session", "status", "stats", "doctor", "version", "fork", "shell", "rename", "compact":
+	case "rename":
+		return m.beginRename(tabRef{m.workspace().ID, c.ID}, arg)
+	case "mods", "hooks", "allowlist", "agents", "session", "status", "stats", "doctor", "version", "fork", "shell", "compact":
 		if m.act.Direct == nil {
 			t.status = "Harness unavailable."
-			return nil
-		}
-		if name == "rename" && arg == "" {
-			setDraft(t, "/rename ")
-			t.status = "Enter the new chat title."
 			return nil
 		}
 		return m.runLocal(c.ID, "/"+name, func() (string, error) { return m.act.Direct(c.ID, name, arg) })
@@ -78,7 +75,7 @@ func (m *Model) workspaceSlash(arg string) tea.Cmd {
 	case "":
 		choices := ConfigOption{ID: "workspaces", Name: "Switch workspace", CurrentValue: m.state.ActiveWorkspace}
 		for _, w := range m.state.Workspaces {
-			choices.Options = append(choices.Options, engine.ConfigValue{Value: w.ID, Name: workName(w.Path), Description: w.Path})
+			choices.Options = append(choices.Options, engine.ConfigValue{Value: w.ID, Name: w.displayName(), Description: w.Path})
 		}
 		m.chooseSetting("", choices)
 	case "list":
@@ -88,10 +85,18 @@ func (m *Model) workspaceSlash(arg string) tea.Cmd {
 			if w.ID == m.state.ActiveWorkspace {
 				prefix = uiLabel("› ")
 			}
-			lines = append(lines, fmt.Sprintf("%s%s · %d chats", prefix, w.Path, len(w.Chats)))
+			location := line(w.Path)
+			if w.Title != "" {
+				location = w.displayName() + " · " + location
+			}
+			lines = append(lines, fmt.Sprintf("%s%s · %d chats", prefix, location, len(w.Chats)))
 		}
 		lines = append(lines, "", "Ctrl+O opens a folder. Each chat uses its own workspace root.")
 		m.showOutput("Workspaces", strings.Join(lines, "\n"))
+	case "rename":
+		if w := m.workspace(); w != nil {
+			return m.beginRename(tabRef{workspace: w.ID}, rest)
+		}
 	case "add", "open":
 		p := strings.Trim(strings.TrimSpace(rest), "\"")
 		if p == "" {
@@ -101,7 +106,7 @@ func (m *Model) workspaceSlash(arg string) tea.Cmd {
 			return func() tea.Msg { state, err := m.act.AddWorkspace(p); return changed{state, err} }
 		}
 	default:
-		m.status = "Use /workspace list or /workspace add <folder>. Use Ctrl+K to close a workspace."
+		m.status = "Use /workspace list, /workspace rename or /workspace add <folder>. Ctrl+K closes a workspace."
 	}
 	return nil
 }

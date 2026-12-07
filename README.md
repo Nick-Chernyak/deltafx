@@ -31,6 +31,7 @@ Ctrl+click a web link in Windows Terminal to open it. Terminals without hyperlin
 | Open a workspace / cycle workspaces | Ctrl+O / Ctrl+B or F6 |
 | Hide or show the sidebar / focus the workspace list | F3 / Ctrl+N |
 | Open the highlighted chat / read its full title and workspace path | Enter / I in the workspace list |
+| Rename a workspace or chat | Press Ctrl+N, highlight its row and press F2. Enter saves the new name and Esc cancels. In the active chat you can also use `/rename` or `/workspace rename`. Workspace names are labels for project folders. |
 | Move through the sidebar / fold a workspace | ↑↓ or J/K / ←→ or H/L |
 | Open a chat / cycle chats | Ctrl+T / Tab or Shift+Tab |
 | Paste screenshots, copied image files or clipboard text | Ctrl+V in Windows Terminal. Alt+V, F4 or a click on **F4 paste** also reads the Windows clipboard. Paste again to add another picture. |
@@ -105,7 +106,7 @@ A chat already open in another window shows a saved snapshot. Press **F5** to tr
 
 The twelve names advertised by the reference FX terminal all have execution paths here. Tools share names across the two projects, but some contracts differ. A few examples:
 
-| Area | In Δf 0.7.1 | Remaining differences |
+| Area | In Δf 0.7.2 | Remaining differences |
 | --- | --- | --- |
 | Agent and subscriptions | Go owns the turn, proposals, review, execution, result and replay. Claude Code and Codex both work. | Provider-specific transports, retry rules, token accounting and context packing differ. |
 | Files, shell and workers | Five workspace file tools, scoped `AGENTS.md`, paged grep with match totals, tracked file undo, persistent native PowerShell, monitors and named workers. | File tools edit inside the workspace. The parent chat handles external reads. Workers follow the parent’s review policy and route any human prompt to the owning chat. OS sandbox profiles and idle model turns for monitor output remain open. |

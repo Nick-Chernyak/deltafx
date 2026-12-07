@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 func sessionDir(id string) (string, error) {
@@ -48,6 +49,16 @@ func saveSessionHead(j *journal) {
 func loadSessionHead(id string) (sessionHead, error) {
 	j, err := readEventHead(id)
 	return sessionHead{Summary: j.Summary, Mode: j.Mode, AgentName: j.AgentName, Children: j.Children}, err
+}
+
+// SavedName resolves an explicit name from the journal even if the process
+// stopped between saving it and updating its cached label in tabs.json.
+func SavedName(id, workspace, provider string) (string, bool) {
+	head, err := loadSessionHead(id)
+	if err != nil || !head.Named || !strings.EqualFold(head.Workspace, workspace) || head.Provider != provider {
+		return "", false
+	}
+	return head.Title, true
 }
 
 func sessionBytes(id string) (int64, error) {

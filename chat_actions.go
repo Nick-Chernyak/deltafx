@@ -4,8 +4,66 @@ import (
 	"errors"
 
 	"deltafx/internal/engine"
+	"deltafx/internal/profile"
 	"deltafx/internal/ui"
 )
+
+func (a *app) rename(workspace, id, title string) (ui.State, error) {
+	title, err := profile.DisplayTitle(title)
+	if err != nil {
+		return ui.State{}, err
+	}
+	if id == "" {
+		st, err := a.store.RenameWorkspace(workspace, title)
+		return screenState(st), err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.ctx.Err(); err != nil {
+		return ui.State{}, err
+	}
+	st, err := a.store.Read()
+	if err != nil {
+		return ui.State{}, err
+	}
+	w, c, found := st.FindChat(id)
+	if !found || w.ID != workspace {
+		return ui.State{}, errors.New("chat does not belong to this workspace")
+	}
+	p := a.chats[id]
+	switch {
+	case p != nil && (p.loading || p.working):
+		return ui.State{}, errors.New("wait for the current turn to finish")
+	case p != nil && p.client != nil:
+		err = p.client.Rename(title)
+	case c.Session != "":
+		err = engine.RenameSaved(c.Session, w.Path, c.Provider, title)
+	default:
+		var client *engine.Client
+		active := st.ActiveWorkspace == w.ID && w.ActiveChat == id
+		if active {
+			client, err = a.open(w, &c)
+		} else {
+			client, err = a.openWithEmitter(w, &c, nil)
+		}
+		if err == nil {
+			if active {
+				a.chats[id] = &chatProcess{client: client}
+			} else {
+				defer client.Close()
+			}
+			err = client.Rename(title)
+		}
+	}
+	if err != nil {
+		return ui.State{}, err
+	}
+	if err = a.store.Rename(id, title); err != nil {
+		return ui.State{}, err
+	}
+	st, err = a.store.Read()
+	return screenState(st), err
+}
 
 // The UI confirms the selected tab. The controller resolves its immutable ID
 // again under the same lock used for starting turns and closing tabs.

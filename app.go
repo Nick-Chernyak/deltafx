@@ -42,7 +42,7 @@ func newApp(store *catalog.Store, exe string) *app {
 func screenState(st catalog.State) ui.State {
 	state := ui.State{ActiveWorkspace: st.ActiveWorkspace}
 	for _, w := range st.Workspaces {
-		ws := ui.Workspace{ID: w.ID, Path: w.Path, ActiveChat: w.ActiveChat}
+		ws := ui.Workspace{ID: w.ID, Path: w.Path, Title: w.Title, ActiveChat: w.ActiveChat}
 		for _, c := range w.Chats {
 			ws.Chats = append(ws.Chats, ui.Chat{ID: c.ID, Title: c.Title, Provider: c.Provider})
 		}
@@ -63,6 +63,7 @@ func (a *app) actions() ui.Actions {
 		},
 		UndoPreview: a.previewUndo,
 		DeleteChat:  a.deleteChat,
+		Rename:      a.rename,
 		AddWorkspace: func(path string) (ui.State, error) {
 			s, err := a.store.Workspace(path, "claude")
 			return screenState(s), err
@@ -105,6 +106,10 @@ func (a *app) info(id string) (catalog.Workspace, catalog.Chat, error) {
 
 // open attaches the saved session to this tab before accepting its first prompt.
 func (a *app) open(w catalog.Workspace, c *catalog.Chat) (*engine.Client, error) {
+	return a.openWithEmitter(w, c, a.chatEmitter(c.ID))
+}
+
+func (a *app) openWithEmitter(w catalog.Workspace, c *catalog.Chat, emit func(engine.Event)) (*engine.Client, error) {
 	if c.Legacy != "" && c.Session == "" {
 		session, err := engine.ImportLegacy(c.Legacy, w.Path, c.Provider, c.Title)
 		if err != nil {
@@ -118,7 +123,7 @@ func (a *app) open(w catalog.Workspace, c *catalog.Chat) (*engine.Client, error)
 	if c.Session == "" {
 		var own *engine.Client
 		id, err := a.store.Claim(c.ID, func() (string, error) {
-			cli, err := engine.Open(a.ctx, c.Provider, w.Path, "", a.chatEmitter(c.ID))
+			cli, err := engine.Open(a.ctx, c.Provider, w.Path, "", emit)
 			if err != nil {
 				return "", err
 			}
@@ -137,7 +142,7 @@ func (a *app) open(w catalog.Workspace, c *catalog.Chat) (*engine.Client, error)
 			return own, nil
 		}
 	}
-	return engine.Open(a.ctx, c.Provider, w.Path, c.Session, a.chatEmitter(c.ID))
+	return engine.Open(a.ctx, c.Provider, w.Path, c.Session, emit)
 }
 
 func (a *app) chatEmitter(id string) func(engine.Event) {
@@ -177,6 +182,27 @@ func (a *app) activate(id string) error {
 		viewing := errors.Is(err, engine.ErrSessionInUse)
 		if viewing {
 			err = engine.ViewSnapshot(c.Session, w.Path, c.Provider, a.chatEmitter(id))
+		}
+		// The journal owns an explicit title. Repair just this tab if its
+		// catalog write was interrupted or another window renamed it.
+		if err == nil {
+			var title string
+			var named bool
+			if client != nil {
+				title, named = client.ManualTitle()
+			} else if viewing {
+				title, named = engine.SavedName(c.Session, w.Path, c.Provider)
+			}
+			if named && title != c.Title {
+				if client != nil {
+					// Only the writer can repair the cache. A read-only view
+					// could already have been superseded by another rename.
+					if e := a.store.Rename(id, title); e != nil {
+						a.emit(ui.Event{ChatID: id, Kind: "notice", Text: "Could not update tab title: " + e.Error()})
+					}
+				}
+				a.emit(ui.Event{ChatID: id, Kind: "title", Text: title})
+			}
 		}
 		if err != nil && c.Pending && errors.Is(err, engine.ErrSessionMissing) {
 			err = a.store.ForgetPending(id, c.Session)
@@ -259,6 +285,9 @@ func (a *app) send(id, text string, pics []images.Image) error {
 		}
 		if turnErr == nil && c.Title == "New chat" {
 			title := chatTitle(text, len(pics))
+			if manual, ok := client.ManualTitle(); ok {
+				title = manual
+			}
 			if err := a.store.Name(id, title); err != nil {
 				a.emit(ui.Event{ChatID: id, Kind: "notice", Text: "Could not save chat title: " + err.Error()})
 			} else {

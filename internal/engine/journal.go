@@ -23,6 +23,7 @@ type Summary struct {
 	Provider  string    `json:"provider"`
 	Workspace string    `json:"workspace"`
 	Title     string    `json:"title"`
+	Named     bool      `json:"named,omitempty"`
 	Updated   time.Time `json:"updated"`
 	Model     string    `json:"model,omitempty"`
 	Effort    string    `json:"effort,omitempty"`

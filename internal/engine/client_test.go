@@ -25,6 +25,23 @@ func testWorkspace(t *testing.T) string {
 	return t.TempDir()
 }
 
+func TestExplicitDefaultTitleSurvivesFirstTurn(t *testing.T) {
+	dir := testWorkspace(t)
+	c := openTestChat(t, dir, "", nil)
+	if err := c.Rename("New chat"); err != nil {
+		t.Fatal(err)
+	}
+	c.complete = func(context.Context, conversation.Request, func(string)) (conversation.Reply, error) {
+		return conversation.Reply{Text: "done"}, nil
+	}
+	if err := c.Prompt(context.Background(), "Would normally become the title", nil); err != nil {
+		t.Fatal(err)
+	}
+	if name, ok := SavedName(c.ID, dir, "codex"); !ok || name != "New chat" {
+		t.Fatalf("autonaming replaced an explicit title: %q, %v", name, ok)
+	}
+}
+
 func TestFinalTextReconcilesStream(t *testing.T) {
 	for _, tt := range []struct {
 		final, stream, want, status string

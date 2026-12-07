@@ -36,6 +36,7 @@ type journalCursor struct {
 	Updated      time.Time  `json:"updated"`
 	State        eventState `json:"state"`
 	lastSnapshot int64
+	headOnly     bool
 }
 
 // The common case is a single operation. Multiple changes made by one save
@@ -287,10 +288,12 @@ func (c *journalCursor) materialize(dir string, headOnly bool) (journal, error) 
 		return j, err
 	}
 	j.Updated = c.Updated
+	j.cursor = c
 	if headOnly {
+		c.headOnly = true
+		c.State = eventState{Meta: c.State.Meta}
 		return j, nil
 	}
-	j.cursor = c
 	j.Draft = c.State.Draft
 	j.Changes = slices.Clone(c.State.Changes)
 	j.Usage = slices.Clone(c.State.Usage)
@@ -387,6 +390,9 @@ func persistEvents(j *journal, extra []sessionEvent) error {
 	if len(ops) == 0 {
 		return nil
 	}
+	if current.headOnly && (len(ops) != 1 || ops[0].Type != "session.set") {
+		return errors.New("incomplete journal may only update session metadata")
+	}
 	next := *current
 	next.Seq++
 	next.Commit = makeID()
@@ -423,7 +429,7 @@ func persistEvents(j *journal, extra []sessionEvent) error {
 	}
 	headChanged := ops[0].Type == "session.set" || ops[0].Type == "session.create"
 	// Geometric spacing keeps snapshot rewrites amortized as a chat grows.
-	if next.Seq-next.lastSnapshot >= max(int64(128), next.lastSnapshot/4) || (current.Seq == 0 && len(next.State.Messages) >= 128) {
+	if !next.headOnly && (next.Seq-next.lastSnapshot >= max(int64(128), next.lastSnapshot/4) || (current.Seq == 0 && len(next.State.Messages) >= 128)) {
 		if writeEventSnapshot(dir, &next) == nil {
 			next.lastSnapshot = next.Seq
 			headChanged = true

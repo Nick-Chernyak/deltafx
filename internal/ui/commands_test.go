@@ -50,8 +50,8 @@ func TestCommandCompletionAndPaletteKeepAttachments(t *testing.T) {
 	}
 	m.commandDialog(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("rename")})
 	m.commandDialog(tea.KeyMsg{Type: tea.KeyEnter})
-	if string(th.draft.text) != "/rename " || len(th.pics) != 1 {
-		t.Fatal(th.draft, th.pics)
+	if m.dialog.kind != "rename" || string(m.dialog.input.text) != "One" || len(th.pics) != 1 {
+		t.Fatal(m.dialog, th.pics)
 	}
 	if len(filterCommands("credits", true)) != 0 {
 		t.Fatal("unported feature was offered")

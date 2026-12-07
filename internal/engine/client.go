@@ -16,6 +16,7 @@ import (
 	"deltafx/internal/conversation"
 	"deltafx/internal/hooks"
 	"deltafx/internal/mcp"
+	"deltafx/internal/profile"
 	"deltafx/internal/providers"
 	"deltafx/internal/terminal"
 )
@@ -682,7 +683,7 @@ func (c *Client) PromptWithSteering(parent context.Context, text string, images 
 			if !queue.closeIfIdle() {
 				continue
 			}
-			if c.j.Title == "New chat" {
+			if c.j.Title == "New chat" && !c.j.Named {
 				c.j.Title = clampText(strings.Join(strings.Fields(text), " "), 54)
 				if c.j.Title == "" {
 					c.j.Title = "Image chat"
@@ -775,12 +776,27 @@ func (c *Client) Rename(title string) error {
 	if c.done != nil {
 		return errors.New("chat is busy")
 	}
-	title = strings.TrimSpace(title)
-	if title == "" || len([]rune(title)) > 160 {
-		return errors.New("choose a title of 1–160 characters")
+	return c.j.rename(title)
+}
+
+func (j *journal) rename(title string) error {
+	title, err := profile.DisplayTitle(title)
+	if err != nil {
+		return err
 	}
-	c.j.Title = title
-	return saveJournal(&c.j)
+	next := *j
+	next.Title, next.Named = title, true
+	if err := saveJournal(&next); err != nil {
+		return err
+	}
+	*j = next
+	return nil
+}
+
+func (c *Client) ManualTitle() (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.j.Title, c.j.Named
 }
 func (c *Client) Fork() (Summary, error) {
 	c.mu.Lock()
