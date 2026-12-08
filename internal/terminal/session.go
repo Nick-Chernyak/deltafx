@@ -72,6 +72,17 @@ type Result struct {
 	Err        error
 }
 
+// PipedPowerShellArgs builds an invocation for a one-shot command. A user
+// profile may redefine Git or Select-Object, so it gets the original script.
+func PipedPowerShellArgs(command string, profile bool) []string {
+	args := []string{"-NoLogo"}
+	if !profile {
+		args = append(args, "-NoProfile")
+		command = gitShellCommand(command)
+	}
+	return append(args, "-NonInteractive", "-Command", command)
+}
+
 func (s *Set) Run(ctx context.Context, dir, command string, tty, profile bool, yield, limit time.Duration, earlyYield <-chan struct{}) (Result, error) {
 	if ctx.Err() != nil {
 		return Result{}, ctx.Err()
@@ -80,16 +91,7 @@ func (s *Set) Run(ctx context.Context, dir, command string, tty, profile bool, y
 		return Result{}, errors.New("enter a command")
 	}
 	exe := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	args := []string{"-NoLogo"}
-	if !profile {
-		args = append(args, "-NoProfile")
-	}
-	if !tty {
-		args = append(args, "-NonInteractive")
-	}
-	if command != "" {
-		args = append(args, "-Command", command)
-	}
+	var args []string
 	label := command
 	if label == "" {
 		label = "PowerShell"
@@ -148,6 +150,8 @@ func (s *Set) Run(ctx context.Context, dir, command string, tty, profile bool, y
 		}
 		args = []string{"/d", "/s", "/c", `""` + exe + `" ` + flags + ` <CONIN$ >CONOUT$ 2>&1"`}
 		exe = filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+	} else {
+		args = PipedPowerShellArgs(command, profile)
 	}
 	proc, err := start(exe, dir, args, entry)
 	if err != nil {

@@ -214,7 +214,8 @@ func (m *Model) runLocal(id, title string, fn func() (string, error)) tea.Cmd {
 
 func (m *Model) commandReceived(v commandResult) tea.Cmd {
 	body := v.body
-	if v.err != nil {
+	// A completed /shell command includes its exit status and captured output.
+	if v.err != nil && (v.title != "/shell" || body == "") {
 		body = v.err.Error()
 	}
 	if m.dialog.kind == "cmd-wait" && m.dialog.serial == v.serial {

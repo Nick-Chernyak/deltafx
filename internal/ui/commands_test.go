@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -10,6 +11,19 @@ import (
 	"deltafx/internal/engine"
 	"deltafx/internal/images"
 )
+
+func TestShellCommandShowsGitDiagnosticOnFailure(t *testing.T) {
+	m := testUI(Actions{Direct: func(id, name, arg string) (string, error) {
+		return "a1b2 · exit status 128\nfatal: invalid regular expression", errors.New("exit status 128")
+	}})
+	setDraft(m.threads["one"], "/shell run git grep '['")
+	cmd := m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	m.Update(cmd())
+	text := string(m.dialog.input.text)
+	if !strings.Contains(text, "exit status 128") || !strings.Contains(text, "invalid regular expression") {
+		t.Fatal(text)
+	}
+}
 
 func TestCommandInputIsLocalAndSkillsRemainPrompts(t *testing.T) {
 	var sent []string

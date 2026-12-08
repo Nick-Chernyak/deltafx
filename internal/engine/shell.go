@@ -102,6 +102,9 @@ func (c *Client) shellRequest(ctx context.Context, r shellRequest, queue *Steeri
 	state := "running"
 	if res.Done {
 		state = "finished"
+		if res.Err != nil && r.Action != "stop" {
+			state = res.Err.Error()
+		}
 	}
 	out := fmt.Sprintf("%s · %s", res.ID, state)
 	if res.Yielded {

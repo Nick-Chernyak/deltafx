@@ -16,6 +16,7 @@ import (
 
 	"deltafx/internal/conversation"
 	"deltafx/internal/skills"
+	"deltafx/internal/terminal"
 	"deltafx/internal/winproc"
 )
 
@@ -220,7 +221,7 @@ func shell(ctx context.Context, workspace, command string) (string, error) {
 		return "", errors.New("empty command")
 	}
 	exe := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	cmd := exec.Command(exe, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command)
+	cmd := exec.Command(exe, terminal.PipedPowerShellArgs(command, false)...)
 	cmd.Dir = workspace
 	var output boundedOutput
 	cmd.Stdout = &output
