@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/charmbracelet/lipgloss"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/term"
 	"github.com/yuin/goldmark/ast"
@@ -25,9 +26,8 @@ var inlineParser = parser.NewParser(
 
 var terminalLinks = supportsLinks(term.IsTerminal(os.Stdout.Fd()), os.Getenv("TERM"), os.Getenv("WT_SESSION"), os.Getenv("TERM_PROGRAM"))
 
-// Model-supplied escape sequences are stripped before inline rendering. Only
-// our own SetHyperlink/ResetHyperlink controls can be present at this point.
-var linkBoundary = regexp.MustCompile(`\x1b\]8;;[^\a]*\a|\n`)
+// These are the style and link sequences emitted by our inline renderer.
+var inlineBoundary = regexp.MustCompile(`\x1b\[[0-9;:]*m|\x1b\]8;;[^\a]*\a|\n`)
 
 func supportsLinks(tty bool, termName, wtSession, program string) bool {
 	if !tty || strings.EqualFold(termName, "dumb") {
@@ -112,25 +112,37 @@ func renderLink(label, target string) string {
 	return label + " (" + target + ")"
 }
 
-// Each line can be clipped, selected or redrawn on its own. Restore OSC 8
-// state at physical row boundaries so links never cover gutters or other cells.
+// The sidebar and indentation are inserted between physical rows. Close any
+// active styles before the break and restore them inside the next text row.
 func wrapInline(s string, width int) string {
 	rows := ansi.Wrap(s, width, "")
-	if !strings.Contains(rows, "\x1b]8;") || !strings.Contains(rows, "\n") {
+	if !strings.Contains(rows, "\x1b") || !strings.Contains(rows, "\n") {
 		return rows
 	}
-	open := ""
-	return linkBoundary.ReplaceAllStringFunc(rows, func(boundary string) string {
-		switch boundary {
-		case "\n":
-			if open != "" {
-				return ansi.ResetHyperlink() + "\n" + open
+	p := ansi.GetParser()
+	defer ansi.PutParser(p)
+	var style uv.Style
+	var link string
+	return inlineBoundary.ReplaceAllStringFunc(rows, func(seq string) string {
+		switch {
+		case seq == "\n":
+			end, start := "", ""
+			if !style.IsZero() {
+				end, start = ansi.ResetStyle, style.String()
 			}
-		case ansi.ResetHyperlink():
-			open = ""
+			if link != "" {
+				end += ansi.ResetHyperlink()
+				start = link + start
+			}
+			return end + "\n" + start
+		case ansi.HasCsiPrefix(seq):
+			ansi.DecodeSequence(seq, 0, p)
+			uv.ReadStyle(p.Params(), &style)
+		case seq == ansi.ResetHyperlink():
+			link = ""
 		default:
-			open = boundary
+			link = seq
 		}
-		return boundary
+		return seq
 	})
 }
