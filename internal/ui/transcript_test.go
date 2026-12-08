@@ -2,12 +2,122 @@ package ui
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
+	"deltafx/internal/themes"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
+
+func TestAuthorTintFollowsTranscriptRole(t *testing.T) {
+	t.Setenv("DFX_HOME", t.TempDir())
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("DFX_BACKGROUND", "dark")
+	testTerminalLinks(t, true)
+	profile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	m := New(State{ActiveWorkspace: "w", Workspaces: []Workspace{{ID: "w", ActiveChat: "chat", Chats: []Chat{{
+		ID: "chat", Messages: []Message{
+			{"user", "Привет 界 👋🏽\nследующая строка с переносом"},
+			{"assistant", "› цитата **важно** [docs](https://example.com)"},
+		},
+	}}}}}, Actions{})
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(profile)
+		m.setTheme("fx", themes.Palette{})
+	})
+	th := m.threads["chat"]
+	m.startPrompt(th, savedDraft{editor: editor{text: []rune("новый промпт")}})
+	m.record(Event{ChatID: "chat", Kind: "user", MessageID: "replayed", Text: "восстановлен"})
+	m.record(Event{ChatID: "chat", Kind: "text", MessageID: "stream", Text: "› фрагмент"})
+	m.record(Event{ChatID: "chat", Kind: "text", MessageID: "stream", Text: " два"})
+	m.record(Event{ChatID: "chat", Kind: "tool", ToolID: "read", Status: "failed", Text: "read_file\n› отказ"})
+	m.record(Event{ChatID: "chat", Kind: "error", Text: "› сбой"})
+	p := themes.Palette{}
+	m.setTheme("custom", p)
+	const width = 24
+	base := make([][]string, len(th.entries))
+	for i := range th.entries {
+		base[i] = slices.Clone(th.entries[i].rows(width))
+	}
+	if !strings.HasPrefix(base[0][0], "  "+accent.Render(uiLabel("›"))+" "+bold.Render("Привет 界 👋🏽")) ||
+		!strings.Contains(strings.Join(base[1], ""), ansi.SetHyperlink("https://example.com")) {
+		t.Fatal("legacy prompt or Markdown link missing", base[:2])
+	}
+	for _, tint := range []string{"#A5BCCF", "#CCA4A8"} {
+		p.UserForeground = tint
+		sequence := termenv.TrueColor.Color(tint).Sequence(false)
+		m.setTheme("custom", p)
+		for i := range th.entries {
+			e := &th.entries[i]
+			rows := e.rows(width)
+			if e.Role != "user" {
+				if !slices.Equal(rows, base[i]) {
+					t.Fatalf("%s changed when only the author tint changed: %q", e.Role, rows)
+				}
+				continue
+			}
+			for j, row := range rows {
+				plainRow := ansi.Strip(row)
+				if plainRow != ansi.Strip(base[i][j]) {
+					t.Fatalf("wrap, glyph or content changed: %q vs %q", row, base[i][j])
+				}
+				if row == "" {
+					continue
+				}
+				wantSpans := 1
+				if j == 0 {
+					wantSpans++ // prompt glyph and body
+				}
+				if strings.Count(row, sequence) != wantSpans || !strings.HasSuffix(row, "\x1b[0m") {
+					t.Fatalf("missing tint or row reset: %q", row)
+				}
+			}
+		}
+	}
+}
+
+func TestAuthorTintRepaintsFrozenSelectionAndViewport(t *testing.T) {
+	t.Setenv("DFX_HOME", t.TempDir())
+	t.Setenv("DFX_BACKGROUND", "dark")
+	t.Setenv("NO_COLOR", "")
+	profile := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	m := testUI(Actions{})
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(profile)
+		m.setTheme("fx", themes.Palette{})
+	})
+	const first, second = "#A5BCCF", "#CCA4A8"
+	previous := termenv.TrueColor.Color(first).Sequence(false)
+	current := termenv.TrueColor.Color(second).Sequence(false)
+	m.setTheme("custom", themes.Palette{UserForeground: first})
+	th := m.threads["one"]
+	m.record(Event{ChatID: "one", Kind: "user", Text: "Привет"})
+	m.record(Event{ChatID: "one", Kind: "text", Text: "принято", MessageID: "reply"})
+	m.reuseTranscript = true
+	m.transcript(th, 60, 12)
+	s := newSelection("one", th, 60)
+	m.selection = s
+	s.start, s.end = cell{0, 4}, cell{0, 6}
+	text := s.text()
+	m.record(Event{ChatID: "one", Kind: "text", Text: " позже", MessageID: "reply"})
+	m.setTheme("custom", themes.Palette{UserForeground: second})
+	frame := strings.Join(s.visible(12), "\n")
+	if m.selection != s || s.text() != text || text != "При" ||
+		!strings.Contains(frame, current) || strings.Contains(frame, previous) ||
+		strings.Contains(frame, "позже") || !strings.Contains(frame, "\x1b[7mПри") {
+		t.Fatalf("selected text or frozen view changed: %q, %q", s.text(), frame)
+	}
+	live := strings.Join(m.transcript(th, 60, 12), "\n")
+	if !strings.Contains(live, current) || !strings.Contains(live, "принято позже") {
+		t.Fatalf("cached viewport did not repaint: %q", live)
+	}
+}
 
 func TestInlineGroupsKeepOrderAndInspectorOutput(t *testing.T) {
 	m := testUI(Actions{})

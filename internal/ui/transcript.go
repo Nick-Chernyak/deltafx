@@ -5,6 +5,24 @@ import (
 	"slices"
 )
 
+func clearTranscriptRows(entries []entry) {
+	for i := range entries {
+		entries[i].cacheLines = nil
+	}
+}
+
+func (m *Model) restyleTranscript() {
+	m.transcriptCache = visibleTranscript{}
+	for _, t := range m.threads {
+		clearTranscriptRows(t.entries)
+	}
+	if s := m.selection; s != nil {
+		// The live thread can change while the user is dragging.
+		clearTranscriptRows(s.entries)
+		s.lines = selectableRows(&thread{entries: s.entries}, s.width)
+	}
+}
+
 func (e *entry) groupable() bool {
 	if e.Role != "tool" || (e.status != "completed" && e.status != "finished") {
 		return false

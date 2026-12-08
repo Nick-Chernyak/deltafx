@@ -57,6 +57,8 @@ The FX manifest accepts `name`, `version`, `description`, `providers` and `mcp` 
 
 For a theme you own, place the JSON in `%APPDATA%\deltafx\themes`. Your copy wins over the same name in a bundle. Two enabled bundles claiming the same name cancel each other out. The shipped palettes are `geist`, `breadbin`, `dotmatrix` and `beige`, each with the original FX light and dark colors. Choose `off` for terminal colors.
 
+Set `"user.foreground": "#A5BCCF"` in the theme’s `colors` object to tint draft text and sent prompts. Users can override that color independently in `/theme` under **User text color**.
+
 ## What gets trusted
 
 Add and update preview the source, Git commit where applicable, SHA-256, assets and declared endpoints. Check scripts, binaries, supplied prompts and remote hosts before approving a package. A stdio MCP server runs with your Windows account. The selected model provider receives the conversation. Permissions for the agent to invoke MCP tools still apply.

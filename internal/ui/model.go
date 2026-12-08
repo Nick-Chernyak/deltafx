@@ -221,6 +221,7 @@ type Model struct {
 	transcriptCache visibleTranscript
 	console         *consoleInput
 	themeName       string
+	userTone        string
 	clock           func() time.Time
 	alarm           *motionAlarm
 	stopGesture     stopGesture

@@ -26,6 +26,8 @@ Set `$env:DFX_ASCII='1'` before launching to use ASCII interface markers. A `TER
 
 In the sidebar, ▎ marks the open chat. The highlighted row follows the keyboard. A folded workspace shows its highest-priority chat status on the right. Press **I** on a row for its full name, path and status. If the detected colors are hard to read, set `$env:DFX_BACKGROUND='light'` or `'dark'` to match your terminal.
 
+Open `/theme` and choose **User text color** to tint your draft, its caret, and your messages in chat history. Choose Frost, Sage, Bone, Lilac, Rose, or Mono. You can also use `/theme user frost` directly. The setting is saved with your base theme. Choose **Theme default** or run `/theme user default` to restore its original prompt colors.
+
 The rotating triangle marks a running turn. A pending permission request shows a steady or gently pulsing Δ. After a successful turn, a brief highlight settles on its tool summary or the ready status. A tool group shows elapsed time when Δf observed each call start and finish.
 
 Δf follows the Windows animation setting. Set `$env:DFX_REDUCED_MOTION='1'` for steady indicators, or `'0'` to enable motion when the terminal supports color. `NO_COLOR=1` and `/theme off` also keep the indicators steady.

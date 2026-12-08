@@ -140,7 +140,13 @@ func (m *Model) applyChoice(id, key, value string) tea.Cmd {
 	}
 	switch key {
 	case "theme":
+		if value == "@user" {
+			m.chooseUserTone(id)
+			return nil
+		}
 		return m.selectTheme(id, value)
+	case "user-tone":
+		return m.selectTheme(id, "user "+value)
 	case "confirm-undo":
 		m.dialog = dialog{}
 		if value == "keep" || m.act.Direct == nil {

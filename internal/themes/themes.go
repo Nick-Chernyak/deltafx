@@ -2,6 +2,7 @@
 package themes
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -91,7 +92,12 @@ func List() ([]Choice, error) {
 	return choices, errors.Join(err, modErr)
 }
 
-type Palette struct{ Accent, Heading, Code, Dim, Hint, Warning, Success, Error, Rule, Panel, Selection, SelectedText string }
+type Palette struct {
+	Accent, Heading, Code, Dim, Hint     string
+	Warning, Success, Error              string
+	Rule, Panel, Selection, SelectedText string
+	UserForeground                       string
+}
 
 func validHex(s string) string {
 	if !strings.HasPrefix(s, "#") {
@@ -138,18 +144,21 @@ func parse(data []byte) (Palette, error) {
 		}
 		return ""
 	}
-	p := Palette{Accent: read(false, "accent", "user_card_marker", "focusBorder", "button.background", "link", "textLink.foreground"),
-		Heading:      read(false, "heading", "agent_2", "textLink.foreground", "editor.foreground", "foreground"),
-		Code:         read(false, "inline_code", "terminal.ansiCyan", "editor.foreground", "foreground"),
-		Dim:          read(false, "dim", "statusline", "editorLineNumber.foreground", "descriptionForeground", "editor.foreground"),
-		Hint:         read(false, "hint", "system_notice_text", "editor.foreground", "foreground"),
-		Warning:      read(false, "warning", "editorWarning.foreground", "terminal.ansiYellow"),
-		Success:      read(false, "success", "task_completed", "green", "terminal.ansiGreen"),
-		Error:        read(false, "error", "red", "editorError.foreground", "terminal.ansiRed"),
-		Rule:         read(false, "rule", "divider", "panel.border", "editorGroup.border", "editorLineNumber.foreground"),
-		Panel:        read(true, "approval_button_inactive", "sideBar.background", "editor.lineHighlightBackground", "editor.background"),
-		Selection:    read(true, "selected_completion", "list.activeSelectionBackground", "editor.selectionBackground"),
-		SelectedText: read(false, "selected_completion", "list.activeSelectionForeground", "editor.foreground")}
+	p := Palette{
+		UserForeground: read(false, "user.foreground"),
+		Accent:         read(false, "accent", "user_card_marker", "focusBorder", "button.background", "link", "textLink.foreground"),
+		Heading:        read(false, "heading", "agent_2", "textLink.foreground", "editor.foreground", "foreground"),
+		Code:           read(false, "inline_code", "terminal.ansiCyan", "editor.foreground", "foreground"),
+		Dim:            read(false, "dim", "statusline", "editorLineNumber.foreground", "descriptionForeground", "editor.foreground"),
+		Hint:           read(false, "hint", "system_notice_text", "editor.foreground", "foreground"),
+		Warning:        read(false, "warning", "editorWarning.foreground", "terminal.ansiYellow"),
+		Success:        read(false, "success", "task_completed", "green", "terminal.ansiGreen"),
+		Error:          read(false, "error", "red", "editorError.foreground", "terminal.ansiRed"),
+		Rule:           read(false, "rule", "divider", "panel.border", "editorGroup.border", "editorLineNumber.foreground"),
+		Panel:          read(true, "approval_button_inactive", "sideBar.background", "editor.lineHighlightBackground", "editor.background"),
+		Selection:      read(true, "selected_completion", "list.activeSelectionBackground", "editor.selectionBackground"),
+		SelectedText:   read(false, "selected_completion", "list.activeSelectionForeground", "editor.foreground"),
+	}
 	if p == (Palette{}) {
 		return Palette{}, errors.New("no supported FX or VS Code interface colors")
 	}
@@ -194,30 +203,95 @@ func Resolve(name string, light bool) (Palette, error) {
 	}
 	return Palette{}, errors.Join(fmt.Errorf("unknown theme %q", name), listErr)
 }
-func Selected() (string, error) {
+
+// Selection stores an optional author tint independently of the base theme.
+type Selection struct {
+	Theme    string `json:"theme"`
+	UserTone string `json:"userTone,omitempty"`
+}
+
+var userTones = [...]struct{ name, dark, light string }{
+	{"frost", "#A5BCCF", "#3C5972"},
+	{"sage", "#A3BFB5", "#42685B"},
+	{"bone", "#D1BA98", "#75562D"},
+	{"lilac", "#B9ADD3", "#62527E"},
+	{"rose", "#CCA4A8", "#824D59"},
+	{"mono", "#F5F5F5", "#171717"},
+}
+
+func UserTones() []string {
+	names := make([]string, len(userTones))
+	for i, t := range userTones {
+		names[i] = t.name
+	}
+	return names
+}
+
+func (s Selection) authorColor(light bool) (string, error) {
+	if !validName.MatchString(s.Theme) {
+		return "", errors.New("invalid theme name")
+	}
+	if s.UserTone == "" {
+		return "", nil
+	}
+	for _, tone := range userTones {
+		if tone.name == s.UserTone {
+			if light {
+				return tone.light, nil
+			}
+			return tone.dark, nil
+		}
+	}
+	return "", fmt.Errorf("unknown user tone %q", s.UserTone)
+}
+
+func ResolveSelection(s Selection, light bool) (Palette, error) {
+	color, err := s.authorColor(light)
+	if err != nil {
+		return Palette{}, err
+	}
+	p, err := Resolve(s.Theme, light)
+	if err == nil && color != "" && s.Theme != "off" {
+		p.UserForeground = color
+	}
+	return p, err
+}
+
+func ReadSelection() (Selection, error) {
 	dir, err := profile.Dir()
 	if err != nil {
-		return "", err
+		return Selection{}, err
 	}
 	data, err := os.ReadFile(filepath.Join(dir, "theme.json"))
 	if errors.Is(err, fs.ErrNotExist) {
-		return "fx", nil
+		return Selection{Theme: "fx"}, nil
 	}
 	if err != nil {
-		return "", err
+		return Selection{}, err
 	}
-	var n string
-	if err = json.Unmarshal(data, &n); err != nil {
-		return "", err
+	var s Selection
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
+		err = json.Unmarshal(data, &s)
+	} else {
+		err = json.Unmarshal(data, &s.Theme)
 	}
-	if !validName.MatchString(n) {
-		return "", errors.New("invalid saved theme")
+	if err == nil {
+		_, err = s.authorColor(false)
 	}
-	return n, nil
+	if err != nil {
+		return Selection{}, err
+	}
+	return s, nil
 }
-func Save(n string) error {
-	if !validName.MatchString(n) {
-		return errors.New("invalid theme name")
+
+func Selected() (string, error) {
+	s, err := ReadSelection()
+	return s.Theme, err
+}
+
+func SaveSelection(s Selection) error {
+	if _, err := s.authorColor(false); err != nil {
+		return err
 	}
 	dir, err := profile.Dir()
 	if err != nil {
@@ -231,10 +305,17 @@ func Save(n string) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	err = json.NewEncoder(f).Encode(n)
+	// Keep the original JSON string for profiles that only select a base theme.
+	if s.UserTone == "" {
+		err = json.NewEncoder(f).Encode(s.Theme)
+	} else {
+		err = json.NewEncoder(f).Encode(s)
+	}
 	err = errors.Join(err, f.Close())
 	if err != nil {
 		return err
 	}
 	return profile.Replace(f.Name(), filepath.Join(dir, "theme.json"))
 }
+
+func Save(n string) error { return SaveSelection(Selection{Theme: n}) }

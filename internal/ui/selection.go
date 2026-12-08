@@ -20,6 +20,7 @@ type selection struct {
 	width, scroll int
 	lines         []selectableLine
 	start, end    cell
+	entries       []entry // the same content can be repainted after a theme switch
 }
 
 func (s *selection) rangeCells() (cell, cell) {
@@ -77,7 +78,13 @@ func (s *selection) visible(height int) []string {
 }
 
 func newSelection(id string, t *thread, width int) *selection {
-	s := &selection{id: id, width: width, scroll: t.scroll}
+	s := &selection{id: id, width: width, scroll: t.scroll, lines: selectableRows(t, width)}
+	s.entries = slices.Clone(t.entries)
+	return s
+}
+
+func selectableRows(t *thread, width int) []selectableLine {
+	var lines []selectableLine
 	for end := len(t.entries); end > 0; {
 		b := t.blockBefore(end, width)
 		e := &t.entries[b.start]
@@ -94,12 +101,12 @@ func newSelection(id string, t *thread, width int) *selection {
 					l.inset = 6
 				}
 			}
-			s.lines = append(s.lines, l)
+			lines = append(lines, l)
 		}
 		end = b.start
 	}
-	slices.Reverse(s.lines)
-	return s
+	slices.Reverse(lines)
+	return lines
 }
 
 // Snapshot the rendered rows at press time so streaming or concurrent updates

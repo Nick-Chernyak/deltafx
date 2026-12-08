@@ -92,8 +92,8 @@ func (e *entry) rows(width int) []string {
 		style := low
 		switch e.Role {
 		case "user":
-			prefix = "  " + accent.Render(uiLabel("›")) + " "
-			style = bold
+			prefix = "  " + userStyle(accent).Render(uiLabel("›")) + " "
+			style = userStyle(bold)
 		case "error":
 			prefix = "  " + failure.Render(uiLabel("×")) + " "
 			style = failure
@@ -112,13 +112,22 @@ func editLines(e editor, width, maxLines int) []string {
 	return renderEditor(e, width, maxLines, uiLabel("▏"))
 }
 func renderEditor(e editor, width, maxLines int, caret string) []string {
+	rows, _, _ := wrapEditor(e, width, maxLines, caret)
+	return rows
+}
+
+// Wrap the same text on screen and up to the insertion point. The cursor's
+// byte offset in its visible row lets the composer style each side separately.
+func wrapEditor(e editor, width, maxLines int, caret string) ([]string, int, int) {
 	w := max(1, width-4)
 	before := string(e.text[:e.pos])
 	after := string(e.text[e.pos:])
 	lines := strings.Split(ansi.Hardwrap(before+caret+after, w, true), "\n")
-	cursorRow := strings.Count(ansi.Hardwrap(before+uiLabel("▏"), w, true), "\n")
+	prefix := ansi.Hardwrap(before+"|", w, true)
+	cursorRow := strings.Count(prefix, "\n")
+	cursorByte := len(prefix) - strings.LastIndexByte(prefix, '\n') - 2
 	start := max(0, min(max(0, len(lines)-maxLines), cursorRow-maxLines+1))
-	return lines[start:min(len(lines), start+maxLines)]
+	return lines[start:min(len(lines), start+maxLines)], cursorRow - start, cursorByte
 }
 
 func (m *Model) footer(t *thread, budget int) []string {
@@ -195,20 +204,25 @@ func (m *Model) footer(t *thread, budget int) []string {
 		}
 		rows = append(rows, iris.Render(crop(label, m.width)))
 	}
-	caret := uiLabel("▏")
-	if m.nav.focus {
-		caret = " "
-	} else {
-		caret = accent.Render(caret)
+	input := userStyle(lipgloss.NewStyle())
+	prompt := userStyle(accent).Bold(true)
+	caret := " "
+	if !m.nav.focus && !m.blurred && m.selection == nil {
+		caret = prompt.Render(oneCellGlyph("▎", "|"))
 	}
 	hints := m.commandHints(t, min(5, max(0, m.height-10)))
 	rows = append(rows, hints...)
 	rows = append(rows, divider)
-	editorStart := len(rows)
-	for _, s := range renderEditor(t.draft, m.width-2, min(4, max(1, m.height/6)), caret) {
+	draft, cursorRow, cursorByte := wrapEditor(t.draft, m.width-2, min(4, max(1, m.height/6)), "|")
+	for i, s := range draft {
 		prefix := "    "
-		if len(rows) == editorStart {
-			prefix = "  " + accent.Bold(true).Render(uiLabel("›")) + " "
+		if i == 0 {
+			prefix = "  " + prompt.Render(uiLabel("›")) + " "
+		}
+		if i == cursorRow {
+			s = input.Render(s[:cursorByte]) + caret + input.Render(s[cursorByte+1:])
+		} else {
+			s = input.Render(s)
 		}
 		rows = append(rows, prefix+s)
 	}

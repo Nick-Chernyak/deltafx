@@ -41,7 +41,7 @@ func TestCompletionSettlesOnExistingToolGroup(t *testing.T) {
 	if th.busy || !strings.Contains(flash, "Δ 2 tool calls · 1.8s") || !strings.Contains(flash, "Here is the result.") {
 		t.Fatal(flash)
 	}
-	compRow := func(view string) int { return strings.Count(strings.SplitN(view, "› ▏", 2)[0], "\n") }
+	compRow := func(view string) int { return strings.Count(strings.SplitN(view, "› ▎", 2)[0], "\n") }
 	m.reuseTranscript = true
 	at = at.Add(successHold)
 	fading := ansi.Strip(m.View())

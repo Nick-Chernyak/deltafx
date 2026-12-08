@@ -42,7 +42,7 @@ var commands = []commandSpec{
 	{"session", "Inspect this session"},
 	{"agents", "Inspect or stop this chat's workers"},
 	{"mods", "Manage FX mod bundles"},
-	{"theme", "Choose a terminal color theme"},
+	{"theme", "Choose a terminal theme or a color for your prompts"},
 	{"hooks", "List, review, test or toggle local lifecycle hooks"},
 	{"chats", "Switch to another open chat"},
 	{"clear", "Clear the transcript on screen"},

@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"deltafx/internal/engine"
 	"deltafx/internal/themes"
@@ -19,6 +20,14 @@ type themeStyles struct {
 
 var inlineCode = lipgloss.NewStyle().Underline(true)
 var originalColors = themeStyles{mint, iris, inlineCode, low, rule, chatOn, bold}
+var userForeground lipgloss.TerminalColor
+
+func userStyle(base lipgloss.Style) lipgloss.Style {
+	if userForeground == nil {
+		return base
+	}
+	return base.Foreground(userForeground)
+}
 
 func (m *Model) setTheme(n string, p themes.Palette) {
 	s := originalColors
@@ -54,19 +63,24 @@ func (m *Model) setTheme(n string, p themes.Palette) {
 	mint, iris, inlineCode, low, rule, chatOn, bold = s.accent, s.heading, s.inline, s.dim, s.divider, s.selected, s.strong
 	m.themeName = n
 	m.applySignature(p)
-	for _, thread := range m.threads {
-		for i := range thread.entries {
-			thread.entries[i].cacheLines = nil
+	userForeground = nil
+	if p.UserForeground != "" && m.motionColors() {
+		userForeground = lipgloss.Color(p.UserForeground)
+		if _, known := canvasBackground(); !known && m.userTone != "" {
+			// A preset needs a known canvas to choose its light or dark tint.
+			userForeground = accent.GetForeground()
 		}
 	}
+	m.restyleTranscript()
 }
 func (m *Model) restoreTheme() {
-	n, err := themes.Selected()
+	sel, err := themes.ReadSelection()
 	if err == nil {
 		var p themes.Palette
-		p, err = themes.Resolve(n, !darkCanvas())
+		p, err = themes.ResolveSelection(sel, !darkCanvas())
 		if err == nil {
-			m.setTheme(n, p)
+			m.userTone = sel.UserTone
+			m.setTheme(sel.Theme, p)
 			return
 		}
 	}
@@ -75,23 +89,32 @@ func (m *Model) restoreTheme() {
 }
 
 type themeResult struct {
-	id, name string
-	serial   int
-	choices  []themes.Choice
-	palette  themes.Palette
-	err      error
+	id      string
+	choice  themes.Selection
+	serial  int
+	choices []themes.Choice
+	palette themes.Palette
+	err     error
 }
 
 func (m *Model) selectTheme(id, n string) tea.Cmd {
+	choice := themes.Selection{Theme: n, UserTone: m.userTone}
+	if command, tone, ok := strings.Cut(n, " "); ok && strings.EqualFold(command, "user") {
+		choice.Theme = m.themeName
+		choice.UserTone = strings.ToLower(strings.TrimSpace(tone))
+		if choice.UserTone == "default" {
+			choice.UserTone = ""
+		}
+	}
 	m.begin("cmd-wait")
 	serial := m.dialog.serial
 	light := !darkCanvas()
 	return func() tea.Msg {
-		r := themeResult{id: id, name: n, serial: serial}
+		r := themeResult{id: id, choice: choice, serial: serial}
 		if n == "" {
 			r.choices, r.err = themes.List()
 		} else {
-			r.palette, r.err = themes.Resolve(n, light)
+			r.palette, r.err = themes.ResolveSelection(choice, light)
 		}
 		return r
 	}
@@ -105,20 +128,37 @@ func (m *Model) themeReceived(r themeResult) {
 		m.status = r.err.Error()
 		return
 	}
-	if r.name == "" {
+	if r.choice.Theme == "" {
 		o := ConfigOption{ID: "theme", Name: "Terminal theme", CurrentValue: m.themeName}
+		o.Options = append(o.Options, engine.ConfigValue{Value: "@user", Name: "User text color", Description: "Color for your draft and sent prompts"})
 		for _, c := range r.choices {
 			o.Options = append(o.Options, engine.ConfigValue{Value: c.Name, Name: c.Name, Description: c.Source})
 		}
 		m.chooseSetting(r.id, o)
 		return
 	}
-	if err := themes.Save(r.name); err != nil {
+	if err := themes.SaveSelection(r.choice); err != nil {
 		m.status = err.Error()
 		return
 	}
-	m.setTheme(r.name, r.palette)
+	m.userTone = r.choice.UserTone
+	m.setTheme(r.choice.Theme, r.palette)
 	if t := m.threads[r.id]; t != nil {
-		t.status = "Theme · " + r.name
+		t.status = "Theme · " + m.themeName
+		if m.userTone != "" {
+			t.status += " · " + m.userTone
+		}
 	}
+}
+
+func (m *Model) chooseUserTone(id string) {
+	o := ConfigOption{ID: "user-tone", Name: "User text color", CurrentValue: m.userTone}
+	if o.CurrentValue == "" {
+		o.CurrentValue = "default"
+	}
+	o.Options = append(o.Options, engine.ConfigValue{Value: "default", Name: "Theme default"})
+	for _, tone := range themes.UserTones() {
+		o.Options = append(o.Options, engine.ConfigValue{Value: tone, Name: strings.ToUpper(tone[:1]) + tone[1:]})
+	}
+	m.chooseSetting(id, o)
 }

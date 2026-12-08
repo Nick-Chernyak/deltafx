@@ -23,14 +23,14 @@ func TestComposerStaysAtBottomAndInspectorShowsOutput(t *testing.T) {
 	m := testUI(Actions{})
 	m.Update(tea.WindowSizeMsg{Width: 65, Height: 20})
 	rows := strings.Split(ansi.Strip(m.View()), "\n")
-	if len(rows) != 20 || strings.TrimSpace(rows[18]) != "› ▏" || !strings.Contains(rows[17], "──") {
+	if len(rows) != 20 || strings.TrimSpace(rows[18]) != "› ▎" || !strings.Contains(rows[17], "──") {
 		t.Fatalf("first composer: %q", rows)
 	}
 	m.record(Event{ChatID: "one", Kind: "user", Text: "Look at the config"})
 	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "read", Status: "running", Text: "Read config.yml"})
 	m.record(Event{ChatID: "one", Kind: "tool", ToolID: "read", Status: "finished", Text: "port: 8000\nmode: local"})
 	view := ansi.Strip(m.View())
-	if strings.Index(view, "› Look at the config") >= strings.Index(view, "✓ Read config.yml") || strings.Index(view, "✓ Read config.yml") >= strings.Index(view, "› ▏") || strings.Contains(view, "mode: local") {
+	if strings.Index(view, "› Look at the config") >= strings.Index(view, "✓ Read config.yml") || strings.Index(view, "✓ Read config.yml") >= strings.Index(view, "› ▎") || strings.Contains(view, "mode: local") {
 		t.Fatal(view)
 	}
 	m.key(tea.KeyMsg{Type: tea.KeyCtrlD})
