@@ -17,13 +17,15 @@ import (
 
 type Message struct{ Role, Text string }
 type Chat struct {
-	ID, Title, Provider string
-	BranchPath          string
-	Messages            []Message
+	ID, Title, Provider       string
+	BranchPath                string
+	SessionID, BranchParentID string
+	Messages                  []Message
 }
 type Workspace struct {
 	ID, Path, Title, ActiveChat string
 	Chats                       []Chat
+	SavedBranchChats            []Chat
 }
 type State struct {
 	Workspaces      []Workspace
@@ -252,6 +254,10 @@ func New(initial State, actions Actions) *Model {
 
 func (m *Model) apply(s State) {
 	m.transcriptCache = visibleTranscript{}
+	var oldActive string
+	if c := activeChat(m.workspace()); c != nil {
+		oldActive = c.ID
+	}
 	var keep tabRef
 	if m.nav.focus {
 		items := m.navItems()
@@ -260,6 +266,9 @@ func (m *Model) apply(s State) {
 		}
 	}
 	m.state = s
+	if c := activeChat(m.workspace()); c != nil && c.ID != oldActive {
+		m.revealChat(m.workspace(), c)
+	}
 	if m.dialog.kind == "dx" {
 		if c := activeChat(m.workspace()); c == nil || c.ID != m.dialog.branch.chat {
 			m.dialog = dialog{}
@@ -440,15 +449,8 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		}
 		m.status = ""
 		m.apply(v.state)
-		if c := activeChat(m.workspace()); c != nil && m.act.ActivateBranch != nil {
-			id := c.ID
-			return func() tea.Msg {
-				if err := m.act.ActivateBranch(id); err != nil {
-					return issue{id, err}
-				}
-				return nil
-			}
-		}
+		m.syncNavigator()
+		return m.activateBranch()
 	case branchesLoaded:
 		return m.branchesReceived(v)
 	case branchPublished:
@@ -634,15 +636,7 @@ func (m *Model) record(ev Event) {
 		t.loading = false
 		t.status = ""
 	case "title":
-		for i := range m.state.Workspaces {
-			for j := range m.state.Workspaces[i].Chats {
-				c := &m.state.Workspaces[i].Chats[j]
-				if c.ID == ev.ChatID {
-					c.Title = ev.Text
-					return
-				}
-			}
-		}
+		m.setChatTitle(ev.ChatID, ev.Text)
 	case "request-ended":
 		if t.question != nil && t.question.request == ev.RequestID {
 			t.question = nil
@@ -863,12 +857,29 @@ func (m *Model) choose(wi, ci int) tea.Cmd {
 	}
 	m.selection = nil
 	m.state.ActiveWorkspace, w.ActiveChat = w.ID, id
-	if ci >= 0 {
-		delete(m.nav.folded, w.ID)
+	if ci >= 0 && ci < len(w.Chats) {
+		m.revealChat(w, &w.Chats[ci])
 	}
 	m.syncNavigator()
 	m.status = ""
+	if w.linkedChat(activeChat(w)) {
+		return m.activateBranch()
+	}
 	return m.activate()
+}
+
+func (m *Model) activateBranch() tea.Cmd {
+	c := activeChat(m.workspace())
+	if c == nil || m.act.ActivateBranch == nil {
+		return nil
+	}
+	id := c.ID
+	return func() tea.Msg {
+		if err := m.act.ActivateBranch(id); err != nil {
+			return issue{id, err}
+		}
+		return nil
+	}
 }
 
 func (m *Model) cycle(workspace bool, delta int) tea.Cmd {

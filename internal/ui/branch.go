@@ -58,9 +58,8 @@ func branchStatus(value string) string {
 func (m *Model) branchCommand(chat, args string) tea.Cmd {
 	op, arg := splitCommand(args)
 	t := m.threads[chat]
-	switch op {
-	case "new":
-		if arg == "" {
+	if args == "" || op == "new" {
+		if op == "new" && arg == "" {
 			t.status = "Give the branch a name with /dx new <name>."
 			return nil
 		}
@@ -74,13 +73,9 @@ func (m *Model) branchCommand(chat, args string) tea.Cmd {
 		}
 		m.begin("working")
 		return func() tea.Msg { s, err := m.act.NewBranch(chat, arg); return branchOpened{s, err} }
-	case "", "report", "up":
-		if arg == "" {
-			break
-		}
-		fallthrough
-	default:
-		t.status = "Use /dx, /dx new <name>, /dx up or /dx report."
+	}
+	if arg != "" || (op != "list" && op != "report" && op != "up") {
+		t.status = "Use /dx, /dx new <name>, /dx list, /dx up or /dx report."
 		return nil
 	}
 	if m.act.Branches == nil {
@@ -173,7 +168,7 @@ func (m *Model) branchKey(k tea.KeyMsg) tea.Cmd {
 	}
 	if k.Type == tea.KeyEsc {
 		if p.page == "history" {
-			p.page, d.pick = "", 0
+			p.page, d.pick = "list", 0
 		} else {
 			m.dialog = dialog{}
 		}
@@ -235,7 +230,7 @@ func (m *Model) branchKey(k tea.KeyMsg) tea.Cmd {
 	last := max(0, len(items)-1)
 	switch k.String() {
 	case "h":
-		if p.page == "" && len(p.view.Reports) > 0 {
+		if p.page == "list" && len(p.view.Reports) > 0 {
 			p.page, d.pick = "history", 0
 		}
 	case "up", "shift+tab":
@@ -269,7 +264,7 @@ func branchReportText(item BranchItem) string {
 
 func (m *Model) branchMouse(v tea.MouseMsg) tea.Cmd {
 	p := &m.dialog.branch
-	if p.loading || p.err != nil || p.details != "" || (p.page != "" && p.page != "history") {
+	if p.loading || p.err != nil || p.details != "" || (p.page != "list" && p.page != "history") {
 		return nil
 	}
 	first := 1
@@ -329,7 +324,7 @@ func (m *Model) branchPanel() []string {
 	}
 	items := p.items()
 	if len(items) == 0 && p.err == nil {
-		rows = append(rows, low.Render("  No branches yet. Use /dx new <name>."))
+		rows = append(rows, low.Render("  No branches yet. Use /dx to create one."))
 	}
 	n := max(1, (m.height-9)/2)
 	start := max(0, d.pick-n+1)
@@ -341,7 +336,7 @@ func (m *Model) branchPanel() []string {
 	if len(items) > 0 {
 		hint = uiLabel(" ↑↓ choose   Enter open   F2 details   Esc back")
 	}
-	if p.page == "" && len(p.view.Reports) > 0 {
+	if p.page == "list" && len(p.view.Reports) > 0 {
 		hint += "   H reports"
 	}
 	return append(rows, low.Render(hint))

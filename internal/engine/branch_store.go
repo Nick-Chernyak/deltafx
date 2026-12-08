@@ -28,7 +28,7 @@ const (
 // Worker ownership uses Summary.ParentID and is independent of this link.
 type BranchLink struct {
 	ParentID       string `json:"parentId"`
-	Name           string `json:"name"`
+	Name           string `json:"name"` // Name at creation. Summary.Title is the current name.
 	MessageCount   int    `json:"messageCount"`
 	NativeCursor   string `json:"nativeCursor,omitempty"`
 	ReportBoundary string `json:"reportBoundary,omitempty"`
@@ -56,6 +56,20 @@ func NewBranchReportID() string { return makeID() }
 // Relationship operations use a separate cross-process lock. A parent may
 // keep its chat writer lease for the lifetime of an open tab.
 func lockBranchWorkspace(workspace string) (*os.File, error) {
+	return lockBranchKey(strings.ToLower(filepath.Clean(workspace)), windows.LOCKFILE_EXCLUSIVE_LOCK)
+}
+
+// Sibling creates and renames share this lease even while a native fork is in
+// progress. Publications, navigation and other families use separate locks.
+func lockBranchNames(parentID string) (*os.File, error) {
+	f, err := lockBranchKey("siblings:"+parentID, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY)
+	if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+		return nil, errors.New("a sibling is being created or renamed; try again when it finishes")
+	}
+	return f, err
+}
+
+func lockBranchKey(key string, flags uint32) (*os.File, error) {
 	dir, err := ProfileDir()
 	if err != nil {
 		return nil, err
@@ -64,12 +78,12 @@ func lockBranchWorkspace(workspace string) (*os.File, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	key := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(workspace))))
-	f, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("%x.lock", key)), os.O_CREATE|os.O_RDWR, 0600)
+	digest := sha256.Sum256([]byte(key))
+	f, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf("%x.lock", digest)), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if err := windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &windows.Overlapped{}); err != nil {
+	if err := windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, 1, 0, &windows.Overlapped{}); err != nil {
 		f.Close()
 		return nil, err
 	}
@@ -147,7 +161,7 @@ func ListBranches(workspace, parentID string) ([]BranchInfo, error) {
 	var children []BranchInfo
 	for _, s := range sessions {
 		if s.Branch != nil && s.Branch.ParentID == parentID {
-			info := BranchInfo{Summary: s, Name: s.Branch.Name, ParentID: parentID, Status: BranchOpen, Latest: latest[s.ID]}
+			info := BranchInfo{Summary: s, Name: s.Title, ParentID: parentID, Status: BranchOpen, Latest: latest[s.ID]}
 			if info.Latest != nil {
 				info.Status = info.Latest.Status
 			}
@@ -161,40 +175,70 @@ func ListBranches(workspace, parentID string) ([]BranchInfo, error) {
 }
 
 func withBranchCreation(workspace, parentID, name string, create func(string, []BranchReport) (Summary, error)) (Summary, error) {
-	name, err := profile.DisplayTitle(name)
+	names, err := lockBranchNames(parentID)
 	if err != nil {
 		return Summary{}, err
 	}
-	reports, err := branchCreationSnapshot(workspace, parentID, name)
+	defer names.Close()
+	name, reports, err := branchCreationSnapshot(workspace, parentID, name)
 	if err != nil {
 		return Summary{}, err
 	}
-	// CreateSubsession holds the parent's lifetime writer lease and its
-	// client mutex through the child's first commit. A competing delete or
-	// same-parent create cannot win here. Release the workspace lock before
-	// Claude forks so an independent publication can commit in the meantime.
+	// Only the parent's writer and sibling name leases span the provider
+	// fork. The workspace lock is released after reading the snapshot.
 	return create(name, reports)
 }
 
-func branchCreationSnapshot(workspace, parentID, name string) ([]BranchReport, error) {
+func branchCreationSnapshot(workspace, parentID, name string) (string, []BranchReport, error) {
+	if name != "" {
+		var err error
+		name, err = profile.DisplayTitle(name)
+		if err != nil {
+			return "", nil, err
+		}
+	}
 	lock, err := lockBranchWorkspace(workspace)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	defer lock.Close()
 	if _, err := branchSummary(workspace, parentID); err != nil {
-		return nil, err
+		return "", nil, err
 	}
+	name, err = availableBranchName(workspace, parentID, "", name)
+	if err != nil {
+		return "", nil, err
+	}
+	reports, err := BranchReports(workspace, parentID)
+	return name, reports, err
+}
+
+// Caller holds the family name lease. Renames exclude the chat being edited.
+func availableBranchName(workspace, parentID, exceptID, name string) (string, error) {
 	sessions, err := History(workspace)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
+	used := make(map[string]bool)
 	for _, s := range sessions {
-		if s.Branch != nil && s.Branch.ParentID == parentID && strings.EqualFold(s.Branch.Name, name) {
-			return nil, fmt.Errorf("a branch named %q already exists here", s.Branch.Name)
+		if s.ID == exceptID || s.Branch == nil || s.Branch.ParentID != parentID {
+			continue
+		}
+		if name == "" {
+			used[strings.ToLower(s.Title)] = true
+		} else if strings.EqualFold(s.Title, name) {
+			return "", fmt.Errorf("a branch named %q already exists here", s.Title)
 		}
 	}
-	return BranchReports(workspace, parentID)
+	if name == "" {
+		for n := 1; ; n++ {
+			name = fmt.Sprintf("Branch %d", n)
+			if !used[strings.ToLower(name)] {
+				break
+			}
+		}
+	}
+	return name, nil
 }
 
 // CheckBranchDeletion lets the TUI explain a refusal before closing its
@@ -211,7 +255,7 @@ func guardBranchDeletion(sessions []Summary, id string, owned []Summary) error {
 	var names []string
 	for _, s := range sessions {
 		if s.Branch != nil && removing[s.Branch.ParentID] {
-			names = append(names, s.Branch.Name)
+			names = append(names, s.Title)
 		}
 	}
 	if len(names) != 0 {
@@ -340,7 +384,7 @@ func PublishBranchReport(workspace, childID, id, status, text string) (BranchRep
 			return existing, nil
 		}
 	}
-	report = BranchReport{ID: id, SourceID: childID, SourceName: child.Branch.Name, ParentID: parentID, Text: text, Status: status, At: time.Now().UTC()}
+	report = BranchReport{ID: id, SourceID: childID, SourceName: child.Title, ParentID: parentID, Text: text, Status: status, At: time.Now().UTC()}
 	frame, err := json.Marshal(branchPublication{report, id})
 	if err != nil {
 		return BranchReport{}, err

@@ -47,15 +47,19 @@ func newApp(store *catalog.Store, exe string) *app {
 
 func screenState(st catalog.State) ui.State {
 	state := ui.State{ActiveWorkspace: st.ActiveWorkspace}
+	var saved map[string][]engine.Summary
 	for _, w := range st.Workspaces {
 		ws := ui.Workspace{ID: w.ID, Path: w.Path, Title: w.Title, ActiveChat: w.ActiveChat}
+		hasSessions := false
 		for _, c := range w.Chats {
-			chat := ui.Chat{ID: c.ID, Title: c.Title, Provider: c.Provider}
-			if c.Session != "" {
-				trail, _ := engine.BranchTrail(w.Path, c.Session)
-				chat.BranchPath = branchPath(trail)
+			hasSessions = hasSessions || c.Session != ""
+			ws.Chats = append(ws.Chats, ui.Chat{ID: c.ID, SessionID: c.Session, Title: c.Title, Provider: c.Provider})
+		}
+		if hasSessions {
+			if saved == nil {
+				saved = sidebarSessions(st)
 			}
-			ws.Chats = append(ws.Chats, chat)
+			populateBranchTree(&ws, saved[strings.ToLower(w.Path)])
 		}
 		state.Workspaces = append(state.Workspaces, ws)
 	}

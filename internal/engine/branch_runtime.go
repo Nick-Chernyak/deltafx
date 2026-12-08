@@ -118,7 +118,8 @@ func (j *journal) legacyNativeBranchPoint() (branchBoundary, error) {
 
 // CreateSubsession takes one snapshot of published reports and the last
 // completed turn. The new journal's first commit contains its entire link and
-// initial context. Writing the fork never runs a conversation turn.
+// initial context. An empty name selects an available numbered sibling name.
+// Writing the fork never runs a conversation turn.
 func (c *Client) CreateSubsession(name string) (Summary, error) {
 	return c.createSubsession(name, providers.NativeFork)
 }

@@ -26,8 +26,9 @@ func TestDXCreateOpenAndUpUseOnlyLocalActions(t *testing.T) {
 		state.Workspaces[0].ActiveChat = id
 		return state
 	}
+	wantName := ""
 	m.act.NewBranch = func(id, name string) (State, error) {
-		if id != "one" || name != "Таймауты API" {
+		if id != "one" || name != wantName {
 			t.Fatalf("new branch target %q %q", id, name)
 		}
 		return choose("two"), nil
@@ -67,12 +68,18 @@ func TestDXCreateOpenAndUpUseOnlyLocalActions(t *testing.T) {
 	parent := m.threads["one"]
 	parent.busy = true
 	parent.pics = []images.Image{{Name: "draft.png"}}
-	run("/dx new Таймауты API")
-	if len(parent.steering) != 0 || !strings.Contains(parent.status, "Wait") || string(parent.draft.text) != "/dx new Таймауты API" {
-		t.Fatal("busy turn lost or steered the branch command")
+	for _, command := range []string{"/dx", "/dx new Таймауты API"} {
+		run(command)
+		if len(parent.steering) != 0 || !strings.Contains(parent.status, "Wait") || string(parent.draft.text) != command {
+			t.Fatal("busy turn lost or steered the branch command")
+		}
 	}
 	parent.busy = false
-	run("/dx new Таймауты API")
+	run("/dx new")
+	if activeChat(m.workspace()).ID != "one" || activations != 0 || !strings.Contains(parent.status, "name") {
+		t.Fatal("missing explicit name unexpectedly created a branch")
+	}
+	run("/dx")
 	if activeChat(m.workspace()).ID != "two" || activations != 1 {
 		t.Fatal("did not open new branch")
 	}
@@ -83,7 +90,7 @@ func TestDXCreateOpenAndUpUseOnlyLocalActions(t *testing.T) {
 	if activeChat(m.workspace()).ID != "one" || len(parent.pics) != 1 || activations != 2 {
 		t.Fatal("parent navigation lost its draft attachment")
 	}
-	run("/dx")
+	run("/dx list")
 	if !strings.Contains(m.View(), "No report published yet.") {
 		t.Fatal(m.View())
 	}
@@ -93,6 +100,12 @@ func TestDXCreateOpenAndUpUseOnlyLocalActions(t *testing.T) {
 	}
 	if activeChat(m.workspace()).ID != "two" || activations != 3 {
 		t.Fatal("list navigation did not select child quietly")
+	}
+	run("/dx up")
+	wantName = "Таймауты API"
+	run("/dx new Таймауты API")
+	if activeChat(m.workspace()).ID != "two" || activations != 5 {
+		t.Fatal("named branch did not open")
 	}
 }
 
@@ -161,13 +174,13 @@ func TestDXRootAndDeletedReportHistory(t *testing.T) {
 			t.Fatal("offered root a parent-only action")
 		}
 	}
-	load := m.branchCommand("one", "")
+	load := m.branchCommand("one", "list")
 	m.key(tea.KeyMsg{Type: tea.KeyEsc})
 	m.update(load())
 	if m.dialog.kind != "" {
 		t.Fatal("late list response reopened panel")
 	}
-	m.update(m.branchCommand("one", "")())
+	m.update(m.branchCommand("one", "list")())
 	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("h")})
 	m.key(tea.KeyMsg{Type: tea.KeyEnter})
 	s := m.View()

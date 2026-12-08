@@ -195,8 +195,79 @@ func (m *Model) renamed(v renameResult) {
 	saved, _ := target.name(v.state)
 	m.finishRename()
 	if old != nil && saved != nil {
-		*old = *saved
+		if target.chat == "" {
+			*old = *saved
+		} else {
+			m.setChatTitle(target.chat, *saved)
+		}
 	}
+}
+
+// An explicit rename and an incoming title event both update one label. Keep
+// the rest of the live tab state, including edits that arrived in the meantime.
+func (m *Model) setChatTitle(id, title string) {
+	for wi := range m.state.Workspaces {
+		w := &m.state.Workspaces[wi]
+		for i := range w.Chats {
+			c := &w.Chats[i]
+			if c.ID != id {
+				continue
+			}
+			if c.Title == title {
+				return
+			}
+			var selected tabRef
+			if m.nav.focus {
+				items := m.navItems()
+				if m.nav.cursor >= 0 && m.nav.cursor < len(items) {
+					selected = items[m.nav.cursor].target(m.state)
+				}
+			}
+			c.Title = title
+			w.updateBranchPaths(c)
+			if selected.workspace != "" {
+				// Changing a title can reorder siblings.
+				m.pointNavigator(selected)
+			}
+			return
+		}
+	}
+}
+
+func (w *Workspace) updateBranchPaths(renamed *Chat) {
+	if renamed.SessionID == "" {
+		return
+	}
+	children := make(map[string][]*Chat)
+	var parent *Chat
+	for i := 0; i < len(w.Chats)+len(w.SavedBranchChats); i++ {
+		c := w.navChat(i)
+		if c.BranchParentID != "" {
+			children[c.BranchParentID] = append(children[c.BranchParentID], c)
+		}
+		if c.SessionID != "" && c.SessionID == renamed.BranchParentID {
+			parent = c
+		}
+	}
+	path := navChatTitle(*renamed)
+	if parent != nil {
+		base := parent.BranchPath
+		if base == "" {
+			base = navChatTitle(*parent)
+		}
+		path = base + " › " + path
+		renamed.BranchPath = path
+	}
+	var visit func(string, string)
+	visit = func(id, path string) {
+		next := children[id]
+		delete(children, id)
+		for _, c := range next {
+			c.BranchPath = path + " › " + navChatTitle(*c)
+			visit(c.SessionID, c.BranchPath)
+		}
+	}
+	visit(renamed.SessionID, path)
 }
 
 // Treat a combined accent or a joined emoji as one character under the caret.

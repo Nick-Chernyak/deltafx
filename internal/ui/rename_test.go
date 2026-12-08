@@ -66,7 +66,7 @@ func TestInlineNameViewportAndSelection(t *testing.T) {
 	m := testUI(Actions{})
 	m.width, m.height = 41, 16
 	m.threads["two"].draft.insert("unsent")
-	item := navItem{0, 1}
+	item := navItem{wi: 0, ci: 1}
 	m.beginSidebarRename(item.target(m.state))
 	row := func() string { return ansi.Strip(m.sidebarItem(item, m.railWidth(), false)) }
 	if got := row(); !strings.Contains(got, "[Two]") || ansi.StringWidth(got) != 18 || ansi.Cut(got, 16, 17) != "*" {

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ type sidebar struct {
 	focus, hidden  bool
 	cursor, offset int
 	folded         map[string]bool
+	foldedChats    map[string]bool
 	renameClick    sidebarSelection
 }
 
@@ -30,13 +32,48 @@ type sidebarSelection struct {
 
 func (s *sidebar) clearRenameClick() { s.renameClick = sidebarSelection{} }
 
-type navItem struct{ wi, ci int }
+type navItem struct {
+	wi, ci       int
+	depth        int
+	hasChildren  bool
+	lastSibling  bool
+	hiddenActive bool
+	hiddenState  sidebarState
+}
+
+// Open tabs come first in the backing indices. Saved relatives can be opened
+// from the tree without giving them a tab or a running thread in advance.
+func (w *Workspace) navChat(ci int) *Chat {
+	if ci < len(w.Chats) {
+		return &w.Chats[ci]
+	}
+	return &w.SavedBranchChats[ci-len(w.Chats)]
+}
+
+func (w *Workspace) linkedChat(c *Chat) bool {
+	if c == nil || c.SessionID == "" {
+		return false
+	}
+	if c.BranchParentID != "" {
+		return true
+	}
+	for i := 0; i < len(w.Chats)+len(w.SavedBranchChats); i++ {
+		if w.navChat(i).BranchParentID == c.SessionID {
+			return true
+		}
+	}
+	return false
+}
 
 func (item navItem) target(s State) tabRef {
 	w := s.Workspaces[item.wi]
 	target := tabRef{workspace: w.ID}
 	if item.ci >= 0 {
-		target.chat = w.Chats[item.ci].ID
+		c := w.navChat(item.ci)
+		target.chat = c.ID
+		if item.ci >= len(w.Chats) {
+			target.chat = c.SessionID
+		}
 	}
 	return target
 }
@@ -69,14 +106,120 @@ func (m *Model) chatWidth() int {
 func (m *Model) navItems() []navItem {
 	var items []navItem
 	for wi, w := range m.state.Workspaces {
-		items = append(items, navItem{wi, -1})
+		items = append(items, navItem{wi: wi, ci: -1})
 		if !m.nav.folded[w.ID] {
-			for ci := range w.Chats {
-				items = append(items, navItem{wi, ci})
-			}
+			items = m.appendChatTree(items, wi)
 		}
 	}
 	return items
+}
+
+func (m *Model) appendChatTree(items []navItem, wi int) []navItem {
+	w := &m.state.Workspaces[wi]
+	n := len(w.Chats) + len(w.SavedBranchChats)
+	bySession := make(map[string]int, n)
+	for i := 0; i < n; i++ {
+		if id := w.navChat(i).SessionID; id != "" {
+			bySession[id] = i
+		}
+	}
+	children := make([][]int, n)
+	var roots []int
+	for i := 0; i < n; i++ {
+		if p, ok := bySession[w.navChat(i).BranchParentID]; ok {
+			children[p] = append(children[p], i)
+		} else {
+			roots = append(roots, i)
+		}
+	}
+	// A saved root occupies the position of its earliest open family member.
+	// Reopening an ancestor adds a tab but doesn't move its whole subtree.
+	first := make([]int, n)
+	var firstTab func(int) int
+	firstTab = func(i int) int {
+		first[i] = i
+		for _, child := range children[i] {
+			first[i] = min(first[i], firstTab(child))
+		}
+		return first[i]
+	}
+	for _, root := range roots {
+		firstTab(root)
+	}
+	sort.SliceStable(roots, func(i, j int) bool { return first[roots[i]] < first[roots[j]] })
+	for _, siblings := range children {
+		if len(siblings) > 1 {
+			sort.SliceStable(siblings, func(i, j int) bool {
+				return branchTitleLess(w.navChat(siblings[i]), w.navChat(siblings[j]))
+			})
+		}
+	}
+
+	var visit func(ci, depth int, visible, last bool) (bool, sidebarState)
+	visit = func(ci, depth int, visible, last bool) (bool, sidebarState) {
+		chat := w.navChat(ci)
+		folded := m.nav.foldedChats[chat.SessionID]
+		row := len(items)
+		if visible {
+			items = append(items, navItem{wi: wi, ci: ci, depth: depth, lastSibling: depth > 0 && last, hasChildren: len(children[ci]) > 0})
+		}
+		active := ci < len(w.Chats) && w.ActiveChat == chat.ID && m.state.ActiveWorkspace == w.ID
+		status := chatSidebarState(m.threads[chat.ID])
+		for i, child := range children[ci] {
+			childActive, childState := visit(child, depth+1, visible && !folded, i == len(children[ci])-1)
+			active = active || childActive
+			status = max(status, childState)
+		}
+		if visible && folded {
+			items[row].hiddenActive, items[row].hiddenState = active, status
+		}
+		return active, status
+	}
+	for _, root := range roots {
+		visit(root, 0, true, false)
+	}
+	return items
+}
+
+// Keep sibling positions independent of whether their tabs are open. Default
+// labels form their own numeric series, so Branch 10 follows Branch 9.
+func branchTitleLess(a, b *Chat) bool {
+	number := func(title string) int {
+		if suffix, ok := strings.CutPrefix(title, "Branch "); ok {
+			n, _ := strconv.Atoi(suffix)
+			return n
+		}
+		return 0
+	}
+	an, bn := number(a.Title), number(b.Title)
+	if (an > 0) != (bn > 0) {
+		return an > 0
+	}
+	if an > 0 && an != bn {
+		return an < bn
+	}
+	if d := strings.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title)); d != 0 {
+		return d < 0
+	}
+	return a.SessionID < b.SessionID
+}
+
+func (m *Model) revealChat(w *Workspace, c *Chat) {
+	delete(m.nav.folded, w.ID)
+	if len(m.nav.foldedChats) == 0 || c.BranchParentID == "" {
+		return
+	}
+	parents := make(map[string]string, len(w.Chats)+len(w.SavedBranchChats))
+	for ci := 0; ci < len(w.Chats)+len(w.SavedBranchChats); ci++ {
+		chat := w.navChat(ci)
+		parents[chat.SessionID] = chat.BranchParentID
+	}
+	for id := c.BranchParentID; id != ""; {
+		delete(m.nav.foldedChats, id)
+		next := parents[id]
+		delete(parents, id)
+		id = next
+	}
 }
 
 func (m *Model) syncNavigator() {
@@ -92,11 +235,19 @@ func (m *Model) pointNavigator(target tabRef) {
 	m.nav.cursor = 0
 	for i, item := range items {
 		row := item.target(m.state)
-		if row.workspace == target.workspace && (row.chat == "" || row.chat == target.chat) {
+		if row.workspace == target.workspace && (row.chat == "" || row.chat == target.chat || (items[i].hiddenActive && m.state.Workspaces[items[i].wi].ActiveChat == target.chat)) {
 			m.nav.cursor = i
 		}
 	}
 	m.showNavCursor(items)
+}
+
+func (m *Model) foldChat(item navItem, closed bool) {
+	if m.nav.foldedChats == nil {
+		m.nav.foldedChats = map[string]bool{}
+	}
+	m.nav.foldedChats[m.state.Workspaces[item.wi].navChat(item.ci).SessionID] = closed
+	m.pointNavigator(item.target(m.state))
 }
 
 func (m *Model) navCapacity() int { return max(1, m.height-sidebarFirstRow-3) }
@@ -191,7 +342,11 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 		m.nav.cursor += m.navCapacity()
 	case "f2", "r", "R":
 		if len(items) > 0 {
-			return true, m.beginSidebarRename(items[m.nav.cursor].target(m.state))
+			item := items[m.nav.cursor]
+			if item.ci < len(m.state.Workspaces[item.wi].Chats) {
+				return true, m.beginSidebarRename(item.target(m.state))
+			}
+			m.status = "Open this chat to rename it."
 		}
 		return true, nil
 	case "i", "I":
@@ -203,7 +358,7 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 				details = w.displayName() + "\n" + details
 			}
 			if item.ci >= 0 {
-				c := w.Chats[item.ci]
+				c := *w.navChat(item.ci)
 				t := m.threads[c.ID]
 				details += "\n\n" + navChatTitle(c)
 				if _, state, _ := chatSidebarState(t).badge(); state != "" {
@@ -228,10 +383,30 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 		item := items[m.nav.cursor]
 		switch k.String() {
 		case "left", "h":
-			m.fold(item.wi, item.ci < 0)
+			w := &m.state.Workspaces[item.wi]
+			if item.ci < 0 {
+				m.fold(item.wi, true)
+			} else if item.hasChildren && !m.nav.foldedChats[w.navChat(item.ci).SessionID] {
+				m.foldChat(item, true)
+			} else {
+				// Preorder puts a node's immediate parent at the first
+				// shallower entry above it. Roots move to their workspace.
+				for i := m.nav.cursor - 1; i >= 0; i-- {
+					if items[i].ci < 0 || items[i].depth < item.depth {
+						m.nav.cursor = i
+						break
+					}
+				}
+			}
 		case "right", "l":
 			if item.ci < 0 {
 				m.fold(item.wi, false)
+			} else if item.hasChildren {
+				if m.nav.foldedChats[m.state.Workspaces[item.wi].navChat(item.ci).SessionID] {
+					m.foldChat(item, false)
+				} else {
+					m.nav.cursor++
+				}
 			}
 		case "enter":
 			return true, m.openSidebarItem(item)
@@ -240,7 +415,9 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 	case "delete":
 		if len(items) > 0 {
 			item := items[m.nav.cursor]
-			if item.ci >= 0 {
+			if item.ci >= len(m.state.Workspaces[item.wi].Chats) {
+				m.status = "Open this chat to delete it."
+			} else if item.ci >= 0 {
 				id := m.state.Workspaces[item.wi].Chats[item.ci].ID
 				return true, m.confirmDelete(id)
 			}
@@ -265,6 +442,18 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 func (m *Model) openSidebarItem(item navItem) tea.Cmd {
 	target := item.target(m.state)
 	m.nav.focus = true
+	w := &m.state.Workspaces[item.wi]
+	if item.ci >= len(w.Chats) {
+		if m.act.Resume == nil {
+			return nil
+		}
+		workspace, session := w.ID, w.navChat(item.ci).SessionID
+		m.begin("working")
+		return func() tea.Msg {
+			state, err := m.act.Resume(workspace, session)
+			return branchOpened{state, err}
+		}
+	}
 	cmd := m.choose(item.wi, item.ci)
 	// Choosing a workspace opens its active chat, but its own row stays selected.
 	m.pointNavigator(target)
@@ -370,7 +559,9 @@ func (m *Model) sidebarName(item navItem, width int) (text string, start, availa
 	w := m.state.Workspaces[item.wi]
 	text, start = w.displayName(), 4
 	if item.ci >= 0 {
-		text, start = navChatTitle(w.Chats[item.ci]), 6
+		// Cap the visual indent so even deep families leave room for a
+		// readable name on a narrow rail.
+		text, start = navChatTitle(*w.navChat(item.ci)), 6+min(2*item.depth, max(0, width-14))
 	}
 	available = max(0, width-start-3) // closing gap, status, outer padding
 	ellipsis := "…"
@@ -390,7 +581,7 @@ func (m *Model) sidebarItem(item navItem, width int, focused bool) string {
 	indent := "  "
 	mark := oneCellGlyph("▾", "-")
 	markStyle, nameStyle := navDisclosure, navGroup
-	name, _, nameWidth := m.sidebarName(item, width)
+	name, start, nameWidth := m.sidebarName(item, width)
 	state := sidebarIdle
 	plainTerminal := lipgloss.ColorProfile() == termenv.Ascii
 	activeMark := oneCellGlyph("▎", oneCellGlyph("│", "|"))
@@ -406,12 +597,30 @@ func (m *Model) sidebarItem(item navItem, width int, focused bool) string {
 			}
 		}
 	} else {
-		c := w.Chats[item.ci]
+		c := w.navChat(item.ci)
 		t := m.threads[c.ID]
-		indent, mark = "    ", " "
-		nameStyle, state = navMuted, chatSidebarState(t)
-		if w.ID == m.state.ActiveWorkspace && c.ID == w.ActiveChat {
-			mark, markStyle, nameStyle = activeMark, accent, navActive
+		indent, mark = strings.Repeat(" ", start-2), " "
+		if item.depth > 0 {
+			elbow := oneCellGlyph("├", "+")
+			if item.lastSibling {
+				elbow = oneCellGlyph("└", "\\")
+			}
+			indent = indent[:len(indent)-2] + elbow + oneCellGlyph("─", "-")
+		}
+		nameStyle, state = navMuted, max(chatSidebarState(t), item.hiddenState)
+		if item.hasChildren {
+			mark = oneCellGlyph("▾", "-")
+			if m.nav.foldedChats[c.SessionID] {
+				mark = oneCellGlyph("▸", "+")
+			}
+		}
+		if (w.ID == m.state.ActiveWorkspace && c.ID != "" && c.ID == w.ActiveChat) || item.hiddenActive {
+			markStyle, nameStyle = accent, navActive
+			if item.hasChildren {
+				indent = activeMark + indent[1:]
+			} else {
+				mark = activeMark
+			}
 		}
 		if t != nil && t.openState == "unavailable" {
 			nameStyle = navMuted
@@ -530,8 +739,16 @@ func (m *Model) navMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 			m.nav.renameClick = sidebarSelection{target, m.now()}
 			return true, nil
 		}
+		if item.hasChildren {
+			_, start, _ := m.sidebarName(item, width)
+			if v.X >= start-2 && v.X < start {
+				m.nav.focus = true
+				m.foldChat(item, !m.nav.foldedChats[w.navChat(item.ci).SessionID])
+				return true, nil
+			}
+		}
 		if m.nav.focus && m.nav.cursor == i && previous.target == target &&
-			m.sidebarNameHit(item, width, v.X) && m.now().Sub(previous.at) > doubleClickInterval() {
+			item.ci < len(w.Chats) && m.sidebarNameHit(item, width, v.X) && m.now().Sub(previous.at) > doubleClickInterval() {
 			return true, m.beginSidebarRename(target)
 		}
 		return true, m.openSidebarItem(item)

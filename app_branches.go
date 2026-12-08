@@ -16,11 +16,7 @@ import (
 func branchPath(trail []engine.Summary) string {
 	names := make([]string, 0, len(trail))
 	for _, s := range trail {
-		name := s.Title
-		if s.Branch != nil {
-			name = s.Branch.Name
-		}
-		names = append(names, name)
+		names = append(names, s.Title)
 	}
 	return strings.Join(names, " › ")
 }
@@ -71,9 +67,10 @@ func (a *app) branches(id string) (ui.BranchView, error) {
 }
 
 func (a *app) newBranch(id, name string) (ui.State, error) {
-	name, err := profile.DisplayTitle(name)
-	if err != nil {
-		return ui.State{}, err
+	if name != "" {
+		if _, err := profile.DisplayTitle(name); err != nil {
+			return ui.State{}, err
+		}
 	}
 	w, _, err := a.info(id)
 	if err != nil {
@@ -90,7 +87,7 @@ func (a *app) newBranch(id, name string) (ui.State, error) {
 	}
 	state, err := a.openBranchTab(w, child)
 	if err != nil {
-		return ui.State{}, fmt.Errorf("created %q; reopen it from /dx: %w", name, err)
+		return ui.State{}, fmt.Errorf("created %q; reopen it from /dx list: %w", child.Title, err)
 	}
 	return state, nil
 }

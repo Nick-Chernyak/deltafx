@@ -20,7 +20,7 @@ New Claude chats use a persistent Claude Code session by default. Run `dfx .` an
 
 Run `dfx --legacy-claude .` to use the previous Go agent loop for new Claude chats. Saved chats resume with their original runtime. See the [paired token benchmark](docs/claude-benchmark.md) for comparisons with standalone Claude Code.
 
-Type `/dx new <name>` to open a linked chat for a separate line of work. Use `/dx report` to publish a summary to its parent, `/dx up` to return, or `/dx` to browse the parent's branches. [Linked chats](docs/subsessions.md)
+Type `/dx` and press Enter to open a linked chat immediately. It appears under its parent in the sidebar. Click the arrow beside a parent to collapse or expand its children. Use `/dx up` to return, `/dx report` to publish a summary, or `/dx list` to browse branch statuses and reports. [Linked chats](docs/subsessions.md)
 
 Run `dfx update` from any folder to build the latest `main` with Git and Go
 and replace the executable on your PATH. Restart open DFX sessions to use it.

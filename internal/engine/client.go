@@ -944,8 +944,8 @@ func (c *Client) finishText(id, final, streamed string) {
 func (c *Client) Rename(title string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.done != nil {
-		return errors.New("chat is busy")
+	if c.closed || c.done != nil {
+		return errors.New("chat is busy or closed")
 	}
 	return c.j.rename(title)
 }
@@ -954,6 +954,22 @@ func (j *journal) rename(title string) error {
 	title, err := profile.DisplayTitle(title)
 	if err != nil {
 		return err
+	}
+	if j.Branch != nil {
+		names, err := lockBranchNames(j.Branch.ParentID)
+		if err != nil {
+			return err
+		}
+		defer names.Close()
+		if _, err := availableBranchName(j.Workspace, j.Branch.ParentID, j.ID, title); err != nil {
+			return err
+		}
+		// Publish captures the source title under the same workspace lock.
+		tree, err := lockBranchWorkspace(j.Workspace)
+		if err != nil {
+			return err
+		}
+		defer tree.Close()
 	}
 	next := *j
 	next.Title, next.Named = title, true

@@ -194,6 +194,104 @@ func TestBranchConcurrentCreationAndPublication(t *testing.T) {
 	}
 }
 
+func TestSubsessionAutoNamesAreUniqueAmongSiblings(t *testing.T) {
+	ws := testWorkspace(t)
+	parent, err := Open(t.Context(), "codex", ws, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	child, err := parent.CreateSubsession("bRAnCh 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var group sync.WaitGroup
+	for range 2 {
+		group.Go(func() {
+			if _, err := parent.CreateSubsession(""); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	group.Wait()
+	siblings, err := ListBranches(ws, parent.ID)
+	if err != nil || len(siblings) != 3 || siblings[1].Name != "Branch 2" || siblings[2].Name != "Branch 3" {
+		t.Fatalf("unexpected sibling names: %+v, %v", siblings, err)
+	}
+	branch, err := Open(t.Context(), "codex", ws, child.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer branch.Close()
+	grandchild, err := branch.CreateSubsession("")
+	if err != nil || grandchild.Title != "Branch 1" || grandchild.Branch.ParentID != child.ID {
+		t.Fatalf("numbering in new subtree: %+v, %v", grandchild, err)
+	}
+}
+
+func TestSubsessionRenameKeepsIDsAndPublishedNames(t *testing.T) {
+	ws := testWorkspace(t)
+	parent, err := Open(t.Context(), "codex", ws, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	child, err := parent.CreateSubsession("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := PublishBranchReport(ws, child.ID, NewBranchReportID(), BranchWaiting, "initial investigation")
+	if err != nil || old.SourceName != "Branch 1" {
+		t.Fatal(old, err)
+	}
+	if err := RenameSaved(child.ID, ws, child.Provider, "Cache misses"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := ListBranches(ws, parent.ID)
+	if err != nil || len(list) != 1 || list[0].Name != "Cache misses" || list[0].Summary.ID != child.ID || list[0].Latest.SourceName != "Branch 1" {
+		t.Fatal("current row or historical publication lost its name", list, err)
+	}
+	if _, err := parent.CreateSubsession("CACHE MISSES"); err == nil {
+		t.Fatal("explicit creation ignored the renamed sibling")
+	}
+	newChild, err := parent.CreateSubsession("")
+	if err != nil || newChild.Title != "Branch 1" {
+		t.Fatal("auto naming used the sibling's old title", newChild, err)
+	}
+	active, err := Open(t.Context(), child.Provider, ws, child.ID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.Close()
+	if err := active.Rename("branch 1"); err == nil {
+		t.Fatal("live rename accepted a duplicate")
+	}
+	if err := RenameSaved(newChild.ID, ws, newChild.Provider, "cache MISSES"); err == nil {
+		t.Fatal("saved rename accepted a duplicate")
+	}
+	if err := active.Rename("API cache"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := PublishBranchReport(ws, child.ID, NewBranchReportID(), BranchCompleted, "resolved"); err != nil {
+		t.Fatal(err)
+	}
+	again, err := PublishBranchReport(ws, child.ID, old.ID, old.Status, old.Text)
+	if err != nil || again != old {
+		t.Fatal("a retried publication changed after renaming", again, err)
+	}
+	reports, err := BranchReports(ws, parent.ID)
+	if err != nil || len(reports) != 2 || reports[0].SourceName != "Branch 1" || reports[1].SourceName != "API cache" || reports[1].SourceID != child.ID {
+		t.Fatal("source names must reflect the time of each publication", reports, err)
+	}
+	sessions, err := History(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckBranchDeletion(sessions, parent.ID); err == nil || !strings.Contains(err.Error(), "API cache") {
+		t.Fatal("deletion guard did not identify the renamed child", err)
+	}
+}
+
 func TestBranchSnapshotDoesNotLockWorkspaceWhileClaudeForks(t *testing.T) {
 	ws := testWorkspace(t)
 	t.Setenv("DFX_CLAUDE_NATIVE", "1")
@@ -243,6 +341,10 @@ func TestBranchSnapshotDoesNotLockWorkspaceWhileClaudeForks(t *testing.T) {
 	}
 	published := make(chan error, 1)
 	go func() {
+		if err := RenameSaved(source.ID, ws, source.Provider, "next incident"); err == nil {
+			published <- errors.New("sibling took the requested name while Claude was forking")
+			return
+		}
 		_, err := PublishBranchReport(ws, source.ID, NewBranchReportID(), BranchCompleted, "during")
 		if err == nil && !errors.Is(DeleteSession(parent.ID, ws), ErrSessionInUse) {
 			err = errors.New("delete bypassed creator's parent lease")

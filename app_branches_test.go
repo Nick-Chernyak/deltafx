@@ -108,7 +108,7 @@ func checkBranchActions(t *testing.T, a *app, root string, requests *branchReque
 	if id := selectTab(act.OpenBranch(source, rootSession)); id != root {
 		t.Fatal("up opened a different root")
 	}
-	sibling := selectTab(act.NewBranch(root, "Auth errors"))
+	sibling := selectTab(act.NewBranch(root, ""))
 	if session(sibling) == sourceSession {
 		t.Fatal("siblings share a journal")
 	}
@@ -117,6 +117,14 @@ func checkBranchActions(t *testing.T, a *app, root string, requests *branchReque
 	}
 	selectTab(act.OpenBranch(sibling, rootSession))
 	selectTab(act.OpenBranch(root, sourceSession))
+	w, _, err := a.info(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const renamed = "Таймауты API"
+	if _, err := act.Rename(w.ID, source, renamed); err != nil {
+		t.Fatal(err)
+	}
 	if err := act.PublishBranch(source, engine.NewBranchReportID(), "completed", later); err != nil {
 		t.Fatal(err)
 	}
@@ -125,13 +133,17 @@ func checkBranchActions(t *testing.T, a *app, root string, requests *branchReque
 		t.Fatalf("delete leaf: %v", err)
 	}
 	view, err := act.Branches(root)
-	if err != nil || len(view.Children) != 1 || len(view.Reports) != 2 || !view.Reports[0].Deleted {
+	if err != nil || len(view.Children) != 1 || view.Children[0].Name != "Branch 1" || len(view.Reports) != 2 || !view.Reports[0].Deleted {
 		t.Fatalf("root view after deletion: %+v, %v", view, err)
+	}
+	if view.Reports[0].Name != "API timeouts" || view.Reports[1].Name != renamed ||
+		view.Reports[0].ID != sourceSession || view.Reports[1].ID != sourceSession {
+		t.Fatalf("report attribution changed after rename or deletion: %+v", view.Reports)
 	}
 	if got := requests.count() - baseline; got != 0 {
 		t.Fatalf("branch creation, navigation and publication made %d model requests", got)
 	}
-	t.Log("model requests during /dx new, list, up, open, report and leaf deletion: 0")
+	t.Log("model requests during /dx, /dx new, list, up, open, rename, report and leaf deletion: 0")
 
 	send(sibling, probe)
 	input := requests.containing(probe)
