@@ -74,9 +74,12 @@ func (a *app) deleteChat(id string) (ui.State, error) {
 	if err != nil {
 		return ui.State{}, err
 	}
-	if c.Session != "" && len(w.Chats) > 1 {
+	if c.Session != "" {
 		sessions, err := engine.History(w.Path)
 		if err != nil {
+			return ui.State{}, err
+		}
+		if err := engine.CheckBranchDeletion(sessions, c.Session); err != nil {
 			return ui.State{}, err
 		}
 		owned := make(map[string]bool)

@@ -92,7 +92,7 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 	}
 	c := &Client{questionGate: make(chan struct{}, 1), interactive: interactive, ID: id, lock: lock, emit: emit, complete: providers.Complete, fetch: fetchURL}
 	if fresh {
-		c.j = journal{Summary: Summary{ID: id, Workspace: abs, Provider: provider, Title: "New chat"}, Version: 1, Mode: "auto"}
+		c.j = journal{Summary: Summary{ID: id, Workspace: abs, Provider: provider, Title: "New chat"}, Version: 1, Mode: "auto", CompletedTurn: &branchBoundary{}}
 		c.j.Native = initialNativeSession(provider, nil)
 		err = saveJournal(&c.j)
 	} else {
@@ -635,6 +635,20 @@ func (c *Client) RunInput(parent context.Context, input Followup, queue *Steerin
 		}
 	}
 
+	if !input.background {
+		contextNote, err := c.attachBranchReports(&user)
+		if err != nil {
+			return err
+		}
+		if contextNote != "" {
+			body := user.Text
+			if user.ModelText != nil {
+				body = *user.ModelText
+			}
+			combined := contextNote + "\n\n" + body
+			user.ModelText = &combined
+		}
+	}
 	if err := c.add(user); err != nil {
 		return err
 	}
@@ -849,6 +863,9 @@ func (c *Client) RunInput(parent context.Context, input Followup, queue *Steerin
 			if !queue.closeIfIdle() {
 				continue
 			}
+			if err := c.completeBranchTurn(); err != nil {
+				return err
+			}
 			return c.nameFromPrompt(text)
 		}
 		stopReason := ""
@@ -977,6 +994,7 @@ func forkJournal(j journal) (Summary, error) {
 		j.Draft = ""
 	}
 	j.ID = makeID()
+	j.Branch, j.InheritedReports = nil, nil
 	j.Changes = nil
 	j.Usage = nil // a fork starts accounting for its own requests
 	j.WorkerProfile = nil

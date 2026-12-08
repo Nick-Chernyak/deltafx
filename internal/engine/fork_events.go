@@ -60,6 +60,8 @@ func copyForkEvents(source journal, dest *journal, workers map[string]string) (*
 			case "undo.intent", "undo.complete", "model_call":
 				continue
 			case "session.create", "session.set":
+				delete(op.Set, "subsession")
+				delete(op.Set, "inheritedReports")
 				if op.Type == "session.create" {
 					op.Set["id"], _ = json.Marshal(dest.ID)
 					op.Set["parent"], _ = json.Marshal(dest.ParentID)

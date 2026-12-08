@@ -51,6 +51,7 @@ var commands = []commandSpec{
 	{"copy", "Copy a message or the whole conversation"},
 	{"delete", "Delete this chat"},
 	{"fork", "Fork the current saved conversation"},
+	{"dx", "Browse linked chats, open their parent or publish a report"},
 	{"rename", "Rename this conversation"},
 	{"reset", "Start a fresh context in a new tab"},
 	{"resume", "Resume a saved conversation"},
@@ -122,7 +123,7 @@ func setDraft(t *thread, text string) {
 func opensPicker(name string) bool {
 	switch name {
 	case "model", "effort", "permissions", "settings", "history", "resume", "chats", "workspace",
-		"details", "keys", "new", "provider", "login", "theme", "copy", "image", "rename", "usage":
+		"details", "keys", "new", "provider", "login", "theme", "copy", "image", "rename", "usage", "dx":
 		return true
 	}
 	return false
@@ -195,7 +196,8 @@ func (m *Model) commandKey(k tea.KeyMsg, t *thread, c *Chat) (bool, tea.Cmd) {
 	}
 	// Slash commands never enter the prompt stream. Keep attachments queued while
 	// configuring a chat, and preserve the original command if the action is busy.
-	if (t.loading || t.busy) && (mutatesChat(spec.name) || configKey(spec.name) != "") {
+	subcommand, _ := splitCommand(args)
+	if (t.loading || t.busy) && (mutatesChat(spec.name) || configKey(spec.name) != "" || (spec.name == "dx" && subcommand == "new")) {
 		t.status = "Wait for this turn to finish, or press Esc twice to stop it."
 		return true, nil
 	}
@@ -217,6 +219,8 @@ func configKey(name string) string {
 func (m *Model) runCommand(c *Chat, t *thread, s commandSpec, args string) tea.Cmd {
 	w := m.workspace()
 	switch s.name {
+	case "dx":
+		return m.branchCommand(c.ID, args)
 	case "help":
 		m.begin("commands")
 		m.dialog.input.insert(args)

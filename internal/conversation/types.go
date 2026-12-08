@@ -63,6 +63,8 @@ type Message struct {
 	Calls           []Call          `json:"calls,omitempty"`
 	CallID          string          `json:"callId,omitempty"`
 	Name            string          `json:"name,omitempty"`
+	// ReportIDs identifies the published subsession notes carried by this user input.
+	ReportIDs []string `json:"reportIds,omitempty"`
 }
 
 func (m Message) StartsTurn() bool {

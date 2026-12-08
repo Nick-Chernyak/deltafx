@@ -50,7 +50,12 @@ func screenState(st catalog.State) ui.State {
 	for _, w := range st.Workspaces {
 		ws := ui.Workspace{ID: w.ID, Path: w.Path, Title: w.Title, ActiveChat: w.ActiveChat}
 		for _, c := range w.Chats {
-			ws.Chats = append(ws.Chats, ui.Chat{ID: c.ID, Title: c.Title, Provider: c.Provider})
+			chat := ui.Chat{ID: c.ID, Title: c.Title, Provider: c.Provider}
+			if c.Session != "" {
+				trail, _ := engine.BranchTrail(w.Path, c.Session)
+				chat.BranchPath = branchPath(trail)
+			}
+			ws.Chats = append(ws.Chats, chat)
 		}
 		state.Workspaces = append(state.Workspaces, ws)
 	}
@@ -60,6 +65,8 @@ func screenState(st catalog.State) ui.State {
 func (a *app) actions() ui.Actions {
 	return ui.Actions{
 		ForkPoints: a.forkPoints, ForkBefore: a.forkBefore,
+		Branches: a.branches, NewBranch: a.newBranch, OpenBranch: a.openBranch, PublishBranch: a.publishBranch,
+		ActivateBranch: func(id string) error { return a.activateChat(id, false) },
 		ProviderOptions: func() ([]ui.Option, error) {
 			choices, err := providers.ModChoices()
 			var opts []ui.Option
@@ -232,6 +239,10 @@ func (a *app) wakeForReports(id string, notified bool) {
 }
 
 func (a *app) activate(id string) error {
+	return a.activateChat(id, true)
+}
+
+func (a *app) activateChat(id string, resumeWorkerReports bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.ctx.Err(); err != nil {
@@ -301,7 +312,9 @@ func (a *app) activate(id string) error {
 			a.emit(ui.Event{ChatID: id, Kind: "viewing"})
 		default:
 			a.emit(ui.Event{ChatID: id, Kind: "ready"})
-			a.wakeForReports(id, true)
+			if resumeWorkerReports {
+				a.wakeForReports(id, true)
+			}
 		}
 	}()
 	return nil

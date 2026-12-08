@@ -19,12 +19,13 @@ import (
 )
 
 type nativeTurnState struct {
-	stream    strings.Builder
-	displayID string
-	saved     int
-	lastSave  time.Time
-	compacted bool
-	stops     int
+	stream          strings.Builder
+	displayID       string
+	saved           int
+	lastSave        time.Time
+	compacted       bool
+	completedResult bool
+	stops           int
 }
 
 func (c *Client) nativeTurn(ctx context.Context, p *nativeRuntime, q *SteeringQueue, manual bool) (string, error) {
@@ -114,6 +115,17 @@ func (c *Client) nativeTurn(ctx context.Context, p *nativeRuntime, q *SteeringQu
 				}
 			case pkt.event != nil:
 				e := *pkt.event
+				staleResult := false
+				if e.Kind == "result" {
+					if latestSteer != "" {
+						ids := nativeResultUsers(e.Raw)
+						staleResult = len(ids) != 0 && !slices.Contains(ids, latestSteer) ||
+							len(ids) == 0 && !e.IsError && slices.Contains(c.j.Native.PendingInputs, latestSteer)
+					}
+					// The receipt, usage and completed cursor share one commit.
+					// An unrelated late result may count toward usage only.
+					t.completedResult = !staleResult && !e.IsError && (!manual || t.compacted && c.canAdvanceBranchCompact())
+				}
 				answer.err = c.recordNativeEvent(ctx, &t, e, manual)
 				pkt.reply <- answer
 				if answer.err != nil {
@@ -128,14 +140,8 @@ func (c *Client) nativeTurn(ctx context.Context, p *nativeRuntime, q *SteeringQu
 					// A priority-now input can finish the previous generation
 					// before Claude starts answering the correction. Its stale
 					// result still contributes usage but cannot finish this turn.
-					if latestSteer != "" {
-						ids := nativeResultUsers(e.Raw)
-						if len(ids) != 0 && !slices.Contains(ids, latestSteer) {
-							continue
-						}
-						if len(ids) == 0 && !e.IsError && slices.Contains(c.j.Native.PendingInputs, latestSteer) {
-							continue // older CLI: wait for the user replay + following result
-						}
+					if staleResult {
+						continue
 					}
 					if e.IsError {
 						return "", fmt.Errorf("Claude Code: %s", e.Text)
@@ -305,8 +311,13 @@ func (c *Client) recordNativeEvent(ctx context.Context, t *nativeTurnState, e pr
 		}
 		e.Reply.Usage = nativeResultUsage(before, n.UsageBaseline, e.Reply.Usage, t.compacted)
 		mainOnly := !t.compacted && (before == nil || n.UsageBaseline == nil)
+		previous := c.j.CompletedTurn
+		if t.completedResult {
+			c.j.CompletedTurn = &branchBoundary{Messages: len(c.j.Messages), NativeCursor: n.LastMessageID}
+		}
 		err := c.storeUsage(purpose, outcome, conversation.Request{Provider: "claude", Model: c.j.Model, Effort: c.j.Effort}, e.Reply, true, usage.Steps, mainOnly)
 		if err != nil {
+			c.j.CompletedTurn = previous
 			n.UsageBaseline = before
 		}
 		return err

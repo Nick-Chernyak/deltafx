@@ -239,8 +239,7 @@ func (c *Client) runNativeCompact(ctx context.Context, focus string) (string, er
 }
 
 func (c *Client) sendNativeMessage(ctx context.Context, p *nativeRuntime, m conversation.Message, kind string, mail []int) error {
-	n := c.j.Native
-	m.NativeBefore = n.LastMessageID
+	m.NativeBefore = c.j.Native.LastMessageID
 	m.NativeMessageID = nativeUUID()
 	text := m.Text
 	if m.ModelText != nil {
@@ -255,6 +254,15 @@ func (c *Client) sendNativeMessage(ctx context.Context, p *nativeRuntime, m conv
 	if err != nil {
 		return err
 	}
+	var reportNote string
+	if kind == "user" {
+		reportNote, err = c.attachBranchReports(&m)
+		if err != nil {
+			return err
+		}
+	}
+	n := c.j.Native
+	index := len(c.j.Messages)
 	n.PendingInputs = append(n.PendingInputs, m.NativeMessageID)
 	if err := c.add(m); err != nil {
 		n.PendingInputs = n.PendingInputs[:len(n.PendingInputs)-1]
@@ -266,10 +274,16 @@ func (c *Client) sendNativeMessage(ctx context.Context, p *nativeRuntime, m conv
 	if len(mail) > 0 {
 		item.Context, err = c.submitNativeMail(mail, item.ID)
 		if err != nil {
-			return err
+			return errors.Join(err, c.releaseUnsentBranchReports(index))
 		}
 	}
-	return p.send(ctx, item)
+	if reportNote != "" {
+		item.Context = append(item.Context, reportNote)
+	}
+	if err := p.send(ctx, item); err != nil {
+		return errors.Join(err, c.releaseUnsentBranchReports(index))
+	}
+	return nil
 }
 
 func (c *Client) nativeSteer(ctx context.Context, p *nativeRuntime, q *SteeringQueue) (context.Context, string, error) {

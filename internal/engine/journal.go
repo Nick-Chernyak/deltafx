@@ -19,15 +19,16 @@ import (
 )
 
 type Summary struct {
-	ID        string    `json:"id"`
-	Provider  string    `json:"provider"`
-	Workspace string    `json:"workspace"`
-	Title     string    `json:"title"`
-	Named     bool      `json:"named,omitempty"`
-	Updated   time.Time `json:"updated"`
-	Model     string    `json:"model,omitempty"`
-	Effort    string    `json:"effort,omitempty"`
-	ParentID  string    `json:"parent,omitempty"`
+	ID        string      `json:"id"`
+	Provider  string      `json:"provider"`
+	Workspace string      `json:"workspace"`
+	Title     string      `json:"title"`
+	Named     bool        `json:"named,omitempty"`
+	Updated   time.Time   `json:"updated"`
+	Model     string      `json:"model,omitempty"`
+	Effort    string      `json:"effort,omitempty"`
+	ParentID  string      `json:"parent,omitempty"`
+	Branch    *BranchLink `json:"subsession,omitempty"`
 }
 
 var ErrSessionInUse = errors.New("this chat is open in another window")
@@ -36,6 +37,8 @@ var ErrSessionMissing = errors.New("session not found")
 
 type journal struct {
 	Summary
+	CompletedTurn        *branchBoundary        `json:"completedTurn,omitempty"`
+	InheritedReports     []BranchReport         `json:"inheritedReports,omitempty"`
 	Native               *nativeSessionState    `json:"native,omitempty"`
 	WorkerProfile        *workerProfile         `json:"workerProfile,omitempty"`
 	AgentMail            []string               `json:"agentMail,omitempty"`
@@ -189,6 +192,8 @@ func readLegacySummary(dir, id string, extra map[string]any) (Summary, error) {
 		switch key {
 		case "parent":
 			v, ok = &s.ParentID, true
+		case "subsession":
+			v, ok = &s.Branch, true
 		case "model":
 			v, ok = &s.Model, true
 		case "effort":
@@ -283,6 +288,13 @@ func OwnedSessions(sessions []Summary, id string) []Summary {
 }
 
 func DeleteSession(id, workspace string) error {
+	// Serialize the child check with branch creation and publication from
+	// other windows, including windows that don't own the parent chat.
+	treeLock, err := lockBranchWorkspace(workspace)
+	if err != nil {
+		return err
+	}
+	defer treeLock.Close()
 	l, err := lockJournal(id)
 	if err != nil {
 		return err
@@ -309,8 +321,12 @@ func DeleteSession(id, workspace string) error {
 		if err != nil {
 			return err
 		}
+		ownedSessions := OwnedSessions(sessions, id)
+		if err := guardBranchDeletion(sessions, id, ownedSessions); err != nil {
+			return err
+		}
 		var owned []string
-		for _, s := range OwnedSessions(sessions, id) {
+		for _, s := range ownedSessions {
 			guard, err := lockJournal(s.ID)
 			if err != nil {
 				return fmt.Errorf("close worker %s before deleting its parent: %w", s.ID, err)

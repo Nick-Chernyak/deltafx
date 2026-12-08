@@ -240,6 +240,8 @@ func (m *Model) panel() []string {
 		return m.mcpPanel()
 	}
 	switch d.kind {
+	case "dx":
+		return m.branchPanel()
 	case "fork-reading":
 		return []string{low.Render(" Reading previous user requests…")}
 	case "rename":
@@ -427,6 +429,13 @@ func (m *Model) header(w *Workspace, c *Chat, t *thread, compact bool) string {
 	}
 	if c != nil {
 		chat := navChatTitle(*c)
+		if c.BranchPath != "" {
+			path := line(c.BranchPath)
+			if ansi.StringWidth(path) > space {
+				path = uiLabel("… › ") + chat
+			}
+			return padBetween(lead+bold.Render(crop(path, space)), right, m.width)
+		}
 		if space >= 11 {
 			title = crop(title, min(max(4, space/2), max(4, space-3-ansi.StringWidth(chat))))
 			title = low.Render(title+" / ") + bold.Render(crop(chat, space-ansi.StringWidth(title)-3))

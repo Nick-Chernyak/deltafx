@@ -18,6 +18,7 @@ import (
 type Message struct{ Role, Text string }
 type Chat struct {
 	ID, Title, Provider string
+	BranchPath          string
 	Messages            []Message
 }
 type Workspace struct {
@@ -44,6 +45,11 @@ type Event struct {
 	Options                       []Option
 }
 type Actions struct {
+	Branches        func(chatID string) (BranchView, error)
+	NewBranch       func(chatID, name string) (State, error)
+	OpenBranch      func(chatID, targetSessionID string) (State, error)
+	ActivateBranch  func(chatID string) error
+	PublishBranch   func(chatID, publicationID, status, body string) error
 	Usage           func(context.Context, string) (UsageReport, error)
 	ForkPoints      func(chatID string) ([]ConfigValue, error)
 	ForkBefore      func(chatID string, index int, includeWorkers *bool) (State, bool, error)
@@ -200,6 +206,7 @@ func (t *thread) switchDraft() {
 }
 
 type dialog struct {
+	branch    branchPage
 	usage     usagePage
 	providers []Option
 	rename    renameForm
@@ -252,6 +259,11 @@ func (m *Model) apply(s State) {
 		}
 	}
 	m.state = s
+	if m.dialog.kind == "dx" {
+		if c := activeChat(m.workspace()); c == nil || c.ID != m.dialog.branch.chat {
+			m.dialog = dialog{}
+		}
+	}
 	if m.dialog.kind == "usage" {
 		if c := activeChat(m.workspace()); c == nil || c.ID != m.dialog.usage.chat {
 			m.closeUsage()
@@ -419,6 +431,27 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		return cmd
 	}
 	switch v := msg.(type) {
+	case branchOpened:
+		m.dialog = dialog{}
+		if v.err != nil {
+			m.status = v.err.Error()
+			return nil
+		}
+		m.status = ""
+		m.apply(v.state)
+		if c := activeChat(m.workspace()); c != nil && m.act.ActivateBranch != nil {
+			id := c.ID
+			return func() tea.Msg {
+				if err := m.act.ActivateBranch(id); err != nil {
+					return issue{id, err}
+				}
+				return nil
+			}
+		}
+	case branchesLoaded:
+		return m.branchesReceived(v)
+	case branchPublished:
+		m.branchPublished(v)
 	case usageLoaded:
 		m.receiveUsage(v)
 	case stopGesture:
@@ -529,6 +562,9 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		}
 	case pathPaste:
 		if m.dialog.serial != v.serial {
+			break
+		}
+		if m.dialog.kind == "dx" && m.dialog.branch.page != "report" {
 			break
 		}
 		if v.err != nil {
@@ -885,6 +921,9 @@ func (m *Model) providerPicker() tea.Cmd {
 
 func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
 	d := &m.dialog
+	if d.kind == "dx" {
+		return m.branchKey(k)
+	}
 	if d.kind == "usage" {
 		return m.usageKey(k)
 	}
@@ -1337,7 +1376,7 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 			}
 			return nil
 		}
-		if m.dialog.kind == "config-choice" || m.dialog.kind == "history" || m.dialog.kind == "commands" {
+		if m.dialog.kind == "config-choice" || m.dialog.kind == "history" || m.dialog.kind == "commands" || m.dialog.kind == "dx" {
 			if width := m.railWidth(); width > 0 {
 				v.X -= width + 1
 			}
@@ -1346,6 +1385,9 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 			start, _ := pane.visiblePanel()
 			v.Y -= start
 			if v.X >= 0 && v.Y >= 0 {
+				if m.dialog.kind == "dx" {
+					return m.branchMouse(v)
+				}
 				return m.selectorMouse(v)
 			}
 		}

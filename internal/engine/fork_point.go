@@ -170,6 +170,7 @@ func copyForkTree(j journal, parent string, cut time.Time, include bool, created
 	}
 	children := j.Children
 	j.ID, j.ParentID = makeID(), parent
+	j.Branch, j.InheritedReports = nil, nil
 	*created = append(*created, j.ID)
 	j.Usage, j.Changes, j.Children = nil, nil, nil
 	j.AgentMail, j.AgentCallID = nil, ""
