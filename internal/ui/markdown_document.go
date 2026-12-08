@@ -53,7 +53,13 @@ func parseDocumentTarget(s string, encoded bool) (documentTarget, bool) {
 func (links *documentLinks) mark(label string, target documentTarget) string {
 	id := len(*links)
 	*links = append(*links, target)
-	return ansi.SetHyperlink(documentMarker+strconv.Itoa(id)) + iris.Underline(true).Render(label) + ansi.ResetHyperlink()
+	// Lip Gloss underlines one rune at a time. Get the terminal's style
+	// sequences from a single glyph so nested Markdown styling stays intact.
+	open, reset, _ := strings.Cut(iris.Underline(true).Render("x"), "x")
+	if reset != "" {
+		label = strings.ReplaceAll(label, reset, reset+open)
+	}
+	return ansi.SetHyperlink(documentMarker+strconv.Itoa(id)) + open + label + reset + ansi.ResetHyperlink()
 }
 
 func (links *documentLinks) link(label, s string) string {

@@ -4,8 +4,57 @@ import (
 	"strings"
 	"testing"
 
+	"deltafx/internal/themes"
+	"github.com/charmbracelet/lipgloss"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/muesli/termenv"
 )
+
+func TestStyledDocumentLabelsRemainTextAndKeepTheirClickTargets(t *testing.T) {
+	t.Setenv("DFX_HOME", t.TempDir())
+	t.Setenv("NO_COLOR", "")
+	previous := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	m := testUI(Actions{})
+	t.Cleanup(func() {
+		lipgloss.SetColorProfile(previous)
+		m.setTheme("fx", themes.Palette{})
+	})
+	p, err := themes.Resolve("editorial", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.setTheme("editorial", p)
+	const path = "noa-health/references/platform.md"
+	for _, tc := range []struct{ source, label string }{
+		{"`" + path + "`", path},
+		{"[**A** `B` C](" + path + ")", "A B C"},
+		{"Name | File\n---|---\nref | [`platform.md`](" + path + ")", "platform.md"},
+	} {
+		for _, width := range []int{20, 100} {
+			e := entry{Message: Message{Role: "assistant", Text: tc.source}}
+			var linked strings.Builder
+			for i, row := range e.rows(width) {
+				cells := uv.NewStyledString(row).Lines(ansi.GraphemeWidth)
+				for _, span := range e.documentSpans(i) {
+					if span.target.path != path {
+						t.Fatalf("width %d: unexpected target %+v", width, span)
+					}
+					for _, cell := range cells[0][span.start:span.end] {
+						linked.WriteString(cell.Content)
+						if cell.Style.Underline != uv.UnderlineSingle || cell.Content == "A" && cell.Style.Attrs&uv.AttrBold == 0 {
+							t.Fatalf("width %d: lost style on %q in %q", width, cell.Content, row)
+						}
+					}
+				}
+			}
+			if got := linked.String(); got != tc.label {
+				t.Fatalf("width %d: clicked label %q, want %q", width, got, tc.label)
+			}
+		}
+	}
+}
 
 func TestDocumentSpansUseRenderedCells(t *testing.T) {
 	const source = "界 [**同名**](docs/one.md#一), 同名 `docs/two.md#part`."
