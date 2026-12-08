@@ -31,6 +31,9 @@ func accepts(entries []string, name string) bool {
 }
 
 func (c *Client) allowsWorkerTool(name string) bool {
+	if name == "show_document" {
+		return c.canShowDocument()
+	}
 	if c.j.ParentID == "" {
 		return true
 	}

@@ -34,6 +34,7 @@ func tool(name, desc string, props map[string]string, required ...string) conver
 func builtins() []conversation.Tool {
 	return []conversation.Tool{
 		questionTool(),
+		tool("show_document", "Request a user-visible preview of a workspace Markdown (.md) file. Optionally pass a heading anchor. Use read_file to read content into the conversation instead.", map[string]string{"path": "string", "anchor": "string"}, "path"),
 		tool("read_file", "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.", map[string]string{"path": "string", "start_line": "integer", "line_count": "integer", "offset": "integer"}, "path"),
 		tool("glob_files", "Find files whose paths match a glob pattern. mode=count returns only the number of matches.", map[string]string{"pattern": "string", "path": "string", "mode": "string"}, "pattern"),
 		tool("grep_files", "Search file contents for literal text. mode is matches (default), files_with_matches, or count. head_limit sets the page size (up to 100). offset skips matching lines or files. Use the returned offset for the next page.", map[string]string{"pattern": "string", "path": "string", "include": "string", "mode": "string", "case_insensitive": "boolean", "context_lines": "integer", "head_limit": "integer", "offset": "integer"}, "pattern"),
@@ -69,7 +70,7 @@ func offsetValue(v *int) int {
 
 func needsReview(name string) bool {
 	switch name {
-	case "read_tool_result", "toolbox", "ask_user_question", "read_file", "glob_files", "list_files", "grep_files", "skill", "skill_search", "subagent":
+	case "read_tool_result", "toolbox", "ask_user_question", "show_document", "read_file", "glob_files", "list_files", "grep_files", "skill", "skill_search", "subagent":
 		return false
 	}
 	return true
@@ -77,7 +78,7 @@ func needsReview(name string) bool {
 func actionLabel(call conversation.Call) string {
 	var a toolArgs
 	_ = json.Unmarshal(call.Arguments, &a)
-	label := map[string]string{"ask_user_question": "Ask user", "read_file": "Read", "glob_files": "Match", "list_files": "List", "grep_files": "Search", "write_file": "Write", "edit_file": "Edit", "shell": "Run", "run_command": "Run", "skill": "Read skill", "skill_search": "Find skill"}[call.Name]
+	label := map[string]string{"ask_user_question": "Ask user", "read_file": "Read", "show_document": "Show document", "glob_files": "Match", "list_files": "List", "grep_files": "Search", "write_file": "Write", "edit_file": "Edit", "shell": "Run", "run_command": "Run", "skill": "Read skill", "skill_search": "Find skill"}[call.Name]
 	if label == "" {
 		return call.Name
 	}

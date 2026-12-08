@@ -61,7 +61,7 @@ func scopedTargets(call conversation.Call) (paths []string, directories, effectf
 		Paths             []string
 	}
 	switch call.Name {
-	case "read_file", "list_files", "glob_files", "grep_files", "edit_file", "write_file", "shell", "run_command", "vision":
+	case "read_file", "show_document", "list_files", "glob_files", "grep_files", "edit_file", "write_file", "shell", "run_command", "vision":
 	default:
 		return nil, false, false
 	}

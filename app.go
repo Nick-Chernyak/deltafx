@@ -196,7 +196,7 @@ func (a *app) chatEmitter(id string) func(engine.Event) {
 			return
 		}
 		ev := ui.Event{ToolName: raw.ToolName, Input: raw.Input, Questions: raw.Questions, ChatID: id, Kind: raw.Kind, Text: raw.Text, RequestID: raw.RequestID,
-			MessageID: raw.MessageID, ToolID: raw.ToolID, Status: raw.Status}
+			MessageID: raw.MessageID, ToolID: raw.ToolID, Status: raw.Status, Path: raw.Path, Anchor: raw.Anchor}
 		if raw.Prompt != nil {
 			ev.Prompt = composerInput(*raw.Prompt)
 		}

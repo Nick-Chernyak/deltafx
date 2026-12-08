@@ -40,6 +40,7 @@ type Event struct {
 	Prompt                        *Input
 	SessionID                     string
 	ToolName, Input               string
+	Path, Anchor                  string // show_document: canonical path and optional navigation target; Text holds the document.
 	Questions                     []Question
 	State                         *State
 	ChatID, Kind, Text, RequestID string
@@ -90,9 +91,10 @@ type entry struct {
 	timing                                *toolTiming
 	groupOpen                             bool
 	Message
-	id, status string
-	cacheWidth int
-	cacheLines []string
+	id, status         string
+	cacheWidth         int
+	cacheLines         []string
+	cacheDocumentSpans [][]documentSpan
 }
 type savedDraft struct {
 	editor editor
@@ -108,6 +110,8 @@ type stopGesture struct {
 }
 
 type thread struct {
+	document      *documentPane
+	dismissedDocs map[string]bool // manually closed previews, scoped to this tab
 	approvalSince time.Time
 	mode          string
 	work          turnActivity
@@ -220,6 +224,9 @@ type dialog struct {
 }
 
 type Model struct {
+	documentClick   dividerClick
+	documentDrag    *documentPane
+	documentTimer   bool
 	transcriptCache visibleTranscript
 	console         *consoleInput
 	themeName       string
@@ -404,10 +411,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	m.reuseTranscript = false
 	cmd := m.update(msg)
-	return m, tea.Batch(cmd, m.scheduleMotion())
+	return m, tea.Batch(cmd, m.scheduleMotion(), m.scheduleDocumentPoll())
 }
 
 func (m *Model) update(msg tea.Msg) tea.Cmd {
+	switch v := msg.(type) {
+	case documentPoll:
+		m.documentTimer = false
+		return m.refreshDocument()
+	case documentRead:
+		m.acceptDocument(v)
+		return nil
+	}
 	if v, ok := msg.(forkOptions); ok {
 		if m.dialog.kind != "fork-reading" || v.serial != m.dialog.serial {
 			return nil
@@ -499,17 +514,29 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		}
 	case tea.WindowSizeMsg:
 		if m.width != v.Width || m.height != v.Height {
+			m.resetDocumentGesture()
 			m.selection = nil
 		}
 		m.width, m.height = max(1, v.Width), max(1, v.Height)
 		m.showNavCursor(m.navItems())
 	case tea.BlurMsg:
+		m.resetDocumentGesture()
 		m.stopGesture = stopGesture{}
 		m.blurred = true
 		m.nav.clearRenameClick()
 	case tea.FocusMsg:
 		m.blurred = false
 	case streamEvent:
+		if v.event.Kind == "show_document" {
+			// A background turn must not replace the visible chat's document.
+			if tab := activeChat(m.workspace()); tab != nil && tab.ID == v.event.ChatID {
+				if d := m.prepareDocument(v.event.Path, v.event.Anchor, true); d != nil {
+					d.revision++ // supersede any older poll; engine already validated these bytes
+					m.acceptDocument(documentRead{chat: tab.ID, pane: d, revision: d.revision, canonical: v.event.Path, text: v.event.Text})
+				}
+			}
+			return next(m.act.Events)
+		}
 		if v.event.Kind == "tabs" && v.event.State != nil {
 			m.apply(*v.event.State)
 			return tea.Batch(next(m.act.Events), m.activate())
@@ -1080,6 +1107,7 @@ func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
 }
 
 func (m *Model) key(k tea.KeyMsg) tea.Cmd {
+	m.resetDocumentGesture()
 	if k.Type != tea.KeyEsc || m.dialog.kind != "" || m.nav.focus || m.selection != nil {
 		m.stopGesture = stopGesture{}
 	}
@@ -1109,6 +1137,9 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		if c := activeChat(m.workspace()); c != nil {
 			return m.copyPicker(c.ID)
 		}
+		return nil
+	}
+	if m.documentKey(k) {
 		return nil
 	}
 	if handled, cmd := m.navKey(k); handled {
@@ -1380,6 +1411,7 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 		m.nav.clearRenameClick()
 	}
 	if m.dialog.kind != "" {
+		m.resetDocumentGesture()
 		if (m.dialog.kind == "tool-log" || m.dialog.kind == "usage") && tea.MouseEvent(v).IsWheel() {
 			if v.Button == tea.MouseButtonWheelDown {
 				m.dialog.scroll += 3
@@ -1404,9 +1436,15 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 		}
 		return nil
 	}
+	if m.documentMouse(v) {
+		return nil
+	}
 	if handled, cmd := m.composerClick(v); handled {
 		return cmd
 	}
+	if divider, _, ok := m.documentGeometry(); ok && divider < 0 {
+		return nil
+	} // No transcript or rail below the document.
 	if handled, cmd := m.selectMouse(v); handled {
 		return cmd
 	}

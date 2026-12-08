@@ -89,12 +89,16 @@ func parsePipeTable(lines []string, start int) (*pipeTable, int) {
 	return t, end
 }
 
-func (t *pipeTable) render(width int) []string {
+func (t *pipeTable) render(width int, links *documentLinks) []string {
+	return t.renderCells(width, links.renderInline)
+}
+
+func (t *pipeTable) renderCells(width int, inline func(string) string) []string {
 	n := len(t.align)
 	widths := make([]int, n)
 	for _, row := range t.rows {
 		for col, s := range row {
-			row[col] = renderInline(s)
+			row[col] = inline(s)
 			widths[col] = max(1, widths[col], ansi.StringWidth(row[col]))
 		}
 	}

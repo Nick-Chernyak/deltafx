@@ -36,9 +36,16 @@ func supportsLinks(tty bool, termName, wtSession, program string) bool {
 	return wtSession != "" || strings.EqualFold(program, "WezTerm") || strings.EqualFold(program, "vscode")
 }
 
-func renderInline(s string) string {
+func renderInline(s string) string { return (*documentLinks)(nil).renderInline(s) }
+
+func (links *documentLinks) renderInline(s string) string {
+	return links.renderInlineText(s, false)
+}
+
+// Keep emphasis and code delimiters visible in a monochrome document preview.
+func (links *documentLinks) renderInlineText(s string, delimiters bool) string {
 	if !strings.ContainsAny(s, "[<\\`*_&") && !strings.Contains(s, "://") && !strings.Contains(s, "www.") {
-		return s
+		return links.plainPaths(s)
 	}
 	content := strings.Trim(s, " ")
 	if content == "" {
@@ -47,10 +54,10 @@ func renderInline(s string) string {
 	source := []byte(content)
 	doc := inlineParser.Parse(text.NewReader(source))
 	i := strings.Index(s, content)
-	return s[:i] + inlineChildren(doc, source) + s[i+len(content):]
+	return s[:i] + links.inlineChildren(doc, source, delimiters) + s[i+len(content):]
 }
 
-func inlineChildren(parent ast.Node, source []byte) string {
+func (links *documentLinks) inlineChildren(parent ast.Node, source []byte, delimiters bool) string {
 	var out strings.Builder
 	for node := parent.FirstChild(); node != nil; node = node.NextSibling() {
 		switch n := node.(type) {
@@ -59,31 +66,46 @@ func inlineChildren(parent ast.Node, source []byte) string {
 			if n.IsRaw() {
 				out.Write(value)
 			} else {
-				out.WriteString(line(markdownValue(value)))
+				out.WriteString(links.plainPaths(line(markdownValue(value))))
 			}
 		case *ast.CodeSpan:
 			var code strings.Builder
 			for child := n.FirstChild(); child != nil; child = child.NextSibling() {
 				code.Write(child.(*ast.Text).Value(source))
 			}
-			out.WriteString(inlineCode.Render(code.String()))
+			literal := code.String()
+			label := inlineCode.Render(literal)
+			if delimiters {
+				label = "`" + literal + "`"
+			}
+			if links != nil && strings.IndexFunc(literal, unicode.IsSpace) < 0 {
+				if target, ok := parseDocumentTarget(literal, false); ok {
+					label = links.mark(label, target)
+				}
+			}
+			out.WriteString(label)
 		case *ast.Emphasis:
 			style := lipgloss.NewStyle().Italic(true)
 			if n.Level == 2 {
 				style = bold
 			}
-			out.WriteString(style.Render(inlineChildren(n, source)))
+			label := links.inlineChildren(n, source, delimiters)
+			if delimiters {
+				mark := strings.Repeat("*", n.Level)
+				label = mark + label + mark
+			}
+			out.WriteString(style.Render(label))
 		case *ast.Link:
-			out.WriteString(renderLink(inlineChildren(n, source), markdownValue(n.Destination)))
+			out.WriteString(links.link((*documentLinks)(nil).inlineChildren(n, source, delimiters), markdownValue(n.Destination)))
 		case *ast.AutoLink:
 			out.WriteString(renderLink(string(n.Label(source)), string(n.URL(source))))
 		case *ast.Image:
 			// A referenced image is a link to its source in a text terminal.
-			out.WriteString(renderLink(inlineChildren(n, source), markdownValue(n.Destination)))
+			out.WriteString(links.link((*documentLinks)(nil).inlineChildren(n, source, delimiters), markdownValue(n.Destination)))
 		case *ast.RawHTML:
 			out.Write(n.Segments.Value(source))
 		default:
-			out.WriteString(inlineChildren(node, source))
+			out.WriteString(links.inlineChildren(node, source, delimiters))
 		}
 	}
 	return out.String()

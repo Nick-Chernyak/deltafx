@@ -100,19 +100,26 @@ func (m *Model) paneGeometry() (left, width int) {
 	if rail == m.width {
 		return 0, m.width
 	}
+	right := m.width
+	if divider, _, ok := m.documentGeometry(); ok {
+		if divider < 0 {
+			return 0, m.width
+		}
+		right = divider
+	}
 	left = rail
 	if rail > 0 {
 		left++
 	}
 	if m.themeName == "editorial" {
 		if rail > 0 {
-			left += min(2, max(0, m.width-left-23))
+			left += min(2, max(0, right-left-23))
 		}
-		available := max(1, m.width-left-1)
+		available := max(1, right-left-1)
 		width = min(100, available)
 		return left + (available-width)/2, width
 	}
-	return left, m.width - left
+	return left, right - left
 }
 func (m *Model) chatWidth() int {
 	_, w := m.paneGeometry()

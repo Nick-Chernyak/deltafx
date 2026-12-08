@@ -31,6 +31,14 @@ func (d *TerminalReader) streamData(ctx context.Context, readc chan []byte) erro
 
 	// Store the value of VT Input Mode for later use.
 	d.vtInput = cc.newMode&windows.ENABLE_VIRTUAL_TERMINAL_INPUT != 0
+	// Console hosts can deliver real MOUSE_EVENT records even when VT input
+	// is enabled. Request them for mouse-aware clients, just as we request
+	// the terminal's SGR reports. Close restores the original console mode.
+	if d.MouseMode != nil && *d.MouseMode != 0 {
+		if err := windows.SetConsoleMode(cc.conin, cc.newMode|windows.ENABLE_MOUSE_INPUT); err != nil {
+			return fmt.Errorf("enable console mouse input: %w", err)
+		}
+	}
 
 	var buf bytes.Buffer
 	var records []xwindows.InputRecord
@@ -197,7 +205,9 @@ func (d *TerminalReader) serializeWin32InputRecords(records []xwindows.InputReco
 				int(mevent.MousePositon.X), int(mevent.MousePositon.Y), isRelease,
 			))
 
-			d.lastMouseBtns = mevent.ButtonState
+			// Wheel records pack a signed scroll delta in the high word.
+			// Only the pressed buttons belong in the next transition.
+			d.lastMouseBtns = mevent.ButtonState & 0xffff
 
 		case xwindows.WINDOW_BUFFER_SIZE_EVENT:
 			wevent := record.WindowBufferSizeEvent()

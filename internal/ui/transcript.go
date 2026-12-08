@@ -15,6 +15,10 @@ func (m *Model) restyleTranscript() {
 	m.transcriptCache = visibleTranscript{}
 	for _, t := range m.threads {
 		clearTranscriptRows(t.entries)
+		if d := t.document; d != nil {
+			// A terminal background change can select a different palette for the same theme.
+			d.body.width = 0
+		}
 	}
 	if s := m.selection; s != nil {
 		// The live thread can change while the user is dragging.

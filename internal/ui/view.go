@@ -38,6 +38,7 @@ func (e *entry) rows(width int) []string {
 		return e.cacheLines
 	}
 	var rows []string
+	e.cacheDocumentSpans = nil
 	if e.Role == "tool" || e.Role == "thought" {
 		title, details, _ := strings.Cut(e.Text, "\n")
 		mark := "·"
@@ -101,8 +102,17 @@ func (e *entry) rows(width int) []string {
 		return rows
 	}
 	if e.Role == "assistant" || e.Role == "text" {
-		for _, s := range markdownRows(e.Text, max(1, width-4)) {
-			rows = append(rows, "  "+s)
+		var links documentLinks
+		body := links.rows(e.Text, max(1, width-4))
+		if len(links) != 0 {
+			e.cacheDocumentSpans = make([][]documentSpan, len(body))
+		}
+		for i, s := range body {
+			row := "  " + s
+			if len(links) != 0 {
+				row, e.cacheDocumentSpans[i] = links.extract(row)
+			}
+			rows = append(rows, row)
 		}
 	} else {
 		prefix := "  "
@@ -336,6 +346,9 @@ func (m *Model) panel() []string {
 			" Ctrl+F           Attach an image by path",
 			" Ctrl+X           Remove the last attachment",
 			" PgUp / PgDn      Scroll chat",
+			" Document pane    Alt+Up/Down scroll; Alt+P pin; Alt+X close",
+			"                  Drag divider to resize; double-click for full width",
+			"                  Alt+E expand/restore (or click Expand/Shrink)",
 			" Esc twice        Stop the active turn",
 			" Ctrl+Q           Quit",
 			"", low.Render(" Esc back"),
@@ -600,6 +613,17 @@ func (m *Model) View() string {
 	if m.width < 22 || m.height < 12 {
 		return crop("Δf · resize terminal", m.width)
 	}
+	divider, docWidth, hasDoc := m.documentGeometry()
+	if hasDoc && divider < 0 {
+		c := activeChat(m.workspace())
+		footer := m.composer(c, m.threads[c.ID])
+		height := max(3, m.height-len(footer))
+		rows := m.documentViewport(docWidth, height)
+		for _, row := range footer[len(footer)-(m.height-height):] {
+			rows = append(rows, crop(row, m.width))
+		}
+		return strings.Join(rows, "\n")
+	}
 	railWidth := m.railWidth()
 	if railWidth == m.width {
 		return strings.Join(m.sidebarRows(railWidth), "\n")
@@ -614,6 +638,10 @@ func (m *Model) View() string {
 	if railWidth > 0 {
 		rail = m.sidebarRows(railWidth)
 	}
+	var docRows []string
+	if hasDoc {
+		docRows = m.documentRows(docWidth)
+	}
 	for i, row := range rows {
 		rows[i] = crop(row, pane.width)
 		if m.themeName == "editorial" {
@@ -623,6 +651,9 @@ func (m *Model) View() string {
 			}
 		} else if railWidth > 0 {
 			rows[i] = rail[i] + navDivider.Render(uiLabel("│")) + rows[i]
+		}
+		if hasDoc {
+			rows[i] += strings.Repeat(" ", max(0, divider-ansi.StringWidth(rows[i]))) + navDivider.Render(uiLabel("│")) + docRows[i]
 		}
 	}
 	return strings.Join(rows, "\n")

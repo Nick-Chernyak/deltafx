@@ -30,6 +30,7 @@ const inlineToolResultBytes = 48 << 10
 
 type Option struct{ ID, Name, Kind string }
 type Event struct {
+	Path, Anchor                                     string // show_document: workspace-relative path and optional heading
 	Prompt                                           *Followup
 	ToolName, Input                                  string
 	Questions                                        []Question
@@ -688,7 +689,11 @@ func (c *Client) RunInput(parent context.Context, input Followup, queue *Steerin
 		}
 		msgID := fmt.Sprint(len(c.j.Messages))
 		var streamed strings.Builder
-		system := c.workerPrompt(systemPrompt) + runtimeContext(c.j.Workspace, c.j.Mode) + delegation + scopedGuidance + instructions + "\n" + messageInstructions
+		basePrompt := systemPrompt
+		if known["show_document"] {
+			basePrompt += "\n" + documentPreviewGuidance + "\n"
+		}
+		system := c.workerPrompt(basePrompt) + runtimeContext(c.j.Workspace, c.j.Mode) + delegation + scopedGuidance + instructions + "\n" + messageInstructions
 		system = joinHookNotes(system, c.hookState.startContext)
 		requestCtx, endRequest := queue.interruptible(ctx)
 		if requestCtx.Err() != nil {

@@ -26,6 +26,10 @@ func fenceMarker(s string) (marker, info string) {
 // All model text passes through plain before we add any terminal styling.
 // Incomplete fences are normal while streaming and stay open to the last row.
 func markdownRows(text string, width int) []string {
+	return (*documentLinks)(nil).rows(text, width)
+}
+
+func (links *documentLinks) rows(text string, width int) []string {
 	width = max(1, width)
 	var rows []string
 	fence := ""
@@ -66,7 +70,7 @@ func markdownRows(text string, width int) []string {
 		}
 		if i+1 < len(lines) && strings.Contains(raw, "|") {
 			if table, end := parsePipeTable(lines, i); table != nil {
-				rows = append(rows, table.render(width)...)
+				rows = append(rows, table.render(width, links)...)
 				i = end - 1
 				continue
 			}
@@ -85,7 +89,7 @@ func markdownRows(text string, width int) []string {
 			prefix = m[1] + mark + " "
 			text = m[3]
 		}
-		styled := renderInline(text)
+		styled := links.renderInline(text)
 		if heading {
 			styled = iris.Bold(!editorial).Render(styled)
 		}

@@ -64,6 +64,18 @@ While Δf is working, type a correction in the same chat and hit **Enter**. A te
 
 To send two screenshots, use Win+Shift+S, press Ctrl+P in Δf, and repeat before hitting Enter. The composer lists the attachment count and names. You can also copy several pictures in Explorer and press Ctrl+P once. Unsent drafts and images stay with their tabs for the life of the app.
 
+### Show a workspace document
+
+Click a workspace `.md` path or a Markdown link to one in an assistant response. A `#heading` fragment opens the document at that heading. To open a link without a mouse, enter `/links`, filter by path, choose with the arrow keys, and press Enter. Dragging over a link still selects text to copy.
+
+Ask the agent, for example, “Show me `docs/guide.md` at ‘What runs where’.” The main chat can show a workspace Markdown file in the document viewer, optionally at a heading. When a new document is the main deliverable or the agent recommends a specific section, it can offer or open a preview. Its reply still includes a clickable workspace-relative link, such as `[What runs where](docs/guide.md#what-runs-where)`. Incidental references get just a link, and background workers cannot open the viewer.
+
+The preview stays with its chat. Scroll with the wheel over the document or use **Alt+Up/Down** from the composer. Click the document to read with **Up/Down**, **Page Up/Page Down**, **Home** and **End**. On a long document, drag the scrollbar at the right edge to move to a distant section, or click the track to move by a page.
+
+Drag the divider to resize. Double-click the divider, click **Expand**, or press **Alt+E** to read at the full terminal width above the composer. Click **Shrink** or press **Alt+E** again to restore the previous split width. **Pin** (**Alt+P**) keeps agent requests from replacing what you are reading. **X** (**Alt+X**) closes the pane.
+
+While the terminal is focused, the visible document is checked for changes about every two seconds. Refresh and resize keep your place where possible. If the panes cannot fit side by side, the body stays visible above the composer. Widen the terminal to return to the split automatically, or close the preview to see the transcript.
+
 ## What runs where
 
 ### Native-first Claude chats

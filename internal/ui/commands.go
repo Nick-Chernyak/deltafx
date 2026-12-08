@@ -49,6 +49,7 @@ var commands = []commandSpec{
 	{"compact", "Summarize older turns, optionally with a focus"},
 	{"undo", "Review and undo this chat's latest file change"},
 	{"copy", "Copy a message or the whole conversation"},
+	{"links", "Open a workspace Markdown link from an assistant response"},
 	{"delete", "Delete this chat"},
 	{"fork", "Fork the current saved conversation"},
 	{"dx", "Create and open a child chat"},
@@ -123,7 +124,7 @@ func setDraft(t *thread, text string) {
 func opensPicker(name string) bool {
 	switch name {
 	case "model", "effort", "permissions", "settings", "history", "resume", "chats", "workspace",
-		"details", "keys", "new", "provider", "login", "theme", "copy", "image", "rename", "usage":
+		"details", "keys", "new", "provider", "login", "theme", "copy", "links", "image", "rename", "usage":
 		return true
 	}
 	return false

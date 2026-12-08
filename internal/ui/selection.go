@@ -14,12 +14,14 @@ type selectableLine struct {
 	display string
 	inset   int
 	group   int // entry index plus one for a clickable summary
+	links   []documentSpan
 }
 type selection struct {
 	id            string
 	width, scroll int
 	lines         []selectableLine
 	start, end    cell
+	dragged       bool    // don't follow a link after a drag back to the press cell
 	entries       []entry // the same content can be repainted after a theme switch
 }
 
@@ -90,6 +92,9 @@ func selectableRows(t *thread, width int) []selectableLine {
 		e := &t.entries[b.start]
 		for i, row := range slices.Backward(b.rows) {
 			l := selectableLine{display: row, inset: 2}
+			if e.Role == "assistant" || e.Role == "text" {
+				l.links = e.documentSpans(i)
+			}
 			switch e.Role {
 			case "user", "error", "tool", "thought":
 				l.inset = 4
@@ -169,14 +174,23 @@ func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 	pos := cell{row, min(max(0, x), ansi.StringWidth(s.lines[row].display))}
 	switch {
 	case tea.MouseEvent(v).IsWheel() || v.Action == tea.MouseActionMotion:
+		s.dragged = s.dragged || tea.MouseEvent(v).IsWheel() || pos != s.start
 		s.end = pos
 	case v.Action == tea.MouseActionPress:
+		s.dragged = false
 		s.start = pos
 		s.end = pos
 	case v.Action == tea.MouseActionRelease:
 		s.end = pos
 		m.selection = nil
 		if s.start == s.end {
+			if !s.dragged && x >= 0 && x < width && v.Y >= transcriptTop && v.Y < transcriptTop+height && s.top(height)+v.Y-transcriptTop == row {
+				for _, span := range s.lines[row].links {
+					if span.start <= x && x < span.end {
+						return true, m.openDocument(span.target.path, span.target.anchor, false)
+					}
+				}
+			}
 			group := s.lines[row].group - 1
 			if group >= 0 && group < len(t.entries) && t.entries[group].groupable() && x >= 2 && x < ansi.StringWidth(s.lines[row].display) {
 				t.entries[group].groupOpen = !t.entries[group].groupOpen

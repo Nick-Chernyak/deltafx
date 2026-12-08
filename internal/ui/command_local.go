@@ -34,6 +34,8 @@ func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 			{Value: "keep", Name: "Keep this chat"},
 			{Value: "new", Name: "Open a fresh chat", Description: "This saved chat stays in its own tab."},
 		}})
+	case "links":
+		return m.documentLinkPicker(c.ID, t, arg)
 	case "copy":
 		return m.copyPicker(c.ID)
 	case "delete":
@@ -153,6 +155,13 @@ func (m *Model) applyChoice(id, key, value string) tea.Cmd {
 			return nil
 		}
 		return m.runLocal(id, "/undo", func() (string, error) { return m.act.Direct(id, "undo", value) })
+	case "document-link":
+		m.dialog = dialog{}
+		if c := activeChat(m.workspace()); c != nil && c.ID == id {
+			path, anchor, _ := strings.Cut(value, "\x00")
+			return m.openDocument(path, anchor, false)
+		}
+		return nil
 	case "copy-choice":
 		return m.copyChosen(id, value)
 	case "confirm-delete":
