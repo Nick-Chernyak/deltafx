@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"deltafx/internal/catalog"
 	"deltafx/internal/engine"
@@ -68,6 +69,7 @@ func (a *app) actions() ui.Actions {
 			return opts, err
 		},
 		UndoPreview: a.previewUndo,
+		Usage:       a.usage,
 		DeleteChat:  a.deleteChat,
 		Rename:      a.rename,
 		AddWorkspace: func(path string) (ui.State, error) {
@@ -108,6 +110,31 @@ func (a *app) info(id string) (catalog.Workspace, catalog.Chat, error) {
 		return w, c, errors.New("chat not found")
 	}
 	return w, c, nil
+}
+
+func (a *app) usage(ctx context.Context, id string) (ui.UsageReport, error) {
+	w, c, err := a.info(id)
+	if err != nil {
+		return ui.UsageReport{}, err
+	}
+	chat, chatErr := engine.ReadChatUsage(c.Session, w.Path, c.Provider)
+	if c.Legacy != "" && c.Session == "" {
+		// Old FX tabs stay on the legacy runtime when first opened.
+		chat.Native = false
+	}
+	report := ui.UsageReport{Chat: chat}
+	if chatErr != nil {
+		chatErr = fmt.Errorf("read chat usage: %w", chatErr)
+	}
+	if c.Provider == "claude" {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(a.ctx, cancel)
+		defer stop()
+		report.Account, err = providers.ClaudeLimits(ctx, w.Path)
+	}
+	report.FetchedAt = time.Now()
+	return report, errors.Join(chatErr, err)
 }
 
 // open attaches the saved session to this tab before accepting its first prompt.

@@ -19,6 +19,16 @@ import (
 
 const eventFormat = 2
 
+// Partial readers can skip decoding tool output, messages and attachments.
+// Only the full view can become the basis for a transcript snapshot.
+type journalView uint8
+
+const (
+	fullJournal journalView = iota
+	journalMetadata
+	journalUsage
+)
+
 // State as it appears in a snapshot. Attachments and undo bytes stay in blobs.
 type eventState struct {
 	Meta       map[string]json.RawMessage `json:"meta"`
@@ -189,7 +199,7 @@ func sameFileChange(a, b fileChange) bool {
 	return a.ID == b.ID && a.Phase == b.Phase && a.After == b.After && a.Path == b.Path && a.Existed == b.Existed && a.BeforeBlob == b.BeforeBlob && a.BeforeSize == b.BeforeSize && bytes.Equal(a.Before, b.Before)
 }
 
-func (s *eventState) apply(ops []sessionEvent, headOnly bool) error {
+func (s *eventState) apply(ops []sessionEvent, view journalView) error {
 	clonedMessages := false
 	for _, op := range ops {
 		if (op.Type == "session.create") != (len(s.Meta) == 0) {
@@ -212,7 +222,7 @@ func (s *eventState) apply(ops []sessionEvent, headOnly bool) error {
 				}
 			}
 		case "message.append", "message.update", "assistant.commit":
-			if headOnly {
+			if view != fullJournal {
 				continue
 			}
 			if op.Message == nil {
@@ -239,7 +249,7 @@ func (s *eventState) apply(ops []sessionEvent, headOnly bool) error {
 			}
 			s.Messages[op.Index] = *op.Message
 		case "model_call":
-			if headOnly {
+			if view == journalMetadata {
 				continue
 			}
 			if op.Usage == nil {
@@ -247,11 +257,11 @@ func (s *eventState) apply(ops []sessionEvent, headOnly bool) error {
 			}
 			s.Usage = append(s.Usage, *op.Usage)
 		case "context.checkpoint":
-			if !headOnly {
+			if view == fullJournal {
 				s.Checkpoint = op.Checkpoint
 			}
 		case "undo.intent", "undo.complete":
-			if headOnly {
+			if view != fullJournal {
 				continue
 			}
 			d := op.Undo
@@ -264,7 +274,7 @@ func (s *eventState) apply(ops []sessionEvent, headOnly bool) error {
 			kept := s.Changes[d.Drop : d.Drop+d.Keep]
 			s.Changes = append(slices.Clone(kept), d.Append...)
 		case "assistant.delta":
-			if !headOnly {
+			if view == fullJournal {
 				s.Draft += op.Text
 			}
 		case "assistant.clear":
@@ -276,7 +286,7 @@ func (s *eventState) apply(ops []sessionEvent, headOnly bool) error {
 	return nil
 }
 
-func (c *journalCursor) materialize(dir string, headOnly bool) (journal, error) {
+func (c *journalCursor) materialize(dir string, view journalView) (journal, error) {
 	var j journal
 	meta, err := json.Marshal(c.State.Meta)
 	if err != nil {
@@ -290,7 +300,10 @@ func (c *journalCursor) materialize(dir string, headOnly bool) (journal, error) 
 	}
 	j.Updated = c.Updated
 	j.cursor = c
-	if headOnly {
+	if view != fullJournal {
+		if view == journalUsage {
+			j.Usage = c.State.Usage
+		}
 		c.headOnly = true
 		c.State = eventState{Meta: c.State.Meta}
 		return j, nil
@@ -324,7 +337,7 @@ func validSession(j *journal, id string) error {
 }
 
 func readJournal(id string) (journal, error) {
-	j, err := readEventJournal(id, false)
+	j, err := readEventJournal(id, fullJournal)
 	if err == nil {
 		// If a process stopped after committing the migration but before
 		// archiving v1, retry that housekeeping on the next writable save.
@@ -336,6 +349,11 @@ func readJournal(id string) (journal, error) {
 	if !errors.Is(err, ErrSessionMissing) {
 		return j, err
 	}
+	return readLegacyJournal(id)
+}
+
+func readLegacyJournal(id string) (journal, error) {
+	var j journal
 	_, p, err := journalPaths(id)
 	if err != nil {
 		return journal{}, err
@@ -362,7 +380,7 @@ func readJournal(id string) (journal, error) {
 	return j, nil
 }
 
-func readEventHead(id string) (journal, error) { return readEventJournal(id, true) }
+func readEventHead(id string) (journal, error) { return readEventJournal(id, journalMetadata) }
 
 func saveJournal(j *journal) error { return persistEvents(j, nil) }
 func appendJournalDraft(j *journal, delta string) error {
@@ -398,7 +416,7 @@ func persistEvents(j *journal, extra []sessionEvent) error {
 	next.Seq++
 	next.Commit = makeID()
 	next.Updated = time.Now().UTC()
-	if err = next.State.apply(ops, false); err != nil {
+	if err = next.State.apply(ops, fullJournal); err != nil {
 		return err
 	}
 
@@ -442,7 +460,7 @@ func persistEvents(j *journal, extra []sessionEvent) error {
 	return nil
 }
 
-func readEventJournal(id string, headOnly bool) (journal, error) {
+func readEventJournal(id string, view journalView) (journal, error) {
 	dir, err := sessionDir(id)
 	if err != nil {
 		return journal{}, err
@@ -455,9 +473,9 @@ func readEventJournal(id string, headOnly bool) (journal, error) {
 		return journal{}, err
 	}
 	defer f.Close()
-	c, err := replayEventFile(f, dir, id, headOnly)
+	c, err := replayEventFile(f, dir, id, view)
 	if err != nil {
 		return journal{}, err
 	}
-	return c.materialize(dir, headOnly)
+	return c.materialize(dir, view)
 }

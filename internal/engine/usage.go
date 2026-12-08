@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -75,73 +76,117 @@ func (c *Client) auxiliaryCompletion(ctx context.Context, purpose string, req co
 	return reply, err
 }
 
-type tokenCounter struct {
-	total   int64
-	reports int
+// UsageCount counts only records in which the provider reported this metric.
+type UsageCount struct {
+	Total   int64
+	Reports int
 }
 
-func (c *tokenCounter) add(n *int64) {
+func (c *UsageCount) add(n *int64) {
 	if n != nil {
-		c.total += *n
-		c.reports++
+		c.Total += *n
+		c.Reports++
 	}
 }
-func (c tokenCounter) label(n int) string {
-	if c.reports == 0 {
+func (c UsageCount) label(n int) string {
+	if c.Reports == 0 {
 		return "unknown"
 	}
-	s := strconv.FormatInt(c.total, 10)
-	if c.reports < n {
-		return fmt.Sprintf("%s (%d/%d calls reported)", s, c.reports, n)
+	s := strconv.FormatInt(c.Total, 10)
+	if c.Reports < n {
+		return fmt.Sprintf("%s (%d/%d calls reported)", s, c.Reports, n)
 	}
 	return s
 }
 
-func usageStats(records []usageRecord) string {
-	if len(records) == 0 {
-		return "\nNo model usage recorded."
+// ChatUsage describes committed usage in one dfx journal. A fork starts its
+// own accounting. Input includes cache reads and writes; output includes reasoning.
+type ChatUsage struct {
+	Provider, Model, NativeSessionID                       string
+	Native                                                 bool
+	Records, Calls, ReviewCalls                            int
+	NativeResults, NativeSteps, MissingSteps, MainLoopOnly int
+	Input, Output, CacheRead, CacheWrite, Reasoning        UsageCount
+}
+
+// ReadChatUsage reads a committed snapshot, even when another process owns the
+// chat. Opening usage on an empty tab does not allocate a Claude session.
+func ReadChatUsage(id, workspace, provider string) (ChatUsage, error) {
+	if id == "" {
+		return ChatUsage{Provider: provider, Native: usesNativeClaude(provider, nil)}, nil
 	}
-	var input, output, cached, writes, reasoning tokenCounter
-	var nativeResults, steps, unknownSteps, mainLoopOnly int
+	j, err := readEventJournal(id, journalUsage)
+	if errors.Is(err, ErrSessionMissing) {
+		j, err = readLegacyJournal(id)
+	}
+	if err != nil {
+		return ChatUsage{}, err
+	}
+	if !strings.EqualFold(filepath.Clean(workspace), j.Workspace) || provider != j.Provider {
+		return ChatUsage{}, errors.New("chat does not belong to this workspace and provider")
+	}
+	u := summarizeChatUsage(j.Usage)
+	u.Provider, u.Model = j.Provider, j.Model
+	if j.Native != nil {
+		u.Native, u.NativeSessionID = true, j.Native.SessionID
+	}
+	return u, nil
+}
+
+func summarizeChatUsage(records []usageRecord) ChatUsage {
+	u := ChatUsage{Records: len(records)}
 	for _, r := range records {
 		if r.Native {
-			nativeResults++
+			u.NativeResults++
 			if r.NativeMainLoopOnly {
-				mainLoopOnly++
+				u.MainLoopOnly++
 			}
 			if r.Steps == nil {
-				unknownSteps++
+				u.MissingSteps++
 			} else {
-				steps += *r.Steps
+				u.NativeSteps += *r.Steps
 			}
+		} else {
+			u.Calls++
 		}
-		input.add(r.Input)
-		output.add(r.Output)
-		cached.add(r.CacheRead)
-		writes.add(r.CacheWrite)
-		reasoning.add(r.Reasoning)
+		if r.Purpose == "review" {
+			u.ReviewCalls++
+		}
+		u.Input.add(r.Input)
+		u.Output.add(r.Output)
+		u.CacheRead.add(r.CacheRead)
+		u.CacheWrite.add(r.CacheWrite)
+		u.Reasoning.add(r.Reasoning)
 	}
-	n := len(records)
+	return u
+}
+
+func usageStats(records []usageRecord) string {
+	u := summarizeChatUsage(records)
+	n := u.Records
+	if n == 0 {
+		return "\nNo model usage recorded."
+	}
 	var out strings.Builder
-	if nativeResults == 0 {
+	if u.NativeResults == 0 {
 		fmt.Fprintf(&out, "\n%d model calls", n)
 	} else {
-		fmt.Fprintf(&out, "\n%d Claude results · %d reported native steps", nativeResults, steps)
-		if unknownSteps > 0 {
-			fmt.Fprintf(&out, " · results missing step counts %d", unknownSteps)
+		fmt.Fprintf(&out, "\n%d Claude results · %d reported native steps", u.NativeResults, u.NativeSteps)
+		if u.MissingSteps > 0 {
+			fmt.Fprintf(&out, " · results missing step counts %d", u.MissingSteps)
 		}
-		if n > nativeResults {
-			fmt.Fprintf(&out, " · auxiliary calls %d", n-nativeResults)
+		if u.Calls > 0 {
+			fmt.Fprintf(&out, " · auxiliary calls %d", u.Calls)
 		}
-		if mainLoopOnly > 0 {
-			fmt.Fprintf(&out, " · results with main-loop usage only %d", mainLoopOnly)
+		if u.MainLoopOnly > 0 {
+			fmt.Fprintf(&out, " · results with main-loop usage only %d", u.MainLoopOnly)
 		}
 	}
-	fmt.Fprintf(&out, " · input %s · output %s", input.label(n), output.label(n))
-	fmt.Fprintf(&out, "\nCache read %s", cached.label(n))
-	if input.reports == n && cached.reports == n && input.total > 0 && cached.total <= input.total {
-		fmt.Fprintf(&out, " (%.1f%% of input)", 100*float64(cached.total)/float64(input.total))
+	fmt.Fprintf(&out, " · input %s · output %s", u.Input.label(n), u.Output.label(n))
+	fmt.Fprintf(&out, "\nCache read %s", u.CacheRead.label(n))
+	if u.Input.Reports == n && u.CacheRead.Reports == n && u.Input.Total > 0 && u.CacheRead.Total <= u.Input.Total {
+		fmt.Fprintf(&out, " (%.1f%% of input)", 100*float64(u.CacheRead.Total)/float64(u.Input.Total))
 	}
-	fmt.Fprintf(&out, " · cache write %s · reasoning %s", writes.label(n), reasoning.label(n))
+	fmt.Fprintf(&out, " · cache write %s · reasoning %s", u.CacheWrite.label(n), u.Reasoning.label(n))
 	return out.String()
 }

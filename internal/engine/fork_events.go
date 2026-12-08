@@ -134,7 +134,7 @@ func copyForkEvents(source journal, dest *journal, workers map[string]string) (*
 			continue
 		}
 		record.Seq, record.Commit = cursor.Seq+1, makeID()
-		if err := cursor.State.apply(record.Events, false); err != nil {
+		if err := cursor.State.apply(record.Events, fullJournal); err != nil {
 			return nil, err
 		}
 		data, err := json.Marshal(record)

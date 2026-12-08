@@ -56,6 +56,7 @@ var commands = []commandSpec{
 	{"resume", "Resume a saved conversation"},
 	{"settings", "Inspect and change chat settings"},
 	{"stats", "Inspect session statistics"},
+	{"usage", "View Claude plan limits and this chat's token usage"},
 	{"status", "Show session and runtime information"},
 	{"version", "Show the harness version"},
 }
@@ -68,7 +69,6 @@ var unavailableCommands = map[string]string{
 	"sound":      "Notification sounds are not available in this build.",
 	"statusline": "The terminal status line has no configurable segments yet.",
 	"trace":      "Native terminal trace export has not been ported.",
-	"usage":      "Provider usage reports are not available in this build.",
 	"fast":       "This provider control is not available in this build.",
 	"ultrafast":  "This provider control is not available in this build.",
 }
@@ -122,7 +122,7 @@ func setDraft(t *thread, text string) {
 func opensPicker(name string) bool {
 	switch name {
 	case "model", "effort", "permissions", "settings", "history", "resume", "chats", "workspace",
-		"details", "keys", "new", "provider", "login", "theme", "copy", "image", "rename":
+		"details", "keys", "new", "provider", "login", "theme", "copy", "image", "rename", "usage":
 		return true
 	}
 	return false
@@ -224,6 +224,10 @@ func (m *Model) runCommand(c *Chat, t *thread, s commandSpec, args string) tea.C
 		m.begin("keys")
 	case "details":
 		m.openTools(t)
+	case "usage":
+		m.begin("usage")
+		m.dialog.usage.chat = c.ID
+		return m.loadUsage()
 	case "skills":
 		return m.skillsCommand(args)
 	case "mcp":

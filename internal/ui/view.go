@@ -246,6 +246,8 @@ func (m *Model) panel() []string {
 		return m.renamePanel()
 	case "tool-log":
 		return m.toolLogPanel()
+	case "usage":
+		return m.usagePanel()
 	case "history":
 		return m.historyPanel()
 	case "commands", "config-choice", "cmd-output", "cmd-wait":
@@ -494,7 +496,7 @@ func (m *Model) visiblePanel() (int, []string) {
 		rows = append(rows[:available-1], rows[len(rows)-1])
 	}
 	switch m.dialog.kind {
-	case "tool-log", "cmd-output", "keys":
+	case "tool-log", "cmd-output", "keys", "usage":
 		return transcriptTop, rows
 	}
 	return m.height - 1 - len(rows), rows

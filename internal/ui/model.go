@@ -2,6 +2,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +44,7 @@ type Event struct {
 	Options                       []Option
 }
 type Actions struct {
+	Usage           func(context.Context, string) (UsageReport, error)
 	ForkPoints      func(chatID string) ([]ConfigValue, error)
 	ForkBefore      func(chatID string, index int, includeWorkers *bool) (State, bool, error)
 	ProviderOptions func() ([]Option, error)
@@ -198,6 +200,7 @@ func (t *thread) switchDraft() {
 }
 
 type dialog struct {
+	usage     usagePage
 	providers []Option
 	rename    renameForm
 	kind      string
@@ -249,6 +252,11 @@ func (m *Model) apply(s State) {
 		}
 	}
 	m.state = s
+	if m.dialog.kind == "usage" {
+		if c := activeChat(m.workspace()); c == nil || c.ID != m.dialog.usage.chat {
+			m.closeUsage()
+		}
+	}
 	if m.inlineRename() {
 		if field, _ := m.dialog.rename.target.name(s); field == nil {
 			m.dialog = dialog{}
@@ -411,6 +419,8 @@ func (m *Model) update(msg tea.Msg) tea.Cmd {
 		return cmd
 	}
 	switch v := msg.(type) {
+	case usageLoaded:
+		m.receiveUsage(v)
 	case stopGesture:
 		if m.stopGesture == v {
 			m.stopGesture = stopGesture{}
@@ -875,6 +885,9 @@ func (m *Model) providerPicker() tea.Cmd {
 
 func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
 	d := &m.dialog
+	if d.kind == "usage" {
+		return m.usageKey(k)
+	}
 	if d.kind == "rename" {
 		return m.renameKey(k)
 	}
@@ -1316,7 +1329,7 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 		m.nav.clearRenameClick()
 	}
 	if m.dialog.kind != "" {
-		if m.dialog.kind == "tool-log" && tea.MouseEvent(v).IsWheel() {
+		if (m.dialog.kind == "tool-log" || m.dialog.kind == "usage") && tea.MouseEvent(v).IsWheel() {
 			if v.Button == tea.MouseButtonWheelDown {
 				m.dialog.scroll += 3
 			} else {

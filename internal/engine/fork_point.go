@@ -66,7 +66,7 @@ func forkPrefix(id string, before int, until time.Time) (journal, time.Time, err
 		return journal{}, time.Time{}, err
 	}
 	var cut time.Time
-	c, err := replayEventPrefix(f, info.Size(), &journalCursor{ID: id}, false, func(c *journalCursor, r eventRecord) (int, bool) {
+	c, err := replayEventPrefix(f, info.Size(), &journalCursor{ID: id}, fullJournal, func(c *journalCursor, r eventRecord) (int, bool) {
 		if !until.IsZero() && !r.At.Before(until) {
 			return 0, true
 		}
@@ -92,7 +92,7 @@ func forkPrefix(id string, before int, until time.Time) (journal, time.Time, err
 	if before >= 0 && cut.IsZero() {
 		return journal{}, cut, errors.New("fork point is no longer available")
 	}
-	j, err := c.materialize(dir, false)
+	j, err := c.materialize(dir, fullJournal)
 	return j, cut, err
 }
 

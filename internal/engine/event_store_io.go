@@ -127,7 +127,7 @@ func writeCursorFile(dir, name string, c *journalCursor, durable bool) error {
 	return profile.Replace(f.Name(), filepath.Join(dir, name))
 }
 
-func loadCursorFile(id, dir, name string, log *os.File, size int64, headOnly bool) *journalCursor {
+func loadCursorFile(id, dir, name string, log *os.File, size int64, view journalView) *journalCursor {
 	empty := &journalCursor{ID: id}
 	f, err := openJournalReader(filepath.Join(dir, name))
 	if err != nil {
@@ -143,17 +143,21 @@ func loadCursorFile(id, dir, name string, log *os.File, size int64, headOnly boo
 		return empty
 	}
 	var c journalCursor
-	if headOnly {
-		// If header.json is missing, use the anchored full snapshot without
-		// decoding its message text, image references, or saved tool results.
+	if view != fullJournal {
+		// Read an anchored snapshot without decoding its message text, image
+		// references, or saved tool results. Only a full snapshot carries usage.
 		head := struct {
 			*journalCursor
 			State struct {
-				Meta map[string]json.RawMessage `json:"meta"`
+				Meta  map[string]json.RawMessage `json:"meta"`
+				Usage json.RawMessage            `json:"usage"`
 			} `json:"state"`
 		}{journalCursor: &c}
 		err = json.Unmarshal(snap.Cursor, &head)
 		c.State.Meta = head.State.Meta
+		if err == nil && view == journalUsage && len(head.State.Usage) > 0 {
+			err = json.Unmarshal(head.State.Usage, &c.State.Usage)
+		}
 	} else {
 		err = json.Unmarshal(snap.Cursor, &c)
 	}
@@ -164,7 +168,7 @@ func loadCursorFile(id, dir, name string, log *os.File, size int64, headOnly boo
 	return &c
 }
 
-func replayEventFile(f *os.File, dir, id string, headOnly bool) (*journalCursor, error) {
+func replayEventFile(f *os.File, dir, id string, view journalView) (*journalCursor, error) {
 	// Pin the length: this reader never observes half of a later append or
 	// chases a writer. Ignore only the last unterminated line.
 	st, err := f.Stat()
@@ -172,24 +176,24 @@ func replayEventFile(f *os.File, dir, id string, headOnly bool) (*journalCursor,
 		return nil, err
 	}
 	var c *journalCursor
-	if headOnly {
-		c = loadCursorFile(id, dir, "header.json", f, st.Size(), true)
+	if view == journalMetadata {
+		c = loadCursorFile(id, dir, "header.json", f, st.Size(), view)
 	}
 	if c == nil || c.Seq == 0 {
-		c = loadCursorFile(id, dir, "snapshot.json", f, st.Size(), headOnly)
+		c = loadCursorFile(id, dir, "snapshot.json", f, st.Size(), view)
 	}
-	return replayEventTail(f, st.Size(), c, headOnly)
+	return replayEventTail(f, st.Size(), c, view)
 }
 
 // Replay only commits beyond this validated boundary; a stale history-picker
 // index uses the same checks as a complete chat restore.
-func replayEventTail(f *os.File, size int64, c *journalCursor, headOnly bool) (*journalCursor, error) {
-	return replayEventPrefix(f, size, c, headOnly, nil)
+func replayEventTail(f *os.File, size int64, c *journalCursor, view journalView) (*journalCursor, error) {
+	return replayEventPrefix(f, size, c, view, nil)
 }
 
 // A historical fork can end before a message inside a bulk import record.
 // Validate the full record, then fold exactly the events preceding that point.
-func replayEventPrefix(f *os.File, size int64, c *journalCursor, headOnly bool, stop func(*journalCursor, eventRecord) (int, bool)) (*journalCursor, error) {
+func replayEventPrefix(f *os.File, size int64, c *journalCursor, view journalView, stop func(*journalCursor, eventRecord) (int, bool)) (*journalCursor, error) {
 	reader := bufio.NewReader(io.NewSectionReader(f, c.Offset, size-c.Offset))
 	for {
 		line, err := reader.ReadBytes('\n')
@@ -200,7 +204,7 @@ func replayEventPrefix(f *os.File, size int64, c *journalCursor, headOnly bool, 
 			return nil, err
 		}
 		var record eventRecord
-		if err = decodeEventRecord(line, &record, headOnly); err != nil {
+		if err = decodeEventRecord(line, &record, view); err != nil {
 			return nil, fmt.Errorf("read session %s at byte %d: %w", c.ID, c.Offset, err)
 		}
 		if record.Version != eventFormat || record.Seq != c.Seq+1 || len(record.Commit) != 24 || len(record.Events) == 0 || !bytes.HasSuffix(line, commitSuffix(record.Commit)) {
@@ -214,7 +218,7 @@ func replayEventPrefix(f *os.File, size int64, c *journalCursor, headOnly bool, 
 				c.forkLastOps = &n
 			}
 		}
-		if err = c.State.apply(ops, headOnly); err != nil {
+		if err = c.State.apply(ops, view); err != nil {
 			return nil, fmt.Errorf("session record %d: %w", record.Seq, err)
 		}
 		c.Updated = record.At
@@ -233,13 +237,14 @@ func replayEventPrefix(f *os.File, size int64, c *journalCursor, headOnly bool, 
 
 // Session permissions and tab titles are independent of potentially large
 // tool payloads. Validate JSON syntax but skip allocating those fields.
-func decodeEventRecord(line []byte, record *eventRecord, headOnly bool) error {
-	if !headOnly {
+func decodeEventRecord(line []byte, record *eventRecord, view journalView) error {
+	if view == fullJournal {
 		return json.Unmarshal(line, record)
 	}
 	type headerEvent struct {
-		Type string                     `json:"type"`
-		Set  map[string]json.RawMessage `json:"set,omitempty"`
+		Type  string                     `json:"type"`
+		Set   map[string]json.RawMessage `json:"set,omitempty"`
+		Usage json.RawMessage            `json:"usage,omitempty"`
 	}
 	var row struct {
 		Version int           `json:"v"`
@@ -253,7 +258,13 @@ func decodeEventRecord(line []byte, record *eventRecord, headOnly bool) error {
 	}
 	record.Version, record.Seq, record.At, record.Commit = row.Version, row.Seq, row.At, row.Commit
 	for _, ev := range row.Events {
-		record.Events = append(record.Events, sessionEvent{Type: ev.Type, Set: ev.Set})
+		op := sessionEvent{Type: ev.Type, Set: ev.Set}
+		if view == journalUsage && ev.Type == "model_call" && len(ev.Usage) > 0 {
+			if err := json.Unmarshal(ev.Usage, &op.Usage); err != nil {
+				return err
+			}
+		}
+		record.Events = append(record.Events, op)
 	}
 	return nil
 }

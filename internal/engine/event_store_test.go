@@ -80,7 +80,7 @@ func TestRenameSavedCommitsMetadataWithoutOpeningAttachmentsOrReplacingSnapshot(
 	if err != nil {
 		t.Fatal(err)
 	}
-	cursor, err := replayEventFile(f, dir, j.ID, true)
+	cursor, err := replayEventFile(f, dir, j.ID, journalMetadata)
 	f.Close()
 	if err != nil || cursor.lastSnapshot != 128 || len(cursor.State.Messages) != 0 || cursor.State.Draft != "" || string(cursor.State.Meta["title"]) != `"new title"` {
 		t.Fatal("snapshot fallback must reconstruct only the latest metadata", err)
