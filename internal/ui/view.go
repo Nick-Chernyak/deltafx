@@ -488,7 +488,7 @@ func reviewLabel(t *thread) string {
 func (m *Model) header(w *Workspace, c *Chat, t *thread, compact bool) string {
 	lead := "  "
 	if compact {
-		lead = uiLabel(" ≡  ")
+		lead = sidebarOpener()
 	}
 	review := reviewLabel(t)
 	right := ""

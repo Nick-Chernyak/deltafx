@@ -11,6 +11,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 
 	"deltafx/internal/images"
 )
@@ -1495,7 +1496,7 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 	m.nav.focus = false
 	left, _ := m.paneGeometry()
 	x := v.X - left
-	if v.Y == 0 && m.railWidth() == 0 && x >= 0 && x < 4 {
+	if v.Y == 0 && m.railWidth() == 0 && x >= 0 && x < ansi.StringWidth(sidebarOpener()) {
 		m.nav.focus = true
 		m.syncNavigator()
 		return nil

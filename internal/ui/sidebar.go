@@ -687,12 +687,18 @@ func (m *Model) sidebarItem(item navItem, width int, focused bool) string {
 	return span(navSurface, indent) + span(markStyle, mark) + nameField + span(tagStyle, tag) + span(navSurface, " ")
 }
 
+const wordmark = "Δf"
+
+func sidebarOpener() string {
+	return " " + navBrand.Render(wordmark) + navMuted.Render(uiLabel("›")) + " "
+}
+
 func (m *Model) sidebarRows(width int) []string {
 	rows := make([]string, m.height)
 	for i := range rows {
 		rows[i] = strings.Repeat(" ", width)
 	}
-	rows[0] = padBetween(navBrand.Render("  Δf"), navMuted.Render(uiLabel("‹  ")), width)
+	rows[0] = padBetween(navBrand.Render("  "+wordmark), navMuted.Render(uiLabel("‹  ")), width)
 	rows[sidebarLabelRow] = fill(navMuted.Render("  Chats"), width)
 	if m.state.WorkspaceSwitcher {
 		rows[sidebarLabelRow] = padBetween(navMuted.Render("  workspaces"), "+  ", width)

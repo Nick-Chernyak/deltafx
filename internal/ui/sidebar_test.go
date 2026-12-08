@@ -9,6 +9,38 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
+func TestWordmarkMovesBetweenSidebarAndChatHeader(t *testing.T) {
+	m := testUI(Actions{})
+	m.state.WorkspaceSwitcher = false
+	m.state.Workspaces[0].Chats[0].Title = strings.Repeat("界", 80)
+	header := func() string {
+		t.Helper()
+		row, _, _ := strings.Cut(ansi.Strip(m.View()), "\n")
+		if strings.Count(row, wordmark) != 1 || ansi.StringWidth(row) > m.width {
+			t.Fatalf("width %d: unexpected header %q", m.width, row)
+		}
+		return row
+	}
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	if !strings.Contains(ansi.Cut(header(), 0, m.railWidth()), wordmark) {
+		t.Fatal("expected the wordmark in the open sidebar")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyF3})
+	for _, width := range []int{120, 40, 22} {
+		m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+		row := header()
+		before, _, found := strings.Cut(row, wordmark)
+		if m.railWidth() != 0 || !found || !strings.Contains(row, "Auto review") {
+			t.Fatalf("width %d: collapsed header %q", width, row)
+		}
+		m.mouse(tea.MouseMsg{Button: tea.MouseButtonLeft, Action: tea.MouseActionPress, X: ansi.StringWidth(before) + 1, Y: 0})
+		if rail := m.railWidth(); rail == 0 || !strings.Contains(ansi.Cut(header(), 0, rail), wordmark) {
+			t.Fatalf("width %d: clicking the wordmark did not reopen the sidebar", width)
+		}
+		m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	}
+}
+
 func TestLeftNavigatorMouseKeyboardAndNarrowDrawer(t *testing.T) {
 	m := testUI(Actions{})
 	m.Update(tea.WindowSizeMsg{Width: 96, Height: 16})

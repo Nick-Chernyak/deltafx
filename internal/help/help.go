@@ -12,6 +12,7 @@ var pages embed.FS
 
 var topics = []struct{ name, description string }{
 	{"capabilities", "What dfx can do and which tools the current chat can use"},
+	{"dx", "Open a child chat, return to its parent and publish a report"},
 	{"setup", "Install on another Windows PC and start a chat"},
 	{"permissions", "Auto review, Ask, Read only, Always allow and saved approvals"},
 	{"mods", "Build, install, update and move a local mod"},
@@ -35,6 +36,8 @@ func Read(topic string) (string, error) {
 		topic = "setup"
 	case "overview", "features":
 		topic = "capabilities"
+	case "branch", "branches":
+		topic = "dx"
 	case "mode", "modes", "safety", "allowlist":
 		topic = "permissions"
 	case "mod":
