@@ -66,6 +66,22 @@ func copyForkEvents(source journal, dest *journal, workers map[string]string) (*
 				}
 				delete(op.Set, "agentCallId")
 				delete(op.Set, "agentMail")
+				if raw := op.Set["native"]; len(raw) > 0 && dest.Native != nil && string(raw) != "null" {
+					var state nativeSessionState
+					if err := json.Unmarshal(raw, &state); err != nil {
+						return nil, err
+					}
+					// The CLI keeps inherited message UUIDs. A second fork
+					// resolves them in this copy, even if the source is gone.
+					state.SessionID = dest.Native.SessionID
+					state.Started = dest.Native.Started
+					state.PendingInputs = nil
+					state.UsageBaseline = nil
+					op.Set["native"], err = json.Marshal(state)
+					if err != nil {
+						return nil, err
+					}
+				}
 				if raw, ok := op.Set["children"]; ok {
 					var old map[string]string
 					if len(raw) > 0 {

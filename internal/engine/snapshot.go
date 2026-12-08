@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
+	"time"
 
 	"deltafx/internal/conversation"
 )
@@ -57,9 +59,24 @@ func ForkSnapshot(id, workspace, provider string) (Summary, error) {
 	if err != nil {
 		return Summary{}, err
 	}
+	start := incompleteToolBatch(j.Messages)
+	if start >= 0 {
+		if j.Native != nil {
+			j, err = nativePrefixBeforeBatch(j, start)
+			if err != nil {
+				return Summary{}, err
+			}
+		} else {
+			j.Messages = j.Messages[:start]
+		}
+	}
+	return forkJournal(j)
+}
+
+func incompleteToolBatch(messages []conversation.Message) int {
 	pending := map[string]bool{}
 	batchStart := -1
-	for i, m := range j.Messages {
+	for i, m := range messages {
 		if m.Role == "assistant" && len(m.Calls) > 0 && len(pending) == 0 {
 			batchStart = i
 		}
@@ -70,10 +87,33 @@ func ForkSnapshot(id, workspace, provider string) (Summary, error) {
 			delete(pending, m.CallID)
 		}
 	}
-	if len(pending) > 0 && batchStart >= 0 {
-		j.Messages = j.Messages[:batchStart]
+	if len(pending) > 0 {
+		return batchStart
 	}
-	return forkJournal(j)
+	return -1
+}
+
+func nativePrefixBeforeBatch(j journal, start int) (journal, error) {
+	// One native assistant UUID can contain both the visible text and
+	// proposals for several tools. The dfx tool receipts may span several
+	// messages. A confirmed user UUID is a boundary before all those calls.
+	for i := start - 1; i >= 0; i-- {
+		m := j.Messages[i]
+		if !m.StartsTurn() || m.NativeMessageID == "" || slices.Contains(j.Native.PendingInputs, m.NativeMessageID) {
+			continue
+		}
+		prefix, _, err := forkPrefix(j.ID, i+1, time.Time{})
+		if err != nil {
+			return journal{}, err
+		}
+		if prefix.Native == nil {
+			return journal{}, errors.New("Claude session metadata is unavailable at the fork point")
+		}
+		prefix.Native.LastMessageID = m.NativeMessageID
+		prefix.Native.PendingInputs = nil
+		return prefix, nil
+	}
+	return journal{}, errors.New("wait for a confirmed Claude message before forking this tool batch")
 }
 func (j *journal) replay(emit func(Event)) {
 	for i, m := range j.Messages {
@@ -81,6 +121,9 @@ func (j *journal) replay(emit func(Event)) {
 		switch m.Role {
 		case "user":
 			if m.Recovery {
+				if m.Name == nativeReport {
+					emit(Event{Kind: "notice", Text: m.Text})
+				}
 				continue
 			}
 			text := m.Text

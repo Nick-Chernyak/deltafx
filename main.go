@@ -44,9 +44,10 @@ func run() error {
 	}
 	flags := flag.NewFlagSet("dfx", flag.ContinueOnError)
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: dfx [project-directory]\n       dfx update\n       dfx mcp <command>\n       dfx mod <command>\n\nOpen a workspace, or resume your previous tabs. Type /help in a chat.")
+		fmt.Fprintln(flags.Output(), "Usage: dfx [--native-first] [project-directory]\n       dfx update\n       dfx mcp <command>\n       dfx mod <command>\n\n--native-first uses the Claude Code runtime for new Claude chats. Type /help in a chat.")
 	}
 	version := flags.Bool("version", false, "Show version")
+	nativeFirst := flags.Bool("native-first", false, "Use Claude Code's native agent loop for new Claude chats")
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -59,6 +60,11 @@ func run() error {
 	}
 	if flags.NArg() > 1 {
 		return errors.New("pass a single project directory")
+	}
+	if *nativeFirst {
+		if err := os.Setenv("DFX_CLAUDE_NATIVE", "1"); err != nil {
+			return err
+		}
 	}
 	dir, err := engine.ProfileDir()
 	if err != nil {

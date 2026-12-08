@@ -38,8 +38,9 @@ type command struct {
 	Match                              *regexp.Regexp
 }
 type source struct {
-	name string
-	data []byte
+	name   string
+	data   []byte
+	claude bool
 }
 type config struct {
 	dir, approval, digest string
@@ -147,7 +148,7 @@ func readConfig(c *config) error {
 		add := func(label string, groups json.RawMessage) {
 			wrapped := append([]byte(`{"hooks":`), groups...)
 			wrapped = append(wrapped, '}')
-			c.sources = append(c.sources, source{label, wrapped})
+			c.sources = append(c.sources, source{name: label, data: wrapped, claude: entry.layer == "claude"})
 		}
 		if doc.Hooks != nil {
 			add(absolute, doc.Hooks)

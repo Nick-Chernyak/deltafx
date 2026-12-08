@@ -32,6 +32,15 @@ func (j *journal) savedCheckpoint() checkpoint {
 	return *cp
 }
 
+// Archive lookup and scope delivery follow the context boundary of the active
+// provider. A native compaction is already present in Claude's transcript.
+func (j *journal) archiveBoundary() int {
+	if j.Native != nil {
+		return max(0, min(j.Native.CompactedThrough, len(j.Messages)))
+	}
+	return j.savedCheckpoint().Through
+}
+
 func modelFacingHistory(history []conversation.Message) []conversation.Message {
 	for i, m := range history {
 		if m.ModelText != nil || m.Steering || hasCarriedScope(m) {
@@ -153,6 +162,9 @@ func (c *Client) Compact(parent context.Context, focus string) (string, error) {
 		return "", err
 	}
 	defer finish()
+	if c.j.Native != nil {
+		return c.runNativeCompact(ctx, focus)
+	}
 	return c.compactContext(ctx, focus, "manual")
 }
 
@@ -161,6 +173,9 @@ func (c *Client) compactContext(ctx context.Context, focus, trigger string) (str
 }
 
 func (c *Client) compactBefore(ctx context.Context, cut int, focus, trigger string, batchBytes int) (string, error) {
+	if c.j.Native != nil {
+		return "", errors.New("Claude Code owns compaction for this session")
+	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

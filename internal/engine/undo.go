@@ -157,6 +157,18 @@ func mutationContent(name string, args json.RawMessage, before []byte, existed b
 
 func (c *Client) saveChanges(records []fileChange) error {
 	j := c.j
+	if j.Native != nil && len(j.Changes) == len(records)+1 {
+		last := j.Changes[len(records)]
+		if last.Phase == "undoing" {
+			action := "removed the file created by this chat"
+			if last.Existed {
+				action = "restored the previous contents"
+			}
+			// Commit the context note with the undo. It reaches the next real
+			// turn, including after recovery, without waking an idle model.
+			j.Messages = append(j.Messages, conversation.Message{Role: "user", Recovery: true, Name: nativeContext, Text: fmt.Sprintf("The user undid a dfx change to %q and %s.", last.Path, action), Outcome: "queued", NativeMessageID: nativeUUID()})
+		}
+	}
 	j.Changes = records
 	if err := saveJournal(&j); err != nil {
 		return err

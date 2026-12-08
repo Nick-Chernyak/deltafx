@@ -12,17 +12,18 @@ import (
 	"unicode/utf8"
 
 	"deltafx/internal/mods"
+	"deltafx/internal/providers"
 )
 
 // The selected profile is captured with the worker journal. A resumed worker
 // keeps its original tools and instructions; changing a mod affects new workers.
 type workerProfile struct {
-	Parent                                   *workerProfile `json:"parent,omitempty"`
-	Name, Source, Description, Model, Effort string
-	Tools                                    []string `json:"tools"`
-	Servers                                  []string `json:"mcp_servers"`
-	PromptMode                               string   `json:"prompt"`
-	Text                                     string   `json:"text,omitempty"`
+	Parent                                             *workerProfile `json:"parent,omitempty"`
+	Name, Source, Description, Provider, Model, Effort string
+	Tools                                              []string `json:"tools"`
+	Servers                                            []string `json:"mcp_servers"`
+	PromptMode                                         string   `json:"prompt"`
+	Text                                               string   `json:"text,omitempty"`
 }
 
 func accepts(entries []string, name string) bool {
@@ -213,6 +214,9 @@ func findWorkerProfile(folders []profileFolder, name string) (*workerProfile, er
 			return nil, err
 		}
 		p.Name, p.Source, p.Parent = name, d.source, nil
+		if p.Provider != "" && !providers.IsProviderRef(p.Provider) {
+			return nil, fmt.Errorf("unknown provider %q in worker profile %s", p.Provider, name)
+		}
 		if strings.TrimSpace(p.Description) == "" || (p.PromptMode != "" && p.PromptMode != "append" && p.PromptMode != "replace") {
 			return nil, fmt.Errorf("invalid description or prompt mode in profile %s", name)
 		}
@@ -300,6 +304,8 @@ func WorkerProfiles(workspace string) (string, error) {
 		name := p.Name
 		if p.Source == "builtin" {
 			fmt.Fprintf(&out, "%s · inherit parent settings\n", name)
+		} else if p.Provider != "" {
+			fmt.Fprintf(&out, "%s · %s · %s · %s\n", name, p.Source, p.Provider, p.Description)
 		} else {
 			fmt.Fprintf(&out, "%s · %s · %s\n", name, p.Source, p.Description)
 		}
@@ -320,7 +326,7 @@ func (c *Client) workerAccess() string {
 			return "read-only"
 		}
 		s, err := readSessionHeader(dir, parent)
-		if err != nil || !strings.EqualFold(s.Workspace, c.j.Workspace) || s.Provider != c.j.Provider || s.Children[name] != id || (s.Mode != "ask" && s.Mode != "auto") {
+		if err != nil || s.ID != parent || !strings.EqualFold(s.Workspace, c.j.Workspace) || s.Children[name] != id || (s.Mode != "ask" && s.Mode != "auto") {
 			return "read-only"
 		}
 		if s.ParentID == "" {

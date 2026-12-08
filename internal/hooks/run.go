@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -40,6 +41,17 @@ func Run(ctx context.Context, workspace, event string, input map[string]any) err
 }
 
 func Dispatch(ctx context.Context, workspace, event string, input map[string]any) (Outcome, error) {
+	return dispatch(ctx, workspace, event, input, false)
+}
+
+// DispatchNative runs dfx-owned hooks. Claude Code runs hooks from Claude
+// settings itself, including those matching the names of dfx MCP tools.
+// The original grant is still validated against all the files it approved.
+func DispatchNative(ctx context.Context, workspace, event string, input map[string]any) (Outcome, error) {
+	return dispatch(ctx, workspace, event, input, true)
+}
+
+func dispatch(ctx context.Context, workspace, event string, input map[string]any, native bool) (Outcome, error) {
 	var outcome Outcome
 	c, err := paths(workspace)
 	if err != nil {
@@ -57,6 +69,9 @@ func Dispatch(ctx context.Context, workspace, event string, input map[string]any
 	}
 	if g.Digest != c.digest {
 		return outcome, errors.New("hook files changed. Review /hooks to trust them again, or use /hooks revoke")
+	}
+	if native {
+		c.sources = slices.DeleteFunc(c.sources, func(s source) bool { return s.claude })
 	}
 	value, _ := input[matchField[event]].(string)
 	items, err := c.commands()

@@ -102,7 +102,7 @@ func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known
 	if c.workerAccess() == "read-only" && needsReview(call.Name) {
 		return toolOutput{}, errors.New("blocked by read-only mode")
 	}
-	installSkill := outer.Name == "toolbox" && known["toolbox"] && call.Name == "install_skill"
+	installSkill := call.Name == "install_skill" && (known["install_skill"] || outer.Name == "toolbox" && known["toolbox"])
 	extra := outer.Name == "toolbox" && known["toolbox"] && (call.Name == "vision" || call.Name == "read_tool_result")
 	var selected *mcp.Tool
 	reviewSchema := c.lookupTool(tools, call.Name)

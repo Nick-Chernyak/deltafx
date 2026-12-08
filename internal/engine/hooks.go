@@ -35,7 +35,11 @@ func (c *Client) dispatchHook(ctx context.Context, event string, fields map[stri
 	if c.j.ParentID != "" {
 		fields["fx_surface"], fields["agent_id"] = "subagent", c.ID
 	}
-	out, err := hooks.Dispatch(ctx, c.j.Workspace, event, fields)
+	dispatch := hooks.Dispatch
+	if c.j.Native != nil {
+		dispatch = hooks.DispatchNative
+	}
+	out, err := dispatch(ctx, c.j.Workspace, event, fields)
 	for _, n := range out.Notices {
 		c.emit(Event{Kind: "notice", Text: n})
 	}

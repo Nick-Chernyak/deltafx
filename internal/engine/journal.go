@@ -36,6 +36,7 @@ var ErrSessionMissing = errors.New("session not found")
 
 type journal struct {
 	Summary
+	Native               *nativeSessionState    `json:"native,omitempty"`
 	WorkerProfile        *workerProfile         `json:"workerProfile,omitempty"`
 	AgentMail            []string               `json:"agentMail,omitempty"`
 	AgentInstructions    string                 `json:"agentInstructions,omitempty"`
@@ -55,6 +56,29 @@ type journal struct {
 	cursor               *journalCursor
 	changedMessages      []int
 	legacyFile           bool
+}
+
+// Claude owns the model transcript. These are local delivery receipts and
+// cursors into it, separate from dfx's display and tool journal.
+type nativeSessionState struct {
+	SessionID        string             `json:"sessionId"`
+	Started          bool               `json:"started,omitempty"`
+	LastMessageID    string             `json:"lastMessageId,omitempty"`
+	CompactedThrough int                `json:"compactedThrough,omitempty"`
+	PendingInputs    []string           `json:"pendingInputs,omitempty"`
+	UsageBaseline    *nativeTokenTotals `json:"usageBaseline,omitempty"`
+}
+
+func nativeUUID() string {
+	var id [16]byte
+	rand.Read(id[:])
+	id[6] = id[6]&0x0f | 0x40
+	id[8] = id[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:])
+}
+
+func newNativeSession() *nativeSessionState {
+	return &nativeSessionState{SessionID: nativeUUID(), UsageBaseline: &nativeTokenTotals{Thinking: new(int64)}}
 }
 
 func ProfileDir() (string, error) { return profile.Dir() }

@@ -34,6 +34,9 @@ func (c *Client) workerGuidance() string {
 				continue
 			}
 			fmt.Fprintf(&out, "\n- %s", p.Name)
+			if p.Provider != "" {
+				fmt.Fprintf(&out, " [%s]", p.Provider)
+			}
 			switch {
 			case p.Source == "project":
 				out.WriteString(" (from this repository)")

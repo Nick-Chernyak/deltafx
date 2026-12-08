@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -37,6 +38,9 @@ type Event struct {
 }
 type completion func(context.Context, conversation.Request, func(string)) (conversation.Reply, error)
 type Client struct {
+	native       *nativeRuntime
+	nativeRun    nativeRunner
+	nativeMail   atomic.Bool
 	inputMu      sync.Mutex
 	hookState    hookState
 	owner        *Client // non-nil while this worker is dispatched by its parent
@@ -89,6 +93,9 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 	c := &Client{questionGate: make(chan struct{}, 1), interactive: interactive, ID: id, lock: lock, emit: emit, complete: providers.Complete, fetch: fetchURL}
 	if fresh {
 		c.j = journal{Summary: Summary{ID: id, Workspace: abs, Provider: provider, Title: "New chat"}, Version: 1, Mode: "auto"}
+		if provider == "claude" && os.Getenv("DFX_CLAUDE_NATIVE") == "1" {
+			c.j.Native = newNativeSession()
+		}
 		err = saveJournal(&c.j)
 	} else {
 		c.j, err = readJournal(id)
@@ -105,6 +112,12 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 		return nil, err
 	}
 	c.restoreChildren()
+	if c.j.Native != nil {
+		c.nativeMail.Store(c.hasQueuedNativeReport())
+		if len(c.j.Native.PendingInputs) != 0 {
+			emit(Event{Kind: "notice", Text: "A previous Claude input has unconfirmed delivery. Inspect the saved conversation before sending it again."})
+		}
+	}
 	emit(Event{Kind: "mode", Text: c.workerAccess()})
 	c.j.replay(emit)
 	c.hookState.source = "resume"
@@ -187,6 +200,7 @@ func (c *Client) close() {
 	if done != nil {
 		<-done
 	}
+	c.closeNative()
 	c.stopChildren()
 	c.terminals.Close()
 	c.stopMonitors()
@@ -271,7 +285,7 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 	if err == nil {
 		rule, err = exactRule(scope, call)
 	}
-	canRemember := err == nil
+	canRemember := err == nil && a.promptContext == ""
 	if canRemember && hint != hooks.Ask && !mandatory {
 		allowed, readErr := isAllowed(rule)
 		if readErr != nil {
@@ -327,6 +341,9 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 	}
 	c.observeHook(ctx, "Notification", map[string]any{"notification_type": "permission_prompt", "message": actionLabel(call)})
 	label := actionLabel(call) + "\n" + call.Name + " " + string(call.Arguments)
+	if a.promptContext != "" {
+		label += "\n\n" + a.promptContext
+	}
 	if a.review != nil && a.review.Status == "unavailable" {
 		label = a.review.Text + "\n" + label
 	}
@@ -536,6 +553,9 @@ func (c *Client) RunInput(parent context.Context, input Followup, queue *Steerin
 		if err != nil {
 			return err
 		}
+	}
+	if c.j.Native != nil {
+		return c.runNativeInput(ctx, user, input, queue)
 	}
 	c.emit(Event{Kind: "phase", Text: "Loading workspace instructions and skills"})
 	messageInstructions, err := c.messageInstructions(skillInputs)
@@ -845,39 +865,14 @@ func (c *Client) RunInput(parent context.Context, input Followup, queue *Steerin
 			if stopReason == "" {
 				stopReason = output.stop
 			}
-			result := output.text
-			status := "finished"
-			if output.deferred {
-				status = "deferred"
-			}
-			if toolErr != nil {
-				status = "failed"
-				if errors.Is(toolErr, errSteered) {
-					status = "cancelled"
-				}
-				if !errors.Is(toolErr, mcp.ErrToolFailure) || result == "" {
-					result = strings.TrimSpace(result + "\n" + toolErr.Error())
-				}
-			}
-			saved := ""
-			if len(result) > inlineToolResultBytes {
-				if output.saveFull && len(result) <= maxUndoFile {
-					saved = result
-				} else if output.saveFull {
-					saved = clampText(result, maxUndoFile-len("…"))
-				} else {
-					saved = clampText(result, 256<<10)
-				}
-				result = clampText(result, inlineToolResultBytes) + fmt.Sprintf("\n[read_tool_result handle T%d]", len(c.j.Messages)+1)
-			}
-			msg := conversation.Message{Role: "tool", Name: call.Name, CallID: call.ID, Outcome: status, Review: output.review, Text: result, SavedOutput: saved, Images: output.images}
+			msg := toolResultMessage(call, output, toolErr, len(c.j.Messages)+1)
 			if i == len(reply.Calls)-1 {
 				msg.ScopedRules = scopes.resultNotes()
 			}
 			if err := c.add(msg); err != nil {
 				return err
 			}
-			c.emit(Event{Kind: "tool", ToolID: call.ID, Text: result, Status: status})
+			c.emit(Event{Kind: "tool", ToolID: call.ID, Text: msg.Text, Status: msg.Outcome})
 		}
 		batch, e := c.dispatchHook(ctx, "PostToolBatch", map[string]any{"tool_count": len(reply.Calls), "tool_calls": hookCalls})
 		if e != nil && ctx.Err() == nil {
@@ -952,6 +947,16 @@ func (c *Client) Fork() (Summary, error) {
 }
 
 func forkJournal(j journal) (Summary, error) {
+	if j.Native != nil {
+		var created []string
+		fork, err := copyForkTree(j, "", time.Time{}, false, &created)
+		if err != nil {
+			for _, id := range created {
+				err = errors.Join(err, removeSessionFiles(id))
+			}
+		}
+		return fork, err
+	}
 	if j.Draft != "" {
 		j.Messages = append(append([]conversation.Message(nil), j.Messages...), conversation.Message{Role: "assistant", Text: j.Draft, Outcome: "interrupted"})
 		j.Draft = ""

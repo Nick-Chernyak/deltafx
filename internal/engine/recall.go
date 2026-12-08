@@ -36,7 +36,7 @@ func (j *journal) recall(args json.RawMessage) (string, error) {
 			}
 		}
 		var hits []string
-		for i, m := range j.Messages[:j.savedCheckpoint().Through] {
+		for i, m := range j.Messages[:j.archiveBoundary()] {
 			if m.Recovery {
 				continue
 			}
@@ -70,7 +70,7 @@ func (j *journal) recall(args json.RawMessage) (string, error) {
 		return "", errors.New("choose a saved record handle such as T12")
 	}
 	m := j.Messages[index-1]
-	if m.Recovery || (m.Role != "tool" && index > j.savedCheckpoint().Through) {
+	if m.Recovery || (m.Role != "tool" && index > j.archiveBoundary()) {
 		return "", errors.New("record unavailable")
 	}
 	body := m.Text
@@ -127,7 +127,7 @@ func (j *journal) recall(args json.RawMessage) (string, error) {
 }
 
 func (j *journal) needsRecall() bool {
-	if j.savedCheckpoint().Through > 0 {
+	if j.archiveBoundary() > 0 {
 		return true
 	}
 	for i := len(j.Messages) - 1; i >= 0; i-- {

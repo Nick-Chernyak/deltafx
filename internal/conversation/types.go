@@ -44,21 +44,25 @@ type ReplayPart struct {
 }
 
 type Message struct {
-	InputID        string          `json:"inputId,omitempty"`
-	ScopedRules    []ScopedRule    `json:"scopedRules,omitempty"`
-	ProviderReplay *ProviderReplay `json:"providerReplay,omitempty"`
-	Review         *ToolReview     `json:"review,omitempty"`
-	ModelText      *string         `json:"modelText,omitempty"`
-	SavedOutput    string          `json:"savedOutput,omitempty"`
-	Recovery       bool            `json:"recovery,omitempty"`
-	Steering       bool            `json:"steering,omitempty"`
-	Outcome        string          `json:"outcome,omitempty"`
-	Role           string          `json:"role"`
-	Text           string          `json:"text,omitempty"`
-	Images         []Image         `json:"images,omitempty"`
-	Calls          []Call          `json:"calls,omitempty"`
-	CallID         string          `json:"callId,omitempty"`
-	Name           string          `json:"name,omitempty"`
+	// NativeBefore is the retained provider entry before a user turn.
+	// NativeMessageID identifies an acknowledged provider transcript entry.
+	NativeBefore    string          `json:"nativeBefore,omitempty"`
+	NativeMessageID string          `json:"nativeMessageId,omitempty"`
+	InputID         string          `json:"inputId,omitempty"`
+	ScopedRules     []ScopedRule    `json:"scopedRules,omitempty"`
+	ProviderReplay  *ProviderReplay `json:"providerReplay,omitempty"`
+	Review          *ToolReview     `json:"review,omitempty"`
+	ModelText       *string         `json:"modelText,omitempty"`
+	SavedOutput     string          `json:"savedOutput,omitempty"`
+	Recovery        bool            `json:"recovery,omitempty"`
+	Steering        bool            `json:"steering,omitempty"`
+	Outcome         string          `json:"outcome,omitempty"`
+	Role            string          `json:"role"`
+	Text            string          `json:"text,omitempty"`
+	Images          []Image         `json:"images,omitempty"`
+	Calls           []Call          `json:"calls,omitempty"`
+	CallID          string          `json:"callId,omitempty"`
+	Name            string          `json:"name,omitempty"`
 }
 
 func (m Message) StartsTurn() bool {

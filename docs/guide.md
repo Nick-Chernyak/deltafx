@@ -62,6 +62,22 @@ To send two screenshots, use Win+Shift+S, press Ctrl+P in Δf, and repeat before
 
 ## What runs where
 
+### Native-first Claude chats
+
+Run `dfx --native-first .` or set `DFX_CLAUDE_NATIVE=1`, then open a fresh Claude chat. Claude Code runs in the workspace with its original system prompt. It owns inference, streaming, thinking, tool selection, the prompt cache and the conversation on disk. A configured dfx persona and worker instructions are appended at session startup. A resumed tab opens the same Claude session by ID. An existing chat using the Go loop keeps its original runtime.
+
+Claude supplies Read, Glob, Grep, Skill, ToolSearch, web tools, plan mode and LSP when configured. The chat's authenticated MCP bridge supplies dfx edits, writes, PowerShell, monitors, workers and approved external tools. Edits and writes use the chat's undo journal. PowerShell and external tools retain their own side effects and permission checks. Worker profiles filter tools and can select a provider. Native skill loading also supports packaged dfx skills. Inline shell expansion in skills is disabled in this mode.
+
+Use `/compact [focus]` to run Claude's own command. Trusted dfx PreCompact hooks can supply extra instructions or veto it. Automatic compaction records the same archive boundary in dfx when Claude emits it. Earlier journal entries remain available in F7 and through `read_tool_result`. A fork creates a separate Claude session at the saved native message cursor. A missing provider transcript produces a visible error. Text corrections travel over Claude's live input stream. Use `/stats` and the [paired benchmark](claude-benchmark.md) to inspect native usage and dfx reviewer overhead.
+
+In a compatibility check with Claude Code 2.1.337, plan mode rejected MCP writes even to its own plan directory. `ExitPlanMode` accepted approval without a file and discarded a model-supplied inline `plan` argument. The assistant presents its plan in the chat. The dfx approval prompt shows the latest assistant text when Claude requests to leave plan mode. [Claude Code plan mode](https://code.claude.com/docs/en/permission-modes#analyze-before-you-edit-with-plan-mode)
+
+Claude owns its Auto Memory directory. On Claude Code 2.1.337, a native-first chat loaded the project's existing `MEMORY.md` and a fresh process picked up an external edit to that index. The main agent could not save a new topic in the private memory directory: Claude's native `Write` is disabled and the dfx file writer accepts workspace-relative paths. The compatibility test checks both tool results and the files on disk. [Auto Memory test](../internal/engine/native_cli_memory_test.go) · [Claude Code memory](https://code.claude.com/docs/en/memory#storage-location)
+
+Claude runs hooks from its settings. Commands in those hooks run with the user's permissions and can change files outside dfx undo. Dfx runs approved dfx hooks once for its native chats, including when a profile also enables importing Claude hooks for other providers. The transport checks that Claude supports blocking a tool if its dfx admission hook fails. Use Claude Code 2.1.317 or later.
+
+### Chats using the Go agent loop
+
 `internal/engine` owns the model → tool → result loop, permissions, workspace instructions, tool execution, compaction, session journals, forks and replay. The base instructions come from FX. The [prompt comparison](prompts.md) tracks what changed and which supporting prompts are shared. The TUI uses Bubble Tea and Lip Gloss. Assistant messages render headings, emphasis, lists and fenced code in place. All of this runs in the same Go executable.
 
 Claude Code runs in a temporary directory with its project tools disabled. The chat previews the visible text from its structured output as it arrives. Δf validates the final tool proposals before executing them. The Codex adapter uses the native CLI for ChatGPT subscription authentication and sends turns to the Codex Responses endpoint. This adapter follows the subscription backend used by Codex and may need updates when OpenAI changes it. Go receives both providers’ proposals and chooses whether to ask, execute or deny. A local harness still sends conversation content and attached images to the provider you chose.
@@ -105,6 +121,8 @@ A chat already open in another window shows a saved snapshot. Press **F5** to tr
 
 ## More things you can do
 
+In native Claude worker chats, `Glob` and `Grep` take a workspace-relative filter such as `src/**/*.{go,md}`. Use `path` for the search base. An absolute Windows base is accepted when it resolves inside the worker workspace. Parent-directory steps in filters are rejected. `Grep.pattern` is the content regular expression and `Grep.glob` is the filename filter.
+
 - Use `/undo` after a Go file edit. It shows the path and checks that the current file still matches what Δf wrote. Each chat can keep up to 100 changes within a 32 MiB budget. Shell and MCP side effects have their own histories.
 - Use `/shell start`, then `/shell send ID command` and `/shell read ID` to keep a real PowerShell session alive. Commands, terminals and monitors belong to the chat. Closing it ends the processes. A monitor can post new output while you're reading another chat. A new report can wake an idle chat and start its next model step.
 - Ask Δf to delegate a fix or review. Each parent can keep up to 256 named workers open. Workers can run alongside each other and the parent, and a first-level worker can delegate one level further. Reports continue the parent chat automatically. A worker inherits its parent's permission mode and keeps its own undo history. Use `/agents` for progress, `/agents open <name>` for the transcript and `/agents profiles` for available profiles.
@@ -119,7 +137,7 @@ The twelve names advertised by the reference FX terminal all have execution path
 
 | Area | In this checkout | Remaining differences |
 | --- | --- | --- |
-| Agent and subscriptions | Go owns the turn, proposals, review, execution, result and replay. Claude Code and Codex both work. | Provider-specific transports, retry rules, token accounting and context packing differ. |
+| Agent and subscriptions | Native-first Claude chats use Claude Code's agent loop. The other chat runtimes use the Go loop. | Provider-specific transports, retry rules, token accounting and context packing differ. |
 | Files, shell and workers | Five workspace file tools, scoped `AGENTS.md`, paged grep with match totals, tracked file undo, persistent native PowerShell, monitors and named workers. | File tools edit inside the workspace. The parent chat handles external reads. Workers follow the parent’s review policy and route any human prompt to the owning chat. OS sandbox profiles remain open. |
 | Skills, MCP and hooks | Skills, toolbox discovery and install, stdio, Streamable HTTP and legacy SSE MCP, 23 reviewed hook events and local mods. | Legacy SSE supports bearer authentication. MCP elicitation remains open. See the [hooks](hooks.md) and [mods](mods.md) guides for the native contracts. |
 | Sessions, images and tools | History, fork, compact, saved outputs, multiple images and an optional vision request on the current subscription. | The Go session format differs from FX v2. Import covers completed dialogue and supported attachments. |

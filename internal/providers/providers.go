@@ -1,5 +1,5 @@
-// Package providers offers stateless completions. File access, tool execution,
-// permissions and persistent history belong to the Go harness.
+// Package providers connects the Go harness to model runtimes. Native Claude
+// sessions use a persistent tool loop; other adapters expose completions.
 package providers
 
 import (

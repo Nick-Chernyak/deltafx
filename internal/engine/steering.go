@@ -31,6 +31,7 @@ var ErrSteeringClosed = errors.New("this turn has ended")
 // SteeringQueue belongs to a single turn. Its zero value accepts messages,
 // including while the caller is still opening the client.
 type SteeringQueue struct {
+	notify     chan struct{}
 	mu         sync.Mutex
 	pending    []Followup
 	closed     bool
@@ -59,10 +60,35 @@ func (q *SteeringQueue) EnqueueInput(input Followup) error {
 		return ErrSteeringClosed
 	}
 	q.pending = append(q.pending, input)
+	if q.notify != nil {
+		select {
+		case q.notify <- struct{}{}:
+		default:
+		}
+	}
 	for _, interrupt := range q.interrupts {
 		interrupt(errSteered)
 	}
 	return nil
+}
+
+// An enqueue before the native session starts must wake its first read as well.
+func (q *SteeringQueue) notifications() <-chan struct{} {
+	if q == nil {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.notify == nil {
+		q.notify = make(chan struct{}, 1)
+	}
+	if len(q.pending) > 0 {
+		select {
+		case q.notify <- struct{}{}:
+		default:
+		}
+	}
+	return q.notify
 }
 
 // Withdraw removes the newest unclaimed input. The durable withdrawal and
@@ -264,15 +290,19 @@ func (c *Client) applySteering(ctx context.Context, queue *SteeringQueue, skillI
 		c.settleInput(f.ID)
 		c.hookState.nextContext = ""
 		*skillInputs, *messageInstructions = inputs, body
-		// Workers can still be reading the old root request on another goroutine.
-		// Keep their snapshot immutable. The new view retains this turn's holds.
-		review := *c.reviewTurn(ctx)
-		if c.owner != nil {
-			review.worker += "\n\nAssignment update:\n" + f.Text
-		} else {
-			review.user += "\n\nUser follow-up:\n" + f.Text
-		}
-		ctx = context.WithValue(ctx, reviewKey{}, &review)
+		ctx = c.reviewFollowup(ctx, f.Text)
 		c.emit(Event{Kind: "steer-applied", Text: f.Text, MessageID: id})
 	}
+}
+
+func (c *Client) reviewFollowup(ctx context.Context, text string) context.Context {
+	// A running worker can still be reading the old root request. Keep its
+	// snapshot immutable while retaining the current turn's review holds.
+	review := *c.reviewTurn(ctx)
+	if c.owner != nil {
+		review.worker += "\n\nAssignment update:\n" + text
+	} else {
+		review.user += "\n\nUser follow-up:\n" + text
+	}
+	return context.WithValue(ctx, reviewKey{}, &review)
 }

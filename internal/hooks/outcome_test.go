@@ -74,6 +74,7 @@ func TestProfileCanOptInToClaudeProjectHooks(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(dir, "settings.local.json"), data, 0600); err != nil {
 		t.Fatal(err)
 	}
+	configFile(t, workspace, hookDoc("PreToolUse", "Read", `[Console]::Write('{"systemMessage":"dfx ran"}')`))
 	if err = os.WriteFile(filepath.Join(profile, "hooks.json"), []byte(`{"claude_settings":true}`), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -91,6 +92,10 @@ func TestProfileCanOptInToClaudeProjectHooks(t *testing.T) {
 	out, err = Dispatch(context.Background(), workspace, "PreToolUse", map[string]any{"tool_name": "read_file"})
 	if err != nil || string(out.Input) != `{"path":"safe"}` {
 		t.Fatal(out, err)
+	}
+	out, err = DispatchNative(context.Background(), workspace, "PreToolUse", map[string]any{"tool_name": "read_file"})
+	if err != nil || out.Input != nil || !slices.Equal(out.Notices, []string{"dfx ran"}) {
+		t.Fatal("native source ownership", out, err)
 	}
 }
 

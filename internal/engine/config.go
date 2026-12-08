@@ -113,6 +113,7 @@ func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOpti
 				return nil, err
 			}
 			c.j = next
+			c.closeNative()
 			if value == "read-only" {
 				c.terminals.Close()
 				c.stopMonitors()
@@ -188,6 +189,7 @@ func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOpti
 		return nil, err
 	}
 	c.j = next
+	c.closeNative()
 	if key == "model" && oldValue != newValue {
 		c.observeHook(ctx, "PostModelSwitch", modelFields)
 	}

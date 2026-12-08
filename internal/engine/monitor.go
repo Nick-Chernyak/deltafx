@@ -129,6 +129,10 @@ func (c *Client) collectMonitorReports() error {
 	next := c.j
 	next.Messages = append([]conversation.Message(nil), c.j.Messages...)
 	for _, r := range g.pending {
+		if next.Native != nil {
+			next.queueNativeReport(r.callID+"/"+nativeUUID(), "Monitor output: "+r.text)
+			continue
+		}
 		for i := len(next.Messages) - 1; i >= 0; i-- {
 			m := &next.Messages[i]
 			if m.Role == "tool" && m.CallID == r.callID {
@@ -146,6 +150,9 @@ func (c *Client) collectMonitorReports() error {
 		return err
 	}
 	c.j = next
+	if next.Native != nil {
+		c.nativeMail.Store(true)
+	}
 	g.pending = nil
 	return nil
 }

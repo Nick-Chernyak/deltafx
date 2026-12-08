@@ -1,12 +1,16 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"deltafx/internal/providers"
 )
 
 type ForkPoint struct {
@@ -107,6 +111,12 @@ func ForkBefore(id, workspace, provider string, index int, include *bool) (Summa
 	if err != nil {
 		return Summary{}, false, err
 	}
+	if j.Native != nil {
+		// Metadata precedes message.append in one journal transaction. The
+		// selected turn stores its predecessor explicitly so its own UUID
+		// can never slip into a fork even when they committed together.
+		j.Native.LastMessageID = point.NativeBefore
+	}
 	if include == nil {
 		for name, id := range j.Children {
 			_, ok, err := forkWorker(j, name, id, cut)
@@ -145,7 +155,19 @@ func forkWorker(owner journal, name, id string, cut time.Time) (journal, bool, e
 }
 
 func copyForkTree(j journal, parent string, cut time.Time, include bool, created *[]string) (Summary, error) {
+	if parent != "" && j.Native != nil {
+		if start := incompleteToolBatch(j.Messages); start >= 0 {
+			var err error
+			j, err = nativePrefixBeforeBatch(j, start)
+			if err != nil {
+				return Summary{}, err
+			}
+		}
+	}
 	source := j
+	if err := j.forkNative(providers.NativeFork); err != nil {
+		return Summary{}, err
+	}
 	children := j.Children
 	j.ID, j.ParentID = makeID(), parent
 	*created = append(*created, j.ID)
@@ -198,4 +220,42 @@ func copyForkTree(j journal, parent string, cut time.Time, include bool, created
 		return Summary{}, err
 	}
 	return j.Summary, nil
+}
+
+func (j *journal) forkNative(fork func(context.Context, string, string, string) (string, error)) error {
+	src := j.Native
+	if src == nil {
+		return nil
+	}
+	if len(src.PendingInputs) != 0 {
+		for _, m := range j.Messages {
+			if slices.Contains(src.PendingInputs, m.NativeMessageID) {
+				return errors.New("Claude has not acknowledged an input at this point; fork before that request or wait for delivery confirmation")
+			}
+		}
+	}
+	// A new local chat can have accepted input without a provider transcript.
+	// Never omit an unknown cursor on a nonempty native prefix: doing that
+	// tells the SDK to copy the full transcript, including future turns.
+	if src.LastMessageID == "" {
+		if len(j.Messages) > 0 {
+			return errors.New("cannot fork this history: the Claude message cursor is unavailable")
+		}
+		j.Native = newNativeSession()
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	id, err := fork(ctx, j.Workspace, src.SessionID, src.LastMessageID)
+	if err != nil {
+		return fmt.Errorf("fork Claude session at the saved message: %w", err)
+	}
+	if id == "" || id == src.SessionID {
+		return errors.New("Claude did not return an independent fork session")
+	}
+	j.Native = &nativeSessionState{
+		SessionID: id, Started: true, LastMessageID: src.LastMessageID,
+		CompactedThrough: min(src.CompactedThrough, len(j.Messages)),
+	}
+	return nil
 }

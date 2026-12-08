@@ -46,11 +46,12 @@ func reviewID(call conversation.Call) [32]byte {
 }
 
 type callAdmission struct {
-	rewritten json.RawMessage
-	outside   bool
-	schema    *conversation.Tool
-	review    *conversation.ToolReview
-	file      *autoFile
+	promptContext string
+	rewritten     json.RawMessage
+	outside       bool
+	schema        *conversation.Tool
+	review        *conversation.ToolReview
+	file          *autoFile
 }
 
 func (a *callAdmission) report(c *Client, call conversation.Call, status, text string) {

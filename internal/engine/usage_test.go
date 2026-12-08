@@ -9,6 +9,14 @@ import (
 	"deltafx/internal/conversation"
 )
 
+func TestStatsNativeUsageGroupsModelStepsAndAuxiliaryCalls(t *testing.T) {
+	first, second := 3, 5
+	text := usageStats([]usageRecord{{Native: true, Steps: &first}, {Native: true, Steps: &second}, {Native: true}, {Purpose: "review"}})
+	if !strings.Contains(text, "3 Claude results · 8 reported native steps · results missing step counts 1 · auxiliary calls 1") {
+		t.Fatal(text)
+	}
+}
+
 func TestUsageAcrossResumeAndFork(t *testing.T) {
 	dir := testWorkspace(t)
 	c := openTestChat(t, dir, "", nil)

@@ -35,7 +35,7 @@ type scopedBatch struct {
 
 func newScopedBatch(j *journal) *scopedBatch {
 	b := &scopedBatch{delivered: map[string]bool{}, thisTurn: map[string]bool{}, pending: map[string]bool{}, denied: map[string]bool{}}
-	for _, m := range j.Messages[j.savedCheckpoint().Through:] {
+	for _, m := range j.Messages[j.archiveBoundary():] {
 		if m.StartsTurn() {
 			clear(b.thisTurn)
 		}

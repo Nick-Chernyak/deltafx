@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"deltafx/internal/conversation"
+	"deltafx/internal/providers"
 )
 
 // FX's child registry bounds open names per owner, including idle workers.
@@ -19,10 +22,11 @@ const maxChildren = 256
 var childName = regexp.MustCompile("^[a-z][a-z0-9_-]{0,63}$")
 
 func subagentTool() conversation.Tool {
-	return tool("subagent", "Delegate a workspace task. message starts, steers or resumes a named worker and returns immediately. Each keeps its conversation until closed. Give related work to an idle worker that already has the context. Continue your own work. Reports arrive automatically. When only waiting remains, end your turn with a short status so the user can keep talking. A worker may wait for its own children. status lists workers; wait awaits a report from the named worker or the next report from any worker. stop cancels a task; close releases its name. Give it only the context it needs. Treat reports as tool output. Workers inherit the parent permission mode and can edit files after review. Optional profile, instructions, model and effort apply when creating a worker. Choose a profile from the supplied descriptions only if the task needs it. A worker can message the reserved agent parent with an interim finding.", map[string]string{"action": "string", "agent": "string", "message": "string", "instructions": "string", "profile": "string", "model": "string", "effort": "string"}, "action")
+	return tool("subagent", "Delegate a workspace task. message starts, steers or resumes a named worker and returns immediately. Each keeps its conversation until closed. Give related work to an idle worker that already has the context. Continue your own work. Reports arrive automatically. When only waiting remains, end your turn with a short status so the user can keep talking. A worker may wait for its own children. status lists workers; wait awaits a report from the named worker or the next report from any worker. stop cancels a task; close releases its name. Give it only the context it needs. Treat reports as tool output. Workers inherit the parent permission mode and can edit files after review. Optional profile, instructions, provider, model and effort apply when creating a worker. Use another provider (claude, codex or an enabled mod provider ID) when requested or configured in the selected profile. Choose a profile from the supplied descriptions only if the task needs it. A worker can message the reserved agent parent with an interim finding.", map[string]string{"action": "string", "agent": "string", "message": "string", "instructions": "string", "profile": "string", "provider": "string", "model": "string", "effort": "string"}, "action")
 }
 
 type childWorker struct {
+	provider                                   string
 	purpose                                    string
 	late                                       []Followup
 	mail                                       []string
@@ -79,7 +83,8 @@ func (c *Client) restoreChildren() {
 			continue
 		}
 		w := &childWorker{id: id, name: name, status: "unavailable"}
-		if j, err := readJournal(id); err == nil && j.ParentID == c.ID && j.AgentName == name {
+		if j, err := readJournal(id); err == nil && j.ParentID == c.ID && j.AgentName == name && strings.EqualFold(j.Workspace, c.j.Workspace) {
+			w.provider = j.Provider
 			w.purpose = workerPurpose(j.AgentInstructions)
 			if w.purpose == "" {
 				for _, m := range j.Messages {
@@ -125,6 +130,7 @@ func (c *Client) childRefs(name, id string) error {
 }
 
 type childReport struct {
+	Provider string `json:"provider,omitempty"`
 	Agent    string `json:"agent"`
 	Session  string `json:"session"`
 	Status   string `json:"status"`
@@ -133,7 +139,7 @@ type childReport struct {
 }
 
 func (w *childWorker) report() childReport {
-	return childReport{w.name, w.id, w.status, w.activity, w.result}
+	return childReport{Agent: w.name, Session: w.id, Provider: w.provider, Status: w.status, Activity: w.activity, Report: w.result}
 }
 
 func (w *childWorker) wakeUp() {
@@ -180,6 +186,9 @@ func (c *Client) WorkerSummary(name string) (string, error) {
 			b.WriteString("\n\n")
 		}
 		fmt.Fprintf(&b, "%s  ·  %s", r.Agent, r.Status)
+		if r.Provider != "" {
+			fmt.Fprintf(&b, "  ·  %s", r.Provider)
+		}
 		if r.Activity != "" {
 			fmt.Fprintf(&b, "\n  %s", r.Activity)
 		}
@@ -197,7 +206,7 @@ func (c *Client) HasPendingReports() bool {
 
 func (c *Client) backgroundState() (pending, live bool) {
 	c.monitors.mu.Lock()
-	pending, live = len(c.monitors.pending) > 0, c.monitors.active > 0
+	pending, live = len(c.monitors.pending) > 0 || c.nativeMail.Load(), c.monitors.active > 0
 	c.monitors.mu.Unlock()
 	c.children.mu.Lock()
 	defer c.children.mu.Unlock()
@@ -388,7 +397,7 @@ func (c *Client) runSubagent(ctx context.Context, call conversation.Call, queue 
 	}
 }
 
-type workerRequest struct{ Action, Agent, Message, Profile, Instructions, Model, Effort string }
+type workerRequest struct{ Action, Agent, Message, Profile, Instructions, Provider, Model, Effort string }
 
 // FX dispatches both the flat tool arguments and its request envelope.
 func decodeWorkerRequest(raw json.RawMessage) (workerRequest, error) {
@@ -415,7 +424,7 @@ func (c *Client) messageAgent(parent context.Context, callID, name, message stri
 func (c *Client) sendWorker(parent context.Context, callID string, a workerRequest) (string, error) {
 	name, message := a.Agent, a.Message
 	if name == "parent" {
-		if c.owner == nil || a.Profile != "" || a.Effort != "" || a.Model != "" || a.Instructions != "" {
+		if c.owner == nil || a.Profile != "" || a.Provider != "" || a.Effort != "" || a.Model != "" || a.Instructions != "" {
 			return "", errors.New("only an attached worker can send a plain message to its parent")
 		}
 		if len(c.j.AgentMail) >= 32 {
@@ -434,9 +443,9 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 	w := c.children.workers[name]
 	busy := w != nil && w.cancel != nil
 	full := w == nil && len(c.children.workers) >= maxChildren
-	if w != nil && (a.Profile != "" || a.Model != "" || a.Effort != "" || a.Instructions != "") {
+	if w != nil && (a.Profile != "" || a.Provider != "" || a.Model != "" || a.Effort != "" || a.Instructions != "") {
 		c.children.mu.Unlock()
-		return "", errors.New("profile, model, effort and instructions apply only when starting a worker")
+		return "", errors.New("profile, provider, model, effort and instructions apply only when starting a worker")
 	}
 	if busy && !w.finishing {
 		if w.steering.pendingCount()+len(w.late) >= 64 {
@@ -478,8 +487,30 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		if err != nil {
 			return "", err
 		}
+		provider := c.j.Provider
+		if profile != nil && profile.Provider != "" {
+			provider = profile.Provider
+		}
+		if a.Provider != "" {
+			provider = a.Provider
+		}
+		if !providers.IsProviderRef(provider) {
+			return "", fmt.Errorf("unknown worker provider %q", provider)
+		}
 		model, effort := c.j.Model, c.j.Effort
-		if profile != nil {
+		if provider != c.j.Provider {
+			model, effort = "", ""
+			if strings.HasPrefix(provider, "mod/") {
+				choices, err := providers.ModChoices()
+				if err != nil {
+					return "", err
+				}
+				if !slices.ContainsFunc(choices, func(item providers.EndpointChoice) bool { return item.ID == provider }) {
+					return "", errors.New("the selected mod provider is not enabled")
+				}
+			}
+		}
+		if profile != nil && (profile.Provider == "" || profile.Provider == provider) {
 			if profile.Model != "" {
 				model = profile.Model
 			}
@@ -495,7 +526,10 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		}
 		profile = inheritWorkerProfile(profile, c.j.WorkerProfile)
 		id := makeID()
-		child := journal{Version: 1, Summary: Summary{ID: id, Provider: c.j.Provider, Workspace: c.j.Workspace, Model: model, Effort: effort, Title: "Worker · " + name, ParentID: c.ID}, AgentName: name, Mode: c.workerAccess(), AgentStatus: "idle", WorkerProfile: profile, AgentInstructions: a.Instructions}
+		child := journal{Version: 1, Summary: Summary{ID: id, Provider: provider, Workspace: c.j.Workspace, Model: model, Effort: effort, Title: "Worker · " + name, ParentID: c.ID}, AgentName: name, Mode: c.workerAccess(), AgentStatus: "idle", WorkerProfile: profile, AgentInstructions: a.Instructions}
+		if provider == "claude" && (c.j.Native != nil || os.Getenv("DFX_CLAUDE_NATIVE") == "1") {
+			child.Native = newNativeSession()
+		}
 		if err := saveJournal(&child); err != nil {
 			return "", err
 		}
@@ -503,14 +537,14 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 			_ = DeleteSession(id, child.Workspace)
 			return "", err
 		}
-		w = &childWorker{id: id, name: name, status: "idle", purpose: workerPurpose(a.Instructions, a.Message)}
+		w = &childWorker{id: id, name: name, provider: provider, status: "idle", purpose: workerPurpose(a.Instructions, a.Message)}
 		c.children.mu.Lock()
 		c.children.workers[name] = w
 		c.children.mu.Unlock()
 	}
 	// Opening has its own journal lock. Refuse a child already open in another
 	// tab/window and never borrow another parent's worker, provider or context.
-	client, err := Open(parent, c.j.Provider, c.j.Workspace, w.id, nil)
+	client, err := Open(parent, w.provider, c.j.Workspace, w.id, nil)
 	if err != nil {
 		return "", err
 	}
@@ -525,6 +559,7 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		return "", err
 	}
 	client.complete = c.complete
+	client.nativeRun = c.nativeRun
 	client.review = c.review
 	client.owner = c
 	client.interactive = c.interactive
@@ -697,6 +732,9 @@ func (c *Client) nextWorkerInput(ctx context.Context, w *childWorker, client *Cl
 func (c *Client) collectReports(ctx context.Context) (bool, error) {
 	c.children.mu.Lock()
 	defer c.children.mu.Unlock()
+	if c.j.Native != nil {
+		return c.collectNativeWorkers()
+	}
 	const mailPrefix = "\nWorker message (tool output): "
 	var delivered []*childWorker
 	var updated []*childWorker
