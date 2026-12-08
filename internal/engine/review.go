@@ -77,7 +77,7 @@ func (c *Client) reviewAction(ctx context.Context, call conversation.Call, a *ca
 		}
 		a.file = proof
 		if !proof.sensitive {
-			a.report(c, call, "direct", "Reversible workspace edit")
+			a.report(c, call, "direct", "Reversible file edit")
 			return false, nil
 		}
 	}

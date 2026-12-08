@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -63,20 +61,30 @@ func (c *Client) shellRequest(ctx context.Context, r shellRequest, queue *Steeri
 	case "run":
 		dir := c.j.Workspace
 		if r.Cwd != "" {
-			if !filepath.IsLocal(r.Cwd) || strings.Contains(r.Cwd, ":") {
-				return "", errors.New("cwd must be workspace-relative")
-			}
-			root, err := os.OpenRoot(dir)
+			path, outside, err := canonicalToolPath(dir, r.Cwd)
 			if err != nil {
 				return "", err
 			}
-			defer root.Close()
-			sub, err := root.OpenRoot(r.Cwd)
+			if outside && !c.ownsLocalFiles() {
+				return "", errors.New("worker shell cwd must stay in its workspace")
+			}
+			sub, err := openChangeDir(dir, path, false)
 			if err != nil {
 				return "", err
 			}
 			defer sub.Close()
-			dir = sub.Name()
+			info, err := sub.Stat()
+			if err != nil {
+				return "", err
+			}
+			if !info.IsDir() {
+				return "", errors.New("shell cwd must be a directory")
+			}
+			p, err := handlePath(sub)
+			if err != nil {
+				return "", err
+			}
+			dir = volumePath(p)
 		}
 		if r.Profile != "" && r.Profile != "clean" && r.Profile != "user" {
 			return "", errors.New("profile must be clean or user")

@@ -2,18 +2,22 @@ package engine
 
 import (
 	"encoding/json"
-	"errors"
 	"path/filepath"
-	"strings"
 
 	"deltafx/internal/conversation"
 )
 
-// Absolute paths in the current workspace use its existing root. For a path
-// outside it the caller must first obtain approval for the original arguments.
-func readLocation(workspace string, call conversation.Call) (dir string, scoped conversation.Call, external bool, err error) {
+// Resolve file tools and shell working directories before admission. Reads
+// receive a bounded search root; mutations keep the target for the undo log.
+func toolLocation(workspace string, call conversation.Call) (dir string, scoped conversation.Call, external bool, err error) {
+	key := "path"
+	read := false
 	switch call.Name {
 	case "read_file", "glob_files", "grep_files", "list_files":
+		read = true
+	case "write_file", "edit_file":
+	case "shell", "run_command":
+		key = "cwd"
 	default:
 		return workspace, call, false, nil
 	}
@@ -22,23 +26,24 @@ func readLocation(workspace string, call conversation.Call) (dir string, scoped 
 		return
 	}
 	var path string
-	if v := args["path"]; v != nil {
+	if v := args[key]; v != nil {
 		if err = json.Unmarshal(v, &path); err != nil {
 			return
 		}
 	}
-	if !filepath.IsAbs(path) {
+	if path == "" {
 		return workspace, call, false, nil
 	}
-	path = filepath.Clean(path)
-	volume := filepath.VolumeName(path)
-	if len(volume) != 2 || volume[1] != ':' || strings.Contains(path[len(volume):], ":") {
-		return "", call, false, errors.New("use a regular path on a local Windows drive")
+	relative, external, err := localToolPath(workspace, path)
+	if err != nil {
+		return "", call, false, err
 	}
-	relative, relErr := filepath.Rel(workspace, path)
 	dir = workspace
-	if relErr != nil || !filepath.IsLocal(relative) {
-		external = true
+	if !external && relative == path {
+		return workspace, call, false, nil
+	}
+	if external && read {
+		path = relative
 		// grep accepts a single file as well as a directory. Resolve its
 		// starting point lexically so approval always precedes filesystem I/O.
 		// WalkDir starts at this basename and never enumerates its siblings.
@@ -48,7 +53,7 @@ func readLocation(workspace string, call conversation.Call) (dir string, scoped 
 			dir, relative = path, "."
 		}
 	}
-	args["path"], err = json.Marshal(relative)
+	args[key], err = json.Marshal(relative)
 	if err != nil {
 		return
 	}

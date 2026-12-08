@@ -2,12 +2,12 @@ package ui
 
 import (
 	"net/url"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
 
+	"deltafx/internal/document"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -44,11 +44,7 @@ func parseDocumentTarget(s string, encoded bool) (documentTarget, bool) {
 			return documentTarget{}, false
 		}
 	}
-	normalized := strings.ReplaceAll(p, `\`, "/")
-	if !strings.EqualFold(filepath.Ext(p), ".md") || strings.HasPrefix(normalized, "//") || strings.ContainsAny(normalized, "?<>|\"") || strings.Contains(strings.TrimPrefix(normalized, filepath.VolumeName(p)), ":") || strings.IndexFunc(p+a, unicode.IsControl) >= 0 {
-		return documentTarget{}, false
-	}
-	if !filepath.IsAbs(p) && !filepath.IsLocal(filepath.FromSlash(normalized)) {
+	if !document.LinkPath(p) || strings.IndexFunc(a, unicode.IsControl) >= 0 {
 		return documentTarget{}, false
 	}
 	return documentTarget{p, a}, true

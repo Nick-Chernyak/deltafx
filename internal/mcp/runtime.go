@@ -258,7 +258,7 @@ func (e *endpoint) connect(ctx context.Context, s scope, decl entry) error {
 	if err != nil {
 		return err
 	}
-	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.7.9"}, &sdk.ClientOptions{
+	client := sdk.NewClient(&sdk.Implementation{Name: "deltafx", Version: "0.7.10"}, &sdk.ClientOptions{
 		ToolListChangedHandler: func(context.Context, *sdk.ToolListChangedRequest) { e.changes.Add(1) },
 	})
 	client.AddSendingMiddleware(exactSchemas)

@@ -45,7 +45,8 @@ func TestSidebarRestoresClosedBranchFamilyFromJournals(t *testing.T) {
 			{ID: "tab", Title: "Nested", Session: grandchild.ID, Provider: "codex"},
 		},
 	}}}
-	ws := screenState(state).Workspaces[0]
+	a := &app{}
+	ws := a.screenState(state).Workspaces[0]
 	if len(ws.Chats) != 2 || ws.Chats[1].ID != "tab" || ws.Chats[1].SessionID != grandchild.ID || ws.Chats[1].BranchParentID != child.ID {
 		t.Fatalf("unexpected open tabs: %+v", ws.Chats)
 	}
@@ -66,7 +67,7 @@ func TestSidebarRestoresClosedBranchFamilyFromJournals(t *testing.T) {
 		t.Fatal("independent fork joined the tree")
 	}
 	state.Workspaces[0].Chats = state.Workspaces[0].Chats[:1]
-	if got := screenState(state).Workspaces[0].SavedBranchChats; len(got) != 0 {
+	if got := a.screenState(state).Workspaces[0].SavedBranchChats; len(got) != 0 {
 		t.Fatal("closed family remained in an unrelated tab", got)
 	}
 }

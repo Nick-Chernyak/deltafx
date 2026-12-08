@@ -10,7 +10,7 @@ import (
 	"deltafx/internal/document"
 )
 
-const documentPreviewGuidance = "Offer or show a preview when a new Markdown document is the primary deliverable, or when proposing a specific section (use its heading anchor). For an incidental reference, include a clickable link without opening a preview. Always include a workspace-relative Markdown link in your response, even if you previewed the document."
+const documentPreviewGuidance = "Offer or show a preview for a new Markdown deliverable or a specific section (use its heading anchor). Include a clickable Markdown link. Use a relative path inside the working directory. For a file elsewhere, give the user a local file link to open manually."
 
 func (c *Client) canShowDocument() bool {
 	return c.j.ParentID == "" && c.owner == nil && c.interactive && c.emit != nil

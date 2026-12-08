@@ -150,7 +150,9 @@ func TestNativeFileGrantAndExternalPolicy(t *testing.T) {
 		}
 	}
 	c.j.Mode = "auto"
-	outside := filepath.Join(t.TempDir(), "private-plan.md")
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	outside := filepath.Join(cfg, "plans", "private-plan.md")
 	fields := map[string]any{"tool_name": "Write", "tool_use_id": "outside", "permission_mode": "plan", "tool_input": map[string]any{"file_path": outside, "content": "plan"}}
 	count := len(c.j.Changes)
 	out, err := c.nativeHook(t.Context(), p, &nativeTurnState{}, "PreToolUse", fields)
@@ -192,6 +194,16 @@ func TestNativeFilePathRejectsDeviceAndRemoteAliases(t *testing.T) {
 			if rel, abs, err := nativeFilePath(root, p); err == nil {
 				t.Fatal("accepted external junction", p, rel, abs)
 			}
+		}
+		// In an unrestricted parent chat the same junction may be in an
+		// explicitly selected neighbouring directory. Never create through it.
+		f, err := resolveParent(t.TempDir(), filepath.Join(link, "missing", "file.txt"), true)
+		if err == nil {
+			f.Close()
+			t.Fatal("tracked external write followed a directory junction")
+		}
+		if _, err := os.Stat(filepath.Join(link, "missing")); !os.IsNotExist(err) {
+			t.Fatal("created a directory through the junction", err)
 		}
 	})
 	t.Run("file symlink", func(t *testing.T) {

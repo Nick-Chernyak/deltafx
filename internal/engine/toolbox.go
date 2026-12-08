@@ -167,12 +167,16 @@ func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known
 		}
 		c.afterTool(ctx, hookInput, preNote, &output, &runErr)
 	}()
-	dir, scoped, outside, err := readLocation(c.j.Workspace, call)
+	dir, scoped, outside, err := toolLocation(c.j.Workspace, call)
 	if err != nil {
 		return toolOutput{}, err
 	}
-	if outside && (c.j.ParentID != "" || !c.interactive && c.workerAccess() != "always") {
-		return toolOutput{}, errors.New("external paths require interactive review in the parent chat")
+	if outside && !c.ownsLocalFiles() {
+		return toolOutput{}, errors.New("external paths are unavailable to a scoped worker")
+	}
+	externalRead := outside && !needsReview(call.Name)
+	if needsReview(call.Name) {
+		call = scoped // Review and execute the same expanded file path or shell cwd.
 	}
 	if !outside && scopes != nil {
 		hold, err := scopes.visit(ctx, c, scoped)
@@ -186,7 +190,7 @@ func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known
 	var admittedMode string
 	if needsReview(call.Name) || outside || pre.Decision == hooks.Ask {
 		mandatory := outside || call.Name == "web_search" || strings.HasPrefix(call.Name, "mcp__")
-		admission := callAdmission{outside: outside, schema: reviewSchema, rewritten: pre.Input}
+		admission := callAdmission{outside: externalRead, schema: reviewSchema, rewritten: pre.Input}
 		defer func() {
 			if !output.deferred {
 				output.review = admission.review
@@ -281,6 +285,9 @@ func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known
 		result, err := mcp.CallOnServer(ctx, c.j.Workspace, server, *selected, call.Arguments)
 		return toolOutput{text: result.Text, images: result.Images, saveFull: true}, err
 	}
+	if call.Name == "dfx_help" {
+		return textOutput(c.readHelp(call.Arguments, tools, catalog))
+	}
 	if known[call.Name] && strings.HasPrefix(call.Name, "mcp__") {
 		result, err := mcp.Call(ctx, c.j.Workspace, call.Name, call.Arguments)
 		return toolOutput{text: result.Text, images: result.Images, saveFull: true}, err
@@ -307,7 +314,7 @@ func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known
 		names, err := cat.Install(ctx, source, filter)
 		return textOutput(strings.Join(names, ", "), err)
 	}
-	if outside || string(scoped.Arguments) != string(call.Arguments) || call.Name == "read_file" {
+	if externalRead || string(scoped.Arguments) != string(call.Arguments) || call.Name == "read_file" {
 		return readFromWorkspace(ctx, dir, scoped, known)
 	}
 	return textOutput(c.executeCall(ctx, call, known, queue))

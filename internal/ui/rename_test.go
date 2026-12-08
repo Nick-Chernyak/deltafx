@@ -109,7 +109,7 @@ func TestRemovedInlineTargetAndLateSave(t *testing.T) {
 	m.width, m.height = 100, 16
 	m.beginSidebarRename(tabRef{"B", "three"})
 	serial := m.dialog.serial
-	m.apply(State{ActiveWorkspace: "A", Workspaces: m.state.Workspaces[:1]})
+	m.apply(State{WorkspaceSwitcher: true, ActiveWorkspace: "A", Workspaces: m.state.Workspaces[:1]})
 	m.renamed(renameResult{serial: serial, err: errors.New("late save")})
 	if m.inlineRename() || m.dialog.kind != "" || !m.nav.focus || strings.Contains(m.View(), "late save") {
 		t.Fatal(m.View())

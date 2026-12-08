@@ -137,7 +137,7 @@ func (s *nativeTools) execute(ctx context.Context, req nativeToolRequest, queue 
 	scopes := newScopedBatch(&c.j)
 	var output toolOutput
 	var toolErr error
-	if s.plan && call.Name != "read_tool_result" && call.Name != "ask_user_question" && call.Name != "show_document" {
+	if !s.permitsPlanCall(call.Name) {
 		toolErr = errors.New("tool blocked by Claude plan mode")
 	} else if call.Name == "ask_user_question" || strings.HasPrefix(call.Name, "mcp__") {
 		waitCtx, end := queue.interruptible(callCtx)

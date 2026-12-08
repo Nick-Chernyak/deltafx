@@ -59,7 +59,7 @@ func TestGrepExplicitExternalFileOrDirectory(t *testing.T) {
 	}
 	// Validate the drive-root mapping without traversing the actual drive.
 	drive := filepath.VolumeName(workspace) + string(filepath.Separator)
-	root, scoped, outside, err := readLocation(workspace, call(drive))
+	root, scoped, outside, err := toolLocation(workspace, call(drive))
 	var args toolArgs
 	if err != nil || json.Unmarshal(scoped.Arguments, &args) != nil || root != drive || args.Path != "." || !outside {
 		t.Fatalf("drive scope: %q %q %v %v", root, args.Path, outside, err)

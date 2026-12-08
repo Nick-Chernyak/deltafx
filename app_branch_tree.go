@@ -11,7 +11,11 @@ import (
 // Collect journal headers once per catalog snapshot. Drawing and toggling the
 // sidebar then need only the in-memory state, even in a long conversation.
 func sidebarSessions(st catalog.State) map[string][]engine.Summary {
-	rows, err := engine.History("")
+	filter := ""
+	if len(st.Workspaces) == 1 {
+		filter = st.Workspaces[0].Path
+	}
+	rows, err := engine.History(filter)
 	if err != nil {
 		// A damaged unrelated history entry must not flatten healthy open tabs.
 		seen := map[string]bool{}

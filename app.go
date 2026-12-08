@@ -30,14 +30,15 @@ type chatProcess struct {
 }
 
 type app struct {
-	ctx    context.Context
-	stop   context.CancelFunc
-	store  *catalog.Store
-	exe    string
-	events chan ui.Event
-	mu     sync.Mutex
-	chats  map[string]*chatProcess
-	wg     sync.WaitGroup
+	ctx      context.Context
+	stop     context.CancelFunc
+	store    *catalog.Store
+	exe      string
+	folderID string // Set at launch in single-folder mode, independently of other windows.
+	events   chan ui.Event
+	mu       sync.Mutex
+	chats    map[string]*chatProcess
+	wg       sync.WaitGroup
 }
 
 func newApp(store *catalog.Store, exe string) *app {
@@ -45,8 +46,19 @@ func newApp(store *catalog.Store, exe string) *app {
 	return &app{ctx: ctx, stop: stop, store: store, exe: exe, events: make(chan ui.Event, 128), chats: make(map[string]*chatProcess)}
 }
 
-func screenState(st catalog.State) ui.State {
-	state := ui.State{ActiveWorkspace: st.ActiveWorkspace}
+func (a *app) screenState(st catalog.State) ui.State {
+	state := ui.State{ActiveWorkspace: st.ActiveWorkspace, WorkspaceSwitcher: a.folderID == ""}
+	if a.folderID != "" {
+		state.ActiveWorkspace = a.folderID
+		all := st.Workspaces
+		st.Workspaces = nil
+		for i := range all {
+			if all[i].ID == a.folderID {
+				st.Workspaces = all[i : i+1]
+				break
+			}
+		}
+	}
 	var saved map[string][]engine.Summary
 	for _, w := range st.Workspaces {
 		ws := ui.Workspace{ID: w.ID, Path: w.Path, Title: w.Title, ActiveChat: w.ActiveChat}
@@ -85,9 +97,9 @@ func (a *app) actions() ui.Actions {
 		Rename:      a.rename,
 		AddWorkspace: func(path string) (ui.State, error) {
 			s, err := a.store.Workspace(path, "claude")
-			return screenState(s), err
+			return a.screenState(s), err
 		},
-		NewChat: func(w, p string) (ui.State, error) { s, err := a.store.NewChat(w, p); return screenState(s), err },
+		NewChat: func(w, p string) (ui.State, error) { s, err := a.store.NewChat(w, p); return a.screenState(s), err },
 		Select:  a.store.Select, Activate: a.activate, Send: a.send, Steer: a.steer, Withdraw: a.withdraw, DraftReceived: engine.ForgetInput, Cancel: a.cancelTurn, CancelRequest: a.cancelRequest, Answer: a.answer, CloseTab: a.closeTab,
 		Direct: a.direct, Configure: a.configure, CachedSettings: a.cachedSettings, InspectSettings: a.inspectSettings, MCPCommand: a.mcpCommand,
 		MCPChanged: func(id string, global bool) {
@@ -629,7 +641,7 @@ func (a *app) closeTab(workspace, id string) (ui.State, error) {
 	for _, c := range clients {
 		c.Close()
 	}
-	return screenState(st), nil
+	return a.screenState(st), nil
 }
 
 func (a *app) close() {

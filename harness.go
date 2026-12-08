@@ -191,7 +191,7 @@ func (a *app) direct(id, name, arg string) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			s := screenState(st)
+			s := a.screenState(st)
 			a.emit(ui.Event{Kind: "tabs", State: &s})
 			out = "Opened an independent copy of the conversation."
 		}
@@ -241,7 +241,7 @@ func (a *app) resume(workspace, id string) (ui.State, error) {
 	for _, s := range rows {
 		if s.ID == id {
 			st, err := a.store.Resume(workspace, id, s.Provider, s.Title)
-			return screenState(st), err
+			return a.screenState(st), err
 		}
 	}
 	return ui.State{}, errors.New("saved chat not found in this workspace")

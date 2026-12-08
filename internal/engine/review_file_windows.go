@@ -99,30 +99,22 @@ func inspectAutoFile(workspace string, call conversation.Call, native bool) (*au
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
 		return nil, err
 	}
-	p := filepath.Clean(args.Path)
-	if !filepath.IsLocal(p) || strings.Contains(p, ":") || p == "." {
-		return nil, errors.New("use a workspace-relative file path")
-	}
-	// Windows treats trailing periods/spaces and stream suffixes specially.
-	for _, part := range strings.Split(filepath.ToSlash(p), "/") {
-		if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
-			return nil, errors.New("ambiguous Windows file name")
-		}
-	}
-	root, err := os.OpenRoot(workspace)
+	p, _, err := canonicalToolPath(workspace, args.Path)
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
+	if p == "." || p == filepath.Dir(p) {
+		return nil, errors.New("expected a file path")
+	}
 	parent := filepath.Dir(p)
 	suffix := filepath.Base(p)
 	var dir *os.File
 	for {
-		dir, err = root.Open(parent)
+		dir, err = openChangeDir(workspace, parent, false)
 		if err == nil {
 			break
 		}
-		if !errors.Is(err, os.ErrNotExist) || parent == "." {
+		if !errors.Is(err, os.ErrNotExist) || parent == filepath.Dir(parent) {
 			return nil, err
 		}
 		suffix = filepath.Join(filepath.Base(parent), suffix)

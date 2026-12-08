@@ -29,7 +29,7 @@ type historyLoaded struct {
 func (m *Model) historyCommand(arg string) tea.Cmd {
 	w := m.workspace()
 	if w == nil {
-		m.status = "Open a workspace first."
+		m.status = "No active folder."
 		return nil
 	}
 	id := w.ID
@@ -109,7 +109,7 @@ func (m *Model) historyPanel() []string {
 		return m.textPanel("Conversation", p.details)
 	}
 	title := " History"
-	if w := m.workspace(); w != nil {
+	if w := m.workspace(); m.state.WorkspaceSwitcher && w != nil {
 		title += low.Render(" · " + w.displayName())
 	}
 	rows := []string{bold.Render(title), pickerFilter(d.input, m.width)}
@@ -121,7 +121,7 @@ func (m *Model) historyPanel() []string {
 	}
 	matches := p.matches(string(d.input.text))
 	if len(matches) == 0 {
-		message := "No saved conversations in this workspace."
+		message := "No saved conversations in this folder."
 		if len(p.items) > 0 {
 			message = "No matching conversations."
 		}

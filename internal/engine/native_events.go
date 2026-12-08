@@ -188,6 +188,9 @@ func (c *Client) recordNativeEvent(ctx context.Context, t *nativeTurnState, e pr
 	}
 	switch e.Kind {
 	case "init":
+		if c.native != nil {
+			c.native.reportedTools = e.Tools
+		}
 		if e.Model != "" {
 			c.emit(Event{Kind: "model", Text: e.Model, Status: c.j.Effort})
 		}
@@ -506,7 +509,7 @@ func (c *Client) lastPlanMessage() string {
 }
 
 func (c *Client) nativeWorkerPathAllowed(tool string, input any) bool {
-	if c.j.ParentID == "" {
+	if c.ownsLocalFiles() {
 		return true
 	}
 	var key, patternKey string
@@ -531,6 +534,9 @@ func (c *Client) nativeWorkerPathAllowed(tool string, input any) bool {
 		return false
 	}
 	if base == "" && patternKey == "" {
+		return false
+	}
+	if c.j.Workspace == "" {
 		return false
 	}
 	root, err := filepath.EvalSymlinks(c.j.Workspace)

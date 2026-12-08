@@ -1,12 +1,16 @@
 # Δf field guide
 
-A Windows coding terminal for the project you have open. The sidebar lists your workspaces and chats. The header shows the current chat and its review mode. Your prompt stays at the bottom, alongside the model, reasoning effort and turn status.
+A Windows coding terminal for the directory you have open. The sidebar lists its chats and their branches. The header shows the current chat and its review mode. Your prompt stays at the bottom, alongside the model, reasoning effort and turn status.
 
 Δf is a staged Go port of [FX](https://github.com/vercel-labs/fx). The Windows starting point was [the Claude Code fork](https://github.com/Nick-Chernyak/fx/tree/fdd249a1d). The comparison checkout for this port is [upstream ee0b345](https://github.com/vercel-labs/fx/tree/ee0b345d67e18ebba17b1a611ab9abf2189c88bd).
 
 ## Run it
 
-Open PowerShell in a project and run `dfx .`. Run `dfx` on its own to return to the last workspace. Type `/` to see commands, or `/help` to search them.
+Open PowerShell in a project and run `dfx`, or supply a directory as in `dfx D:\projects\notes`. Starting dfx again in the same folder restores its chat tabs. Each terminal window keeps the folder it launched in. Run `dfx --workspaces` to restore the multi-folder sidebar and last workspace, or set `DFX_WORKSPACES=1` for repeated launches. Type `/` to see commands, or `/help` to search them.
+
+Run `dfx help` in PowerShell or `/help topics` in a chat to read the manual embedded in the installed executable. For example, `dfx help permissions` explains each review mode. `dfx help mods` creates a local theme bundle step by step, and `/help profiles` shows how to create a project worker profile and delegate a task to it. Native Claude and the Go agent loop can read the same topics on demand through the read-only `dfx_help` tool. Reading a topic from the CLI or slash command works offline.
+
+Ask “What can you do in this chat?” to get an answer based on its provider, runtime, permissions, worker profile and available tools. The model can request this information with `dfx_help` without arguments. `dfx help capabilities` and `/help capabilities` show the general reference, including commands you can run yourself.
 
 Install the native Windows CLI for each subscription you plan to use. Press **Ctrl+L** to sign in through Claude Code or Codex. **Ctrl+T** opens a fresh chat with either one. Existing native CLI sign-ins carry over. The first chat in a new workspace uses Claude.
 
@@ -38,12 +42,12 @@ Ctrl+click a web link in Windows Terminal to open it. Terminals without hyperlin
 
 | I want to… | Do this |
 | --- | --- |
-| Open a workspace / cycle workspaces | Ctrl+O / Ctrl+B or F6 |
-| Hide or show the sidebar / focus the workspace list | F3 / Ctrl+N |
+| Open a workspace / cycle workspaces (with `--workspaces`) | Ctrl+O / Ctrl+B or F6 |
+| Hide or show the sidebar / focus the chat list | F3 / Ctrl+N |
 | Open a chat from the list | Click anywhere on its row, or move to it with the arrow keys and press Enter. Focus stays on that row. Press Esc to return to the message box. |
 | Read a full title, workspace path or status | Highlight the row and press I. |
-| Rename a workspace or chat | Select the row, pause, then click its name again. F2 also edits the highlighted name in place. Type to replace it, then press Enter to save or Esc to cancel. Workspace names are labels for project folders. The active chat also supports `/rename` and `/workspace rename`. |
-| Move through the sidebar / fold a workspace | ↑↓ or J/K / ←→ or H/L |
+| Rename a chat | Select its row and press F2, or use `/rename`. With `--workspaces`, F2 on a folder row or `/workspace rename` changes the folder’s display name. |
+| Move through the sidebar / fold a branch | ↑↓ or J/K / ←→ or H/L |
 | Open a chat / cycle chats | Ctrl+T / Tab or Shift+Tab |
 | Paste screenshots, copied image files or clipboard text | Ctrl+V in Windows Terminal. Alt+V, F4 or a click on **F4 paste** also reads the Windows clipboard. Paste again to add another picture. |
 | Attach files by path / remove the last attachment | Ctrl+F / Ctrl+X |
@@ -64,9 +68,9 @@ While Δf is working, type a correction in the same chat and hit **Enter**. A te
 
 To send two screenshots, use Win+Shift+S, press Ctrl+P in Δf, and repeat before hitting Enter. The composer lists the attachment count and names. You can also copy several pictures in Explorer and press Ctrl+P once. Unsent drafts and images stay with their tabs for the life of the app.
 
-### Show a workspace document
+### Show a local document
 
-Click a workspace `.md` path or a Markdown link to one in an assistant response. A `#heading` fragment opens the document at that heading. To open a link without a mouse, enter `/links`, filter by path, choose with the arrow keys, and press Enter. Dragging over a link still selects text to copy.
+Click a local `.md` path or a Markdown link to one in an assistant response. Absolute paths and paths such as `../notes/setup.md` also work when you choose the file. A `#heading` fragment opens the document at that heading. To open a link without a mouse, enter `/links`, filter by path, choose with the arrow keys, and press Enter. Dragging over a link still selects text to copy.
 
 Ask the agent, for example, “Show me `docs/guide.md` at ‘What runs where’.” The main chat can show a workspace Markdown file in the document viewer, optionally at a heading. When a new document is the main deliverable or the agent recommends a specific section, it can offer or open a preview. Its reply still includes a clickable workspace-relative link, such as `[What runs where](docs/guide.md#what-runs-where)`. Incidental references get just a link, and background workers cannot open the viewer.
 
@@ -84,7 +88,7 @@ Run `dfx .` and open a new Claude chat with `Ctrl+T`. New Claude chats use Claud
 
 Claude Code runs in the workspace with its original system prompt. It owns inference, streaming, thinking, tool selection, the prompt cache and the conversation on disk. A configured dfx persona and worker instructions are appended at session startup. A resumed native tab opens the same Claude session by ID.
 
-Claude supplies Read, Edit, Write, Glob, Grep, Skill, ToolSearch, web tools, plan mode and LSP when configured. Workspace edits made through native Edit and Write go through dfx's permission checks and undo journal. The chat's authenticated MCP bridge supplies PowerShell, monitors, workers and approved external tools. PowerShell and external tools retain their own side effects and permission checks. Worker profiles filter tools and can select a provider. Native skill loading also supports packaged dfx skills. Inline shell expansion in skills is disabled in this mode.
+Claude supplies Read, Edit, Write, Glob, Grep, Skill, ToolSearch, web tools, plan mode and LSP when configured. Ordinary local files edited with native Edit and Write go through dfx's permission checks and undo journal, including files in another project. The chat's authenticated MCP bridge supplies PowerShell, monitors, workers and approved external tools. PowerShell and external tools retain their own side effects and permission checks. Worker profiles filter tools and can select a provider. Native skill loading also supports packaged dfx skills. Inline shell expansion in skills is disabled in this mode.
 
 Use `/compact [focus]` to run Claude's own command. Trusted dfx PreCompact hooks can supply extra instructions or veto it. Automatic compaction records the same archive boundary in dfx when Claude emits it. Earlier journal entries remain available in F7 and through `read_tool_result`. A fork creates a separate Claude session at the saved native message cursor. A missing provider transcript produces a visible error. Text corrections travel over Claude's live input stream. Use `/stats` and the [paired benchmark](claude-benchmark.md) to inspect native usage and dfx reviewer overhead.
 
@@ -116,7 +120,7 @@ New chats start in **Auto review**. A normal project edit goes through the file 
 
 A caution holds the action and gives the agent a chance to change its plan. Repeating the same held proposal during that turn reuses the decision. An unavailable reviewer can be tried again. In an interactive chat you can approve or deny the exact action when the review service is unavailable. External file reads and a trusted hook that explicitly asks for a person still open the permission prompt.
 
-Choose **Always allow** in `/permissions` or enter `/permissions always` to run routine tools, including PowerShell commands, without a model review or a permission prompt. Workspace edits made through a file tool still appear in `/undo`. Explicit hook decisions and worker tool restrictions still apply. In native-first chats, Claude Code honors its configured ask and deny rules and asks you to approve the plan when leaving Plan Mode.
+Choose **Always allow** in `/permissions` or enter `/permissions always` to run routine tools, including PowerShell commands, without a model review or a permission prompt. Edits made through a tracked file tool still appear in `/undo`, including edits in a neighboring project. Explicit hook decisions and worker tool restrictions still apply. In native-first chats, Claude Code honors its configured ask and deny rules and asks you to approve the plan when leaving Plan Mode.
 
 Switch back with `/permissions auto`, choose `/permissions ask` for manual approvals, or use `/permissions read-only` to limit available tools. Each chat saves its mode across restarts. Workers inherit their parent’s mode.
 
@@ -163,7 +167,7 @@ The twelve names advertised by the reference FX terminal all have execution path
 | Area | In this checkout | Remaining differences |
 | --- | --- | --- |
 | Agent and subscriptions | Native-first Claude chats use Claude Code's agent loop. The other chat runtimes use the Go loop. | Provider-specific transports, retry rules, token accounting and context packing differ. |
-| Files, shell and workers | Five workspace file tools, scoped `AGENTS.md`, paged grep with match totals, tracked file undo, persistent native PowerShell, monitors and named workers. | File tools edit inside the workspace. The parent chat handles external reads. Workers follow the parent’s review policy and route any human prompt to the owning chat. OS sandbox profiles remain open. |
+| Files, shell and workers | Five workspace file tools, scoped `AGENTS.md`, paged grep with match totals, tracked file undo, persistent native PowerShell, monitors and named workers. | The main chat can use file tools and set its shell working directory in another local project. Paths inside the launch directory are relative in the undo journal. Paths outside it are absolute. Workers follow the parent’s review policy and route any human prompt to the owning chat. OS sandbox profiles remain open. |
 | Skills, MCP and hooks | Skills, toolbox discovery and install, stdio, Streamable HTTP and legacy SSE MCP, 23 reviewed hook events and local mods. | Legacy SSE supports bearer authentication. MCP elicitation remains open. See the [hooks](hooks.md) and [mods](mods.md) guides for the native contracts. |
 | Sessions, images and tools | History, fork, compact, saved outputs, multiple images and an optional vision request on the current subscription. | The Go session format differs from FX v2. Import covers completed dialogue and supported attachments. |
 | Interface | Native Windows sidebar, per-chat drafts, action details, clipboard selection, model picker and effort picker. | ACP/SDK entry points, gateway credits, trace export, and configurable status-line segments remain open. |

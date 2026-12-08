@@ -117,7 +117,7 @@ func (p *workerProfile) allows(name string) bool {
 func (c *Client) workerPrompt(base string) string {
 	if p := c.j.WorkerProfile; p != nil && p.Text != "" {
 		if p.PromptMode == "replace" {
-			base = p.Text + "\nFor questions about Δf or FX, use local help and source."
+			base = p.Text
 		} else {
 			base += "\n" + p.Text
 		}

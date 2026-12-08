@@ -28,8 +28,9 @@ type Workspace struct {
 	SavedBranchChats            []Chat
 }
 type State struct {
-	Workspaces      []Workspace
-	ActiveWorkspace string
+	WorkspaceSwitcher bool
+	Workspaces        []Workspace
+	ActiveWorkspace   string
 }
 type Option struct{ ID, Name, Kind string }
 type Input struct {
@@ -270,6 +271,16 @@ func (m *Model) apply(s State) {
 		items := m.navItems()
 		if m.nav.cursor >= 0 && m.nav.cursor < len(items) {
 			keep = items[m.nav.cursor].target(m.state)
+		}
+	}
+	if !s.WorkspaceSwitcher {
+		// A restored catalog can contain other folders. Only the launch
+		// folder owns visible tabs, pending badges and navigation shortcuts.
+		i := slices.IndexFunc(s.Workspaces, func(w Workspace) bool { return w.ID == s.ActiveWorkspace })
+		if i >= 0 {
+			s.Workspaces = s.Workspaces[i : i+1 : i+1]
+		} else {
+			s.Workspaces = nil
 		}
 	}
 	m.state = s
@@ -910,6 +921,9 @@ func (m *Model) activateBranch() tea.Cmd {
 }
 
 func (m *Model) cycle(workspace bool, delta int) tea.Cmd {
+	if workspace && !m.state.WorkspaceSwitcher {
+		return nil
+	}
 	ws := m.state.Workspaces
 	for wi, w := range ws {
 		if w.ID != m.state.ActiveWorkspace {
@@ -928,6 +942,12 @@ func (m *Model) cycle(workspace bool, delta int) tea.Cmd {
 }
 
 func (m *Model) begin(kind string) {
+	if kind == "close" && !m.state.WorkspaceSwitcher {
+		if activeChat(m.workspace()) == nil {
+			return
+		}
+		kind = "close-confirm"
+	}
 	m.nav.clearRenameClick()
 	m.dialogSerial++
 	m.dialog = dialog{kind: kind, serial: m.dialogSerial}
@@ -1032,6 +1052,10 @@ func (m *Model) handleDialog(k tea.KeyMsg) tea.Cmd {
 		wid, id := w.ID, ""
 		if d.pick == 0 {
 			id = w.ActiveChat
+		}
+		if !m.state.WorkspaceSwitcher && id == "" {
+			m.dialog = dialog{}
+			return nil
 		}
 		m.dialog = dialog{kind: "working"}
 		return func() tea.Msg { s, err := m.act.CloseTab(wid, id); return changed{s, err} }
@@ -1168,13 +1192,16 @@ func (m *Model) key(k tea.KeyMsg) tea.Cmd {
 		}
 		return nil
 	case "ctrl+o":
-		m.begin("workspace")
+		if m.state.WorkspaceSwitcher {
+			m.begin("workspace")
+		}
 		return nil
 	case "ctrl+t":
-		if w == nil {
-			m.begin("workspace")
-		} else {
+		if w != nil {
 			return m.providerPicker()
+		}
+		if m.state.WorkspaceSwitcher {
+			m.begin("workspace")
 		}
 		return nil
 	case "ctrl+l":

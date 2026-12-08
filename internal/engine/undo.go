@@ -87,18 +87,27 @@ func (c *Client) executeCall(ctx context.Context, call conversation.Call, known 
 	}
 }
 
-// resolveParent opens the parent through the workspace root. All subsequent
-// opens, renames and removals are relative to that same directory handle.
+// All subsequent opens, renames and removals use this same directory handle.
 func resolveParent(workspace, path string, create bool) (*os.File, error) {
-	if !filepath.IsLocal(path) || strings.Contains(path, ":") || filepath.Clean(path) == "." {
-		return nil, errors.New("use a workspace-relative file path")
+	p, _, err := canonicalToolPath(workspace, path)
+	if err != nil {
+		return nil, err
+	}
+	if p == filepath.Dir(p) {
+		return nil, errors.New("expected a file path")
+	}
+	return openChangeDir(workspace, filepath.Dir(p), create)
+}
+
+func openChangeDir(workspace, parent string, create bool) (*os.File, error) {
+	if filepath.IsAbs(parent) {
+		return absoluteChangeDir(parent, create)
 	}
 	root, err := os.OpenRoot(workspace)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	parent := filepath.Dir(path)
 	if create {
 		if err := root.MkdirAll(parent, 0755); err != nil {
 			return nil, err
@@ -211,7 +220,16 @@ func applyWrite(ctx context.Context, workspace string, call conversation.Call, c
 	if err := json.Unmarshal(call.Arguments, &a); err != nil {
 		return "", err
 	}
-	p := filepath.Clean(a.Path)
+	if a.Path == "" {
+		return "", errors.New("missing file path")
+	}
+	p, outside, err := canonicalToolPath(workspace, a.Path)
+	if err != nil {
+		return "", err
+	}
+	if outside && !c.ownsLocalFiles() {
+		return "", errors.New("external file writes require a parent chat")
+	}
 	dir, err := resolveParent(workspace, p, call.Name == "write_file")
 	if err != nil {
 		return "", err
@@ -345,7 +363,13 @@ func validateChange(r fileChange) error {
 	if err != nil || len(hash) != sha256.Size || len(r.Before) > maxUndoFile {
 		return errors.New("invalid file-change record")
 	}
-	if !filepath.IsLocal(r.Path) || strings.Contains(r.Path, ":") {
+	if filepath.IsAbs(r.Path) {
+		volume := filepath.VolumeName(r.Path)
+		rel, _, err := canonicalToolPath(volume+string(filepath.Separator), r.Path)
+		if err != nil || len(volume) != 2 || volume[1] != ':' || rel == "." || filepath.Clean(r.Path) != r.Path {
+			return errors.New("invalid absolute tracked path")
+		}
+	} else if !filepath.IsLocal(r.Path) || strings.Contains(r.Path, ":") {
 		return errors.New("invalid tracked path")
 	}
 	return nil
@@ -365,6 +389,9 @@ func (c *Client) settleChange() error {
 	r := records[i]
 	if err := validateChange(r); err != nil {
 		return err
+	}
+	if filepath.IsAbs(r.Path) && !c.ownsLocalFiles() {
+		return errors.New("worker cannot recover an external file change")
 	}
 	if r.Phase == "" || r.Phase == "native" {
 		return nil
@@ -477,6 +504,9 @@ func (c *Client) Undo(ctx context.Context, id string) (string, error) {
 	r := records[i]
 	if id != r.ID {
 		return "", errors.New("the latest file change has changed; open /undo again")
+	}
+	if filepath.IsAbs(r.Path) && !c.ownsLocalFiles() {
+		return "", errors.New("worker cannot undo an external file change")
 	}
 	dir, err := resolveParent(c.j.Workspace, r.Path, false)
 	if err != nil {

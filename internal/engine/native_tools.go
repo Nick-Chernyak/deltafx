@@ -41,14 +41,19 @@ type nativeToolRequest struct {
 	result chan *sdk.CallToolResult
 }
 
+func (s *nativeTools) permitsPlanCall(name string) bool {
+	return !s.plan || name == "read_tool_result" || name == "ask_user_question" || name == "show_document" || name == "dfx_help"
+}
+
 func startNativeTools(ctx context.Context, c *Client) (*nativeTools, error) {
 	s := &nativeTools{client: c, known: make(map[string]bool), calls: make(chan nativeToolRequest), token: rand.Text()}
+	var candidates []conversation.Tool
 	readOnly := c.workerAccess() == "read-only"
 	for _, def := range append(builtins(), subagentTool(), recallTool(), installSkillTool()) {
 		switch def.Name {
-		case "shell", "monitor", "subagent", "ask_user_question", "read_tool_result", "install_skill", "show_document":
+		case "shell", "monitor", "subagent", "ask_user_question", "read_tool_result", "install_skill", "show_document", "dfx_help":
 			if c.allowsWorkerTool(def.Name) && (!readOnly || !needsReview(def.Name)) {
-				s.tools = append(s.tools, def)
+				candidates = append(candidates, def)
 			}
 		}
 	}
@@ -70,28 +75,15 @@ func startNativeTools(ctx context.Context, c *Client) (*nativeTools, error) {
 					return nil, fmt.Errorf("duplicate MCP tool name %q", t.Name)
 				}
 				s.catalog.direct[t.Name] = t
-				s.tools = append(s.tools, mcpDefinition(t))
+				candidates = append(candidates, mcpDefinition(t))
 			}
 		}
 	}
 	peer := sdk.NewServer(&sdk.Implementation{Name: "dfx", Version: "1"}, nil)
-	for _, def := range s.tools {
-		tool := &sdk.Tool{Name: def.Name, Description: def.Description, InputSchema: def.InputSchema}
-		if _, external := s.catalog.direct[def.Name]; external {
-			// The peer owns its JSON Schema dialect and validates its own input.
-			// Forward raw arguments to preserve exact JSON numbers and schema.
-			if err := registerNativeExternal(peer, tool, s.handle); err != nil {
-				c.emit(Event{Kind: "notice", Text: err.Error()})
-				continue
-			}
-		} else {
-			sdk.AddTool(peer, tool, func(ctx context.Context, req *sdk.CallToolRequest, _ json.RawMessage) (*sdk.CallToolResult, any, error) {
-				result, err := s.handle(ctx, req)
-				return result, nil, err
-			})
+	for _, def := range candidates {
+		if err := s.register(peer, def); err != nil {
+			c.emit(Event{Kind: "notice", Text: err.Error()})
 		}
-		s.names = append(s.names, def.Name)
-		s.known[def.Name] = true
 	}
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -126,6 +118,26 @@ func startNativeTools(ctx context.Context, c *Client) (*nativeTools, error) {
 		_ = s.server.Serve(ln)
 	}()
 	return s, nil
+}
+
+func (s *nativeTools) register(peer *sdk.Server, def conversation.Tool) error {
+	tool := &sdk.Tool{Name: def.Name, Description: def.Description, InputSchema: def.InputSchema}
+	if _, external := s.catalog.direct[def.Name]; external {
+		// Native registration forwards raw arguments to preserve exact JSON numbers and schema.
+		if err := registerNativeExternal(peer, tool, s.handle); err != nil {
+			delete(s.catalog.direct, def.Name)
+			return err
+		}
+	} else {
+		sdk.AddTool(peer, tool, func(ctx context.Context, req *sdk.CallToolRequest, _ json.RawMessage) (*sdk.CallToolResult, any, error) {
+			result, err := s.handle(ctx, req)
+			return result, nil, err
+		})
+	}
+	s.tools = append(s.tools, def)
+	s.names = append(s.names, def.Name)
+	s.known[def.Name] = true
+	return nil
 }
 
 // AddTool panics on unsupported header annotations. Third-party schemas are

@@ -2,7 +2,7 @@
 
 I liked FX. I wanted a sidebar and clipboard paste on Windows. Somehow I ended up porting the agent loop to Go. The original is [Vercel's FX](https://github.com/vercel-labs/fx).
 
-Bring your Claude Code or Codex login. Each project gets a workspace with its own chats. You can paste a couple of screenshots, watch the tool calls, and send “wait, the other file” while the agent is still working. That last one gets some use around here.
+Bring your Claude Code or Codex login. Open a terminal in a project and run `dfx` to see its chats. You can paste a couple of screenshots, watch the tool calls, and send “wait, the other file” while the agent is still working. That last one gets some use around here.
 
 ## Run it
 
@@ -15,8 +15,11 @@ go build -trimpath -o dfx.exe .
 .\dfx.exe .
 ```
 
-Put `dfx.exe` on your `PATH` to run `dfx .` from any project.
-New Claude chats use a persistent Claude Code session by default. Run `dfx .` and press `Ctrl+T` to open one. Claude owns the prompt, tool loop, thinking, cache, compaction and Auto Memory. Its native Edit and Write handle file changes. dfx tracks workspace edits for undo and supplies PowerShell and workers through MCP.
+Put `dfx.exe` on your `PATH`. Run `dfx` in the directory you want to work in, or pass a directory explicitly. Each terminal keeps its own folder and the sidebar shows its chats and forks. To enable the multi-folder workspace switcher, run `dfx --workspaces` or set `DFX_WORKSPACES=1`.
+
+Ask “What can you do in this chat?” to see which tools your agent can use with its current permissions. The same executable includes setup recipes for profiles and mods. Run `dfx help` to see the topics, or type `/help profiles` in a chat.
+
+New Claude chats use a persistent Claude Code session by default. Run `dfx .` and press `Ctrl+T` to open one. Claude owns the prompt, tool loop, thinking, cache, compaction and Auto Memory. Its native Edit and Write handle file changes. dfx tracks local file edits for undo and supplies PowerShell and workers through MCP.
 
 Run `dfx --legacy-claude .` to use the previous Go agent loop for new Claude chats. Saved chats resume with their original runtime. See the [paired token benchmark](docs/claude-benchmark.md) for comparisons with standalone Claude Code.
 

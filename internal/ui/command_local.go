@@ -56,7 +56,10 @@ func (m *Model) localCommand(c *Chat, t *thread, name, arg string) tea.Cmd {
 				if other := m.threads[chat.ID]; other != nil && other.busy {
 					title += " · working"
 				}
-				choices.Options = append(choices.Options, engine.ConfigValue{Value: chat.ID, Name: w.displayName() + " / " + title, Description: chat.Provider})
+				if m.state.WorkspaceSwitcher {
+					title = w.displayName() + " / " + title
+				}
+				choices.Options = append(choices.Options, engine.ConfigValue{Value: chat.ID, Name: title, Description: chat.Provider})
 			}
 		}
 		m.chooseSetting(c.ID, choices)

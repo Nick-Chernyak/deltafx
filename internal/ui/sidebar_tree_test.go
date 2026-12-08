@@ -11,7 +11,7 @@ import (
 )
 
 func sidebarFamily() State {
-	return State{ActiveWorkspace: "w", Workspaces: []Workspace{{
+	return State{WorkspaceSwitcher: true, ActiveWorkspace: "w", Workspaces: []Workspace{{
 		ID: "w", Path: "project", ActiveChat: "p",
 		Chats: []Chat{
 			{ID: "p", SessionID: "root", Title: "Parent"},

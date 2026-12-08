@@ -44,7 +44,7 @@ func (m *Model) runMCP(_ *Chat, rest string) tea.Cmd { return m.mcpCommand(rest)
 func (m *Model) mcpCommand(rest string) tea.Cmd {
 	w := m.workspace()
 	if w == nil {
-		m.status = "Open a workspace first."
+		m.status = "No active folder."
 		return nil
 	}
 	m.begin("mcp-list")

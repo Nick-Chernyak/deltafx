@@ -43,6 +43,32 @@ func TestPreviewBoundedUTF8(t *testing.T) {
 	}
 }
 
+func TestSelectedLocalDocumentCanBeOutsideLaunchFolder(t *testing.T) {
+	dir := t.TempDir()
+	work := filepath.Join(dir, "project")
+	if err := os.Mkdir(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "Notes on setup.md")
+	if err := os.WriteFile(file, []byte("# Setup"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"../Notes on setup.md", file} {
+		name, body, err := ReadSelected(work, path)
+		if err != nil || name != filepath.ToSlash(file) || body != "# Setup" {
+			t.Fatalf("read %q: %q, %q, %v", path, name, body, err)
+		}
+		if _, _, err := Read(work, path); err == nil {
+			t.Fatal("automatic preview opened an external path", path)
+		}
+	}
+	for _, path := range []string{`\\server\share\secret.md`, "https://example.com/doc.md", "C:drive-relative.md", "notes.md:stream.md", "notes.json", "NUL/file.md"} {
+		if LinkPath(path) {
+			t.Fatal("invalid local Markdown link", path)
+		}
+	}
+}
+
 func TestPreviewDoesNotFollowLinkOutside(t *testing.T) {
 	root := t.TempDir()
 	other := filepath.Join(t.TempDir(), "target.md")

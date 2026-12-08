@@ -129,6 +129,9 @@ func (m *Model) chatWidth() int {
 func (m *Model) navItems() []navItem {
 	var items []navItem
 	for wi, w := range m.state.Workspaces {
+		if !m.state.WorkspaceSwitcher {
+			return m.appendChatTree(nil, wi)
+		}
 		items = append(items, navItem{wi: wi, ci: -1})
 		if !m.nav.folded[w.ID] {
 			items = m.appendChatTree(items, wi)
@@ -377,7 +380,7 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 			item := items[m.nav.cursor]
 			w := m.state.Workspaces[item.wi]
 			details := line(w.Path)
-			if w.Title != "" {
+			if m.state.WorkspaceSwitcher && w.Title != "" {
 				details = w.displayName() + "\n" + details
 			}
 			if item.ci >= 0 {
@@ -396,7 +399,11 @@ func (m *Model) navKey(k tea.KeyMsg) (bool, tea.Cmd) {
 					details += "\n\n" + navChatTitle(*chat) + " · " + label
 				}
 			}
-			m.showOutput("Workspace / chat", details)
+			title := "Chat"
+			if m.state.WorkspaceSwitcher {
+				title = "Workspace / chat"
+			}
+			m.showOutput(title, details)
 		}
 		return true, nil
 	case "left", "h", "right", "l", "enter":
@@ -584,7 +591,11 @@ func (m *Model) sidebarName(item navItem, width int) (text string, start, availa
 	if item.ci >= 0 {
 		// Cap the visual indent so even deep families leave room for a
 		// readable name on a narrow rail.
-		text, start = navChatTitle(*w.navChat(item.ci)), 6+min(2*item.depth, max(0, width-14))
+		base := 4
+		if m.state.WorkspaceSwitcher {
+			base = 6
+		}
+		text, start = navChatTitle(*w.navChat(item.ci)), base+min(2*item.depth, max(0, width-14))
 	}
 	available = max(0, width-start-3) // closing gap, status, outer padding
 	ellipsis := "…"
@@ -682,7 +693,10 @@ func (m *Model) sidebarRows(width int) []string {
 		rows[i] = strings.Repeat(" ", width)
 	}
 	rows[0] = padBetween(navBrand.Render("  Δf"), navMuted.Render(uiLabel("‹  ")), width)
-	rows[sidebarLabelRow] = padBetween(navMuted.Render("  workspaces"), "+  ", width)
+	rows[sidebarLabelRow] = fill(navMuted.Render("  Chats"), width)
+	if m.state.WorkspaceSwitcher {
+		rows[sidebarLabelRow] = padBetween(navMuted.Render("  workspaces"), "+  ", width)
+	}
 	items := m.navItems()
 	capacity := m.navCapacity()
 	offset := min(m.nav.offset, m.maxNavOffset(items))
@@ -743,14 +757,15 @@ func (m *Model) navMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 			m.navKey(tea.KeyMsg{Type: tea.KeyF3})
 		}
 	case sidebarLabelRow:
-		if v.X >= width-4 {
+		if m.state.WorkspaceSwitcher && v.X >= width-4 {
 			m.begin("workspace")
 		}
 	case m.height - 2:
-		if m.workspace() == nil {
-			m.begin("workspace")
-		} else {
+		if m.workspace() != nil {
 			return true, m.providerPicker()
+		}
+		if m.state.WorkspaceSwitcher {
+			m.begin("workspace")
 		}
 	case m.height - 1:
 		return true, m.historyCommand("")

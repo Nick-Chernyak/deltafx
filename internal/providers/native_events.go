@@ -16,6 +16,7 @@ type nativeBlock struct {
 
 type nativeWire struct {
 	Type, Subtype, UUID, Result, Model string
+	Tools                              []string
 	SessionID                          string `json:"session_id"`
 	ParentToolUseID                    string `json:"parent_tool_use_id"`
 	RequestID                          string `json:"request_id"`
@@ -83,6 +84,7 @@ func (d *nativeDecoder) events(w nativeWire) []NativeEvent {
 		case "init":
 			d.model = w.Model
 			e.Kind, e.Model = "init", w.Model
+			e.Tools = w.Tools
 		case "compact_boundary":
 			e.Kind, e.Text = "compact", w.CompactMetadata.Trigger
 		default:

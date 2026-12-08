@@ -57,6 +57,10 @@ func TestNativeInputIsIncrementalAndVerbatim(t *testing.T) {
 
 func TestNativeEventsKeepMessageAndToolIDs(t *testing.T) {
 	d := nativeDecoder{}
+	init := d.events(nativeWire{Type: "system", Subtype: "init", Tools: []string{"Read", "ToolSearch"}})
+	if len(init) != 1 || len(init[0].Tools) != 2 || init[0].Tools[0] != "Read" {
+		t.Fatal("missing tool inventory", init)
+	}
 	parse := func(row string) []NativeEvent {
 		var w nativeWire
 		if err := json.Unmarshal([]byte(row), &w); err != nil {

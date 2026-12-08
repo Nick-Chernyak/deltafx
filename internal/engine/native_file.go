@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -76,39 +77,20 @@ func (c *Client) verifyNativeFileGrant(g nativeFileGrant) error {
 // Resolve an existing prefix without creating parents. os.Root and the final
 // no-follow file handle check the workspace path again during capture.
 func nativeFilePath(workspace, path string) (rel, absolute string, err error) {
-	raw := filepath.FromSlash(path)
-	if strings.HasPrefix(raw, `\\?\`) || strings.HasPrefix(raw, `\\.\`) || strings.HasPrefix(raw, `\??\`) {
-		return "", "", errors.New("device and extended path namespaces cannot be tracked")
+	lexical, outside, err := localToolPath(workspace, path)
+	if err != nil {
+		return "", "", err
 	}
-	if path == "" || strings.HasPrefix(path, "~") || !filepath.IsAbs(path) && filepath.VolumeName(path) != "" {
-		return "", "", errors.New("provide an unambiguous file path")
-	}
-	if !filepath.IsAbs(path) {
-		if os.IsPathSeparator(path[0]) {
-			return "", "", errors.New("provide a fully qualified file path")
-		}
-		path = filepath.Join(workspace, path)
-	}
-	path = filepath.Clean(path)
-	lexical, lexErr := filepath.Rel(workspace, path)
-	if strings.HasPrefix(path, `\\`) && (lexErr != nil || !filepath.IsLocal(lexical)) {
-		return "", "", errors.New("remote paths outside the workspace cannot be inspected")
-	}
-	tail := path[len(filepath.VolumeName(path)):]
-	if strings.Contains(tail, ":") {
-		return "", "", errors.New("file streams cannot be tracked")
-	}
-	for _, part := range strings.Split(filepath.ToSlash(tail), "/") {
-		if part != "" && (!filepath.IsLocal(part) || strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ")) {
-			return "", "", errors.New("ambiguous Windows file name")
-		}
+	path = lexical
+	if !outside {
+		path = filepath.Join(workspace, lexical)
 	}
 	anchor := filepath.VolumeName(path) + string(os.PathSeparator)
 	suffix, err := filepath.Rel(anchor, path)
 	if err != nil {
 		return "", "", err
 	}
-	if lexErr == nil && filepath.IsLocal(lexical) {
+	if !outside {
 		anchor, suffix = workspace, lexical
 	}
 	if suffix == "." {
@@ -135,10 +117,63 @@ func nativeFilePath(workspace, path string) (rel, absolute string, err error) {
 			return "", "", errors.New("expected a regular file")
 		}
 	}
-	if lexErr != nil || !filepath.IsLocal(lexical) {
+	if outside {
 		return "", path, nil
 	}
 	return lexical, path, nil
+}
+
+// Claude owns its own Markdown memory and plan documents. Other local
+// configuration and source files go through the same review and undo as DFX.
+func claudePrivateDocument(workspace, path string) bool {
+	if !strings.EqualFold(filepath.Ext(path), ".md") {
+		return false
+	}
+	cfg := os.Getenv("CLAUDE_CONFIG_DIR")
+	if cfg == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return false
+		}
+		cfg = filepath.Join(home, ".claude")
+	}
+	rel, err := filepath.Rel(cfg, path)
+	if err == nil && filepath.IsLocal(rel) {
+		parts := strings.Split(strings.ToLower(filepath.ToSlash(rel)), "/")
+		if len(parts) == 2 && parts[0] == "plans" ||
+			len(parts) >= 4 && parts[0] == "projects" && parts[2] == "memory" {
+			return true
+		}
+	}
+	// Only the user's own choice can opt a custom memory directory out of
+	// DFX journaling. Repository settings cannot exempt arbitrary file edits.
+	f, err := os.Open(filepath.Join(cfg, "settings.json"))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 1<<20 {
+		return false
+	}
+	var settings struct {
+		Memory string `json:"autoMemoryDirectory"`
+	}
+	if json.NewDecoder(io.LimitReader(f, 1<<20)).Decode(&settings) != nil {
+		return false
+	}
+	raw := filepath.FromSlash(settings.Memory)
+	if !filepath.IsAbs(raw) && !strings.HasPrefix(raw, "~"+string(filepath.Separator)) {
+		return false
+	}
+	dir, outside, err := localToolPath(workspace, raw)
+	if err != nil {
+		return false
+	}
+	if !outside {
+		dir = filepath.Join(workspace, dir)
+	}
+	return strings.EqualFold(filepath.Dir(path), dir)
 }
 
 func nativeMutationContent(name string, raw json.RawMessage, before []byte, existed bool) ([]byte, error) {
@@ -255,6 +290,15 @@ func (c *Client) nativeFilePre(ctx context.Context, p *nativeRuntime, fields, sp
 	name, _ := fields["tool_name"].(string)
 	id, _ := fields["tool_use_id"].(string)
 	path, _ := args["file_path"].(string)
+	if !c.ownsLocalFiles() {
+		_, outside, err := localToolPath(c.j.Workspace, path)
+		if err != nil {
+			return err
+		}
+		if outside {
+			return errors.New("worker file edits must stay inside its workspace")
+		}
+	}
 	rel, absolute, err := nativeFilePath(c.j.Workspace, path)
 	if err != nil {
 		return err
@@ -262,14 +306,14 @@ func (c *Client) nativeFilePre(ctx context.Context, p *nativeRuntime, fields, sp
 	if c.workerAccess() == "read-only" {
 		return errors.New("blocked by read-only mode")
 	}
-	if rel == "" {
-		if c.j.ParentID != "" {
-			return errors.New("worker file edits must stay inside its workspace")
-		}
+	if c.ownsLocalFiles() && claudePrivateDocument(c.j.Workspace, absolute) {
 		return nil
 	}
+	if rel == "" {
+		rel = absolute
+	}
 	if p.tools.plan {
-		return errors.New("workspace edits are blocked in Claude plan mode")
+		return errors.New("file edits are blocked in Claude plan mode")
 	}
 	if id == "" {
 		return errors.New("missing Claude tool-use ID for tracked write")
@@ -313,7 +357,7 @@ func (c *Client) nativeFilePre(ctx context.Context, p *nativeRuntime, fields, sp
 		return err
 	}
 	admission := callAdmission{nativeFile: true}
-	if err := c.approveTool(ctx, call, hint, false, &admission); err != nil {
+	if err := c.approveTool(ctx, call, hint, filepath.IsAbs(rel), &admission); err != nil {
 		return err
 	}
 	if !c.allowsWorkerTool(mapped) || c.workerAccess() == "read-only" || admissionModeChanged(admission.mode, c.workerAccess()) {
@@ -325,6 +369,9 @@ func (c *Client) nativeFilePre(ctx context.Context, p *nativeRuntime, fields, sp
 	newRel, newAbsolute, err := nativeFilePath(c.j.Workspace, path)
 	if err != nil {
 		return err
+	}
+	if newRel == "" {
+		newRel = newAbsolute
 	}
 	if !strings.EqualFold(newRel, rel) || !strings.EqualFold(newAbsolute, absolute) {
 		return errors.New("target changed during file admission")
@@ -380,6 +427,9 @@ func (c *Client) finishNativeFile(id string, failed bool) error {
 		}
 		if err := validateChange(r); err != nil {
 			return err
+		}
+		if filepath.IsAbs(r.Path) && !c.ownsLocalFiles() {
+			return errors.New("worker cannot recover an external native file change")
 		}
 		data, exists, err := nativeFileSnapshot(c.j.Workspace, r.Path)
 		if err != nil {

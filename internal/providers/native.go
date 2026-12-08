@@ -37,6 +37,7 @@ type NativeInput struct {
 
 type NativeEvent struct {
 	Kind, SessionID, MessageID, Text, Model string
+	Tools                                   []string // tool names reported by system/init; nil when omitted
 	Call                                    conversation.Call
 	Reply                                   conversation.Reply
 	Raw                                     json.RawMessage

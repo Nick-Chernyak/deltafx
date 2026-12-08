@@ -1,11 +1,48 @@
 package ui
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
 )
+
+func TestLinkPickerCanOpenFileInSiblingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	work := filepath.Join(dir, "project")
+	if err := os.Mkdir(work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "Outside notes.md")
+	if err := os.WriteFile(file, []byte("# Example\nVisible outside the project"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := testUI(Actions{})
+	m.workspace().Path = work
+	chat := m.threads["one"]
+	chat.entries = []entry{{Message: Message{"assistant", "[Notes](../Outside%20notes.md#example)"}}}
+	m.documentLinkPicker("one", chat, "")
+	if m.configView == nil || len(m.configView.option.Options) != 1 {
+		t.Fatal("external link was not offered")
+	}
+	open := m.optionKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if open == nil {
+		t.Fatal("selection did not start a read")
+	}
+	m.update(open())
+	if d := chat.document; d == nil || d.problem != "" || d.path != filepath.ToSlash(file) || !d.userSelected {
+		t.Fatalf("manual preview failed: %+v", d)
+	}
+	if err := os.WriteFile(file, []byte("Updated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.update(m.refreshDocument()())
+	if chat.document.body.text != "Updated" {
+		t.Fatal("external file did not refresh")
+	}
+}
 
 func TestDocumentLinkPickerTargets(t *testing.T) {
 	m := testUI(Actions{})

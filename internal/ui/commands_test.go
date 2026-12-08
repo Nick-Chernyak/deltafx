@@ -67,8 +67,25 @@ func TestCommandCompletionAndPaletteKeepAttachments(t *testing.T) {
 	if m.dialog.kind != "rename" || string(m.dialog.input.text) != "One" || len(th.pics) != 1 {
 		t.Fatal(m.dialog, th.pics)
 	}
-	if len(filterCommands("credits", true)) != 0 {
+	if len(m.filterCommands("credits", true)) != 0 {
 		t.Fatal("unported feature was offered")
+	}
+}
+
+func TestHelpTopicIsLocalAndCommandSearchStillWorks(t *testing.T) {
+	m := testUI(Actions{})
+	th := m.threads["one"]
+	for _, query := range []string{"topics", "/agents profiles", "permissions", "mods"} {
+		setDraft(th, "/help "+query)
+		if cmd := m.key(tea.KeyMsg{Type: tea.KeyEnter}); cmd != nil || m.dialog.kind != "cmd-output" || len(m.dialog.input.text) < 100 {
+			t.Fatalf("/help %s: %s", query, m.dialog.kind)
+		}
+		m.key(tea.KeyMsg{Type: tea.KeyEsc})
+	}
+	setDraft(th, "/help rename")
+	m.key(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.dialog.kind != "commands" || string(m.dialog.input.text) != "rename" {
+		t.Fatal(m.dialog.kind, string(m.dialog.input.text))
 	}
 }
 

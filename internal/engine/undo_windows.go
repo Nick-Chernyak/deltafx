@@ -3,7 +3,9 @@ package engine
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -42,6 +44,51 @@ func openUndoFile(dir *os.File, name string, create bool) (*os.File, error) {
 		return nil, errors.New("cannot undo through a file symlink or reparse point")
 	}
 	return file, nil
+}
+
+// Walk an absolute directory from its drive root. Hold each parent while
+// opening the next component, so replacing a directory with a junction can
+// never redirect an admitted edit or create missing parents elsewhere.
+func absoluteChangeDir(path string, create bool) (*os.File, error) {
+	root := filepath.VolumeName(path) + string(filepath.Separator)
+	dir, err := os.Open(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, part := range strings.Split(strings.TrimPrefix(path, root), string(filepath.Separator)) {
+		if part == "" {
+			continue
+		}
+		n, err := windows.NewNTUnicodeString(part)
+		if err != nil {
+			dir.Close()
+			return nil, err
+		}
+		attr := windows.OBJECT_ATTRIBUTES{RootDirectory: windows.Handle(dir.Fd()), ObjectName: n, Attributes: windows.OBJ_CASE_INSENSITIVE}
+		attr.Length = uint32(unsafe.Sizeof(attr))
+		var handle windows.Handle
+		var ios windows.IO_STATUS_BLOCK
+		disposition := uint32(windows.FILE_OPEN)
+		if create {
+			disposition = windows.FILE_OPEN_IF
+		}
+		err = windows.NtCreateFile(&handle, windows.FILE_TRAVERSE|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, &attr, &ios, nil, windows.FILE_ATTRIBUTE_DIRECTORY, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, disposition, windows.FILE_OPEN_REPARSE_POINT|windows.FILE_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+		dir.Close()
+		if err != nil {
+			return nil, undoSystemError(err)
+		}
+		dir = os.NewFile(uintptr(handle), part)
+		var info windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+			dir.Close()
+			return nil, err
+		}
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			dir.Close()
+			return nil, errors.New("use the real directory path instead of a symlink or junction")
+		}
+	}
+	return dir, nil
 }
 
 func undoSystemError(err error) error {

@@ -15,7 +15,7 @@ import (
 	"deltafx/internal/ui"
 )
 
-const versionBanner = "Δf 0.7.9 · Go harness · Windows"
+const versionBanner = "Δf 0.7.10 · Go harness · Windows"
 
 func main() {
 	if err := run(); err != nil {
@@ -26,6 +26,9 @@ func main() {
 func run() error {
 	defer mods.Close()
 	defer mcp.Close()
+	if len(os.Args) > 1 && os.Args[1] == "help" {
+		return helpCLI(os.Args[2:])
+	}
 	if len(os.Args) > 1 && os.Args[1] == "update" {
 		return updateCLI(os.Args[2:])
 	}
@@ -44,9 +47,10 @@ func run() error {
 	}
 	flags := flag.NewFlagSet("dfx", flag.ContinueOnError)
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: dfx [--legacy-claude] [project-directory]\n       dfx update\n       dfx mcp <command>\n       dfx mod <command>\n\nNew Claude chats use the native Claude Code runtime by default.\n--legacy-claude selects the legacy dfx agent loop for new Claude chats.\n--native-first explicitly selects the native runtime. Saved chats resume with their original runtime.\nType /help in a chat.")
+		fmt.Fprintln(flags.Output(), "Usage: dfx [--workspaces] [--legacy-claude] [directory]\n       dfx help [topic]\n       dfx update\n       dfx mcp <command>\n       dfx mod <command>\n\ndfx opens chats for the launch directory. --workspaces enables the multi-folder switcher.\nNew Claude chats use the native Claude Code runtime by default.\n--legacy-claude selects the legacy dfx agent loop for new Claude chats.\n--native-first explicitly selects the native runtime. Saved chats resume with their original runtime.\nType /help in a chat.")
 	}
 	version := flags.Bool("version", false, "Show version")
+	workspaces := flags.Bool("workspaces", os.Getenv("DFX_WORKSPACES") == "1", "Show the multi-folder workspace switcher")
 	nativeFirst := flags.Bool("native-first", false, "Use Claude Code's native agent loop for new Claude chats")
 	legacyClaude := flags.Bool("legacy-claude", false, "Use the legacy dfx agent loop for new Claude chats")
 	if err := flags.Parse(os.Args[1:]); err != nil {
@@ -91,25 +95,31 @@ func run() error {
 			return err
 		}
 	}
-	state, err := store.Read()
+	state, err := startupTabs(store, flags.Arg(0), *workspaces)
 	if err != nil {
 		return err
-	}
-	if flags.NArg() == 1 || len(state.Workspaces) == 0 {
-		p := flags.Arg(0)
-		if p == "" {
-			p = "."
-		}
-		state, err = store.Workspace(p, "claude")
-		if err != nil {
-			return err
-		}
 	}
 	self, err := os.Executable()
 	if err != nil {
 		return err
 	}
 	app := newApp(store, self)
+	if !*workspaces {
+		app.folderID = state.ActiveWorkspace
+	}
 	defer app.close()
-	return ui.Run(ui.New(screenState(state), app.actions()))
+	return ui.Run(ui.New(app.screenState(state), app.actions()))
+}
+
+func startupTabs(store *catalog.Store, path string, workspaces bool) (catalog.State, error) {
+	if path == "" {
+		if workspaces {
+			st, err := store.Read()
+			if err != nil || len(st.Workspaces) != 0 {
+				return st, err
+			}
+		}
+		path = "."
+	}
+	return store.Workspace(path, "claude")
 }

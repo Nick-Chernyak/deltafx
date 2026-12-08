@@ -44,6 +44,7 @@ type nativeAnswer struct {
 }
 
 type nativeRuntime struct {
+	reportedTools    []string
 	permissionChecks map[string]conversation.Call
 	fileGrants       map[string]nativeFileGrant
 	fileScopes       map[string][]conversation.ScopedRule
@@ -106,6 +107,9 @@ func (c *Client) openNative(ctx context.Context) (*nativeRuntime, error) {
 	p := &nativeRuntime{cancel: cancel, done: make(chan struct{}), in: make(chan providers.NativeInput, 32), events: make(chan nativePacket), tools: tools}
 	n := c.j.Native
 	appendPrompt := c.workerPrompt(c.personaInstructions()) + c.hookState.startContext
+	if tools.known["dfx_help"] {
+		appendPrompt += helpGuidance("mcp__dfx__dfx_help")
+	}
 	appendPrompt += "\nWhen referring to a workspace Markdown document, always include a clickable workspace-relative Markdown link in your response, e.g. [Design](docs/design.md) or [Rollout](docs/design.md#rollout). For incidental references, give only the link; do not open the document."
 	if tools.known["show_document"] {
 		appendPrompt += "\nWhen a newly created document is the primary deliverable, offer to show it or show it with mcp__dfx__show_document. When proposing a specific section, offer to show that section or pass its heading anchor with the path. Include the link even after showing a preview. Use Read to inspect the contents yourself."

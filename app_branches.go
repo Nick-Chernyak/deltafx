@@ -123,7 +123,7 @@ func (a *app) openBranchTab(w catalog.Workspace, target engine.Summary) (ui.Stat
 	if err != nil {
 		return ui.State{}, err
 	}
-	return screenState(state), nil
+	return a.screenState(state), nil
 }
 
 func (a *app) publishBranch(id, publication, status, body string) error {

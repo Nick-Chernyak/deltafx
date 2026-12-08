@@ -166,7 +166,11 @@ func (m *Model) footer(t *thread, budget int) []string {
 		divider = ""
 	}
 	if t == nil {
-		return []string{divider, low.Render("  Ctrl+O workspace · Ctrl+T chat")}
+		hint := "  Ctrl+T new chat · Ctrl+Y history"
+		if m.state.WorkspaceSwitcher {
+			hint = "  Ctrl+O workspace · Ctrl+T chat"
+		}
+		return []string{divider, low.Render(hint)}
 	}
 	if t.question != nil {
 		return append([]string{divider}, m.questionRows(t.question, budget-1)...)
@@ -316,24 +320,29 @@ func (m *Model) panel() []string {
 	case "commands", "config-choice", "cmd-output", "cmd-wait":
 		return m.commandPanel()
 	case "keys":
-		return []string{
+		rows := []string{
 			mint.Bold(true).Render(" Keyboard"),
 			"",
-			" F3               Hide or show the workspace list",
-			" Ctrl+N           Focus or leave the workspace list",
+			" F3               Hide or show the sidebar",
+			" Ctrl+N           Focus or leave the sidebar",
 			" F2 (in list)     Edit the highlighted name in place",
 			" Mouse            Click a row to select. Pause and click its name to rename.",
-			" I (in list)      Show full name, workspace path and status",
+			" I (in list)      Show full name, folder and status",
 			uiLabel(" ↑↓ / Enter       Browse the list / open a chat"),
-			uiLabel(" ← / →            Collapse or expand a workspace"),
+			uiLabel(" ← / →            Collapse or expand a tree branch"),
 			" Delete           Delete the highlighted chat",
-			" Ctrl+O           Open workspace folder",
-			uiLabel(" Ctrl+B / Alt+←→  Switch workspace"),
+		}
+		closeHint := " Ctrl+K           Close the active chat"
+		if m.state.WorkspaceSwitcher {
+			rows = append(rows, " Ctrl+O           Open workspace folder", uiLabel(" F6/Ctrl+B/Alt+←→ Switch workspace"))
+			closeHint = " Ctrl+K           Close chat or workspace tab"
+		}
+		return append(rows,
 			" Ctrl+T           New chat and provider",
 			" Ctrl+Y           Find a saved conversation",
 			" F7 / Ctrl+D      Inspect tool inputs and results",
 			" F9               Expand or collapse inline tool groups",
-			" Ctrl+K           Close chat or workspace tab",
+			closeHint,
 			" Tab / Shift+Tab  Switch chat",
 			" Ctrl+L           Sign in to a provider",
 			"",
@@ -352,7 +361,7 @@ func (m *Model) panel() []string {
 			" Esc twice        Stop the active turn",
 			" Ctrl+Q           Quit",
 			"", low.Render(" Esc back"),
-		}
+		)
 	case "provider", "login":
 		title := " New chat"
 		if d.kind == "login" {
@@ -491,9 +500,12 @@ func (m *Model) header(w *Workspace, c *Chat, t *thread, compact bool) string {
 		titleStyle = iris.Bold(false)
 	}
 	space := max(1, m.width-ansi.StringWidth(lead+right)-1)
-	title := "Workspace"
-	if w != nil {
-		title = w.displayName()
+	title := "Chats"
+	if m.state.WorkspaceSwitcher {
+		title = "Workspace"
+		if w != nil {
+			title = w.displayName()
+		}
 	}
 	if c != nil {
 		chat := navChatTitle(*c)
@@ -504,7 +516,7 @@ func (m *Model) header(w *Workspace, c *Chat, t *thread, compact bool) string {
 			}
 			return padBetween(lead+titleStyle.Render(crop(path, space)), right, m.width)
 		}
-		if space >= 11 {
+		if m.state.WorkspaceSwitcher && space >= 11 {
 			title = crop(title, min(max(4, space/2), max(4, space-3-ansi.StringWidth(chat))))
 			title = low.Render(title+" / ") + titleStyle.Render(crop(chat, space-ansi.StringWidth(title)-3))
 		} else {

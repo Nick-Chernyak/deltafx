@@ -15,7 +15,7 @@ func (a *app) rename(workspace, id, title string) (ui.State, error) {
 	}
 	if id == "" {
 		st, err := a.store.RenameWorkspace(workspace, title)
-		return screenState(st), err
+		return a.screenState(st), err
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -40,7 +40,11 @@ func (a *app) rename(workspace, id, title string) (ui.State, error) {
 		err = engine.RenameSaved(c.Session, w.Path, c.Provider, title)
 	default:
 		var client *engine.Client
-		active := st.ActiveWorkspace == w.ID && w.ActiveChat == id
+		activeWorkspace := st.ActiveWorkspace
+		if a.folderID != "" {
+			activeWorkspace = a.folderID
+		}
+		active := activeWorkspace == w.ID && w.ActiveChat == id
 		if active {
 			client, err = a.open(w, &c)
 		} else {
@@ -62,7 +66,7 @@ func (a *app) rename(workspace, id, title string) (ui.State, error) {
 		return ui.State{}, err
 	}
 	st, err = a.store.Read()
-	return screenState(st), err
+	return a.screenState(st), err
 }
 
 // The UI confirms the selected tab. The controller resolves its immutable ID
@@ -107,5 +111,5 @@ func (a *app) deleteChat(id string) (ui.State, error) {
 		}
 	}
 	st, err := a.store.Close(w.ID, id)
-	return screenState(st), err
+	return a.screenState(st), err
 }

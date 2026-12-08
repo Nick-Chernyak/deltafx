@@ -324,7 +324,7 @@ func (m *Model) selectorMouse(v tea.MouseMsg) tea.Cmd {
 			return m.pickWithMouse(v, len(m.historyView.matches(q)), 2, max(1, m.height-9), m.historyKey)
 		}
 	case "commands":
-		return m.pickWithMouse(v, len(filterCommands(q, true)), 2, max(1, m.height-9), m.commandDialog)
+		return m.pickWithMouse(v, len(m.filterCommands(q, true)), 2, max(1, m.height-9), m.commandDialog)
 	}
 	return nil
 }

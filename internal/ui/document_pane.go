@@ -15,6 +15,7 @@ type documentPane struct {
 	width                     int // preferred width before terminal-size constraints
 	expanded, pinned, reading bool
 	focused                   bool // Navigation keys go to the preview after a click in it.
+	userSelected              bool // A click or /links can open a document in another directory.
 	revision                  uint64
 	scrollDragOffset          int // One-based row within the grabbed thumb, zero when released.
 	scrollDragY               int // Last pointer row, so a plain click preserves the exact line.
@@ -79,6 +80,7 @@ func (m *Model) prepareDocument(path, anchor string, automatic bool) *documentPa
 		t.document = d
 	}
 	d.anchor = anchor
+	d.userSelected = !automatic
 	return d
 }
 
@@ -86,9 +88,9 @@ func (d *documentPane) read(w *Workspace, chat string) tea.Cmd {
 	d.reading = true
 	d.revision++
 	result := documentRead{workspace: w.Path, chat: chat, pane: d, revision: d.revision}
-	path := d.path
+	path, selected := d.path, d.userSelected
 	return func() tea.Msg {
-		result.canonical, result.text, result.err = readPreviewDocument(result.workspace, path)
+		result.canonical, result.text, result.err = readPreviewDocument(result.workspace, path, selected)
 		return result
 	}
 }

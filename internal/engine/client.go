@@ -693,7 +693,11 @@ func (c *Client) RunInput(parent context.Context, input Followup, queue *Steerin
 		if known["show_document"] {
 			basePrompt += "\n" + documentPreviewGuidance + "\n"
 		}
-		system := c.workerPrompt(basePrompt) + runtimeContext(c.j.Workspace, c.j.Mode) + delegation + scopedGuidance + instructions + "\n" + messageInstructions
+		system := c.workerPrompt(basePrompt)
+		if known["dfx_help"] {
+			system += helpGuidance("dfx_help")
+		}
+		system += runtimeContext(c.j.Workspace, c.j.Mode) + delegation + scopedGuidance + instructions + "\n" + messageInstructions
 		system = joinHookNotes(system, c.hookState.startContext)
 		requestCtx, endRequest := queue.interruptible(ctx)
 		if requestCtx.Err() != nil {

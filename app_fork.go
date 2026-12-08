@@ -42,5 +42,5 @@ func (a *app) forkBefore(id string, index int, include *bool) (ui.State, bool, e
 	if err != nil {
 		return ui.State{}, false, errors.Join(err, engine.DeleteSession(f.ID, w.Path))
 	}
-	return screenState(state), false, nil
+	return a.screenState(state), false, nil
 }

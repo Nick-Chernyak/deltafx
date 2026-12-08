@@ -40,6 +40,9 @@ func TestNativeFileToolsFollowChatPermissions(t *testing.T) {
 			t.Fatal(err)
 		}
 		o := <-started
+		if !p.tools.known["dfx_help"] || !strings.Contains(o.Append, "mcp__dfx__dfx_help") {
+			t.Fatalf("local manual unavailable in native %s", mode)
+		}
 		if o.AcceptEdits != (mode == "auto") {
 			t.Fatalf("Claude edit permission mode disagrees with dfx mode %s", mode)
 		}

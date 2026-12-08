@@ -31,7 +31,7 @@ type skillResult struct {
 func (m *Model) skillsCommand(rest string) tea.Cmd {
 	w := m.workspace()
 	if w == nil {
-		m.status = "Open a workspace first."
+		m.status = "No active folder."
 		return nil
 	}
 	catalog, err := skills.ForWorkspace(w.Path)

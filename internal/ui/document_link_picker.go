@@ -9,7 +9,7 @@ import (
 // Use the same targets as the mouse hit map. A wrapped or repeated link
 // appears once; separate headings in the same file remain separate choices.
 func (m *Model) documentLinkPicker(id string, t *thread, query string) tea.Cmd {
-	o := ConfigOption{ID: "document-link", Name: "Open a workspace document"}
+	o := ConfigOption{ID: "document-link", Name: "Open a Markdown document"}
 	seen := make(map[documentTarget]bool)
 	width := m.chatWidth()
 	for i := len(t.entries) - 1; i >= 0; i-- {
@@ -33,7 +33,7 @@ func (m *Model) documentLinkPicker(id string, t *thread, query string) tea.Cmd {
 		}
 	}
 	if len(o.Options) == 0 {
-		t.status = "No workspace Markdown links in this chat."
+		t.status = "No local Markdown links in this chat."
 		return nil
 	}
 	m.chooseSetting(id, o)

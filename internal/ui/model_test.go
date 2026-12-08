@@ -13,7 +13,7 @@ import (
 )
 
 func testUI(a Actions) *Model {
-	return New(State{ActiveWorkspace: "A", Workspaces: []Workspace{
+	return New(State{WorkspaceSwitcher: true, ActiveWorkspace: "A", Workspaces: []Workspace{
 		{ID: "A", Path: "alpha", ActiveChat: "one", Chats: []Chat{{ID: "one", Title: "One", Provider: "claude"}, {ID: "two", Title: "Two", Provider: "codex"}}},
 		{ID: "B", Path: "beta", ActiveChat: "three", Chats: []Chat{{ID: "three", Title: "Three", Provider: "codex"}}},
 	}}, a)

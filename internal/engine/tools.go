@@ -34,6 +34,7 @@ func tool(name, desc string, props map[string]string, required ...string) conver
 func builtins() []conversation.Tool {
 	return []conversation.Tool{
 		questionTool(),
+		tool("dfx_help", "Show this chat's capabilities or read an offline dfx help topic. Pass topics for the index.", map[string]string{"topic": "string"}),
 		tool("show_document", "Request a user-visible preview of a workspace Markdown (.md) file. Optionally pass a heading anchor. Use read_file to read content into the conversation instead.", map[string]string{"path": "string", "anchor": "string"}, "path"),
 		tool("read_file", "Read a text file as numbered lines, or view an image file (PNG, JPEG, GIF, WebP). For part of a large file, pass start_line and line_count.", map[string]string{"path": "string", "start_line": "integer", "line_count": "integer", "offset": "integer"}, "path"),
 		tool("glob_files", "Find files whose paths match a glob pattern. mode=count returns only the number of matches.", map[string]string{"pattern": "string", "path": "string", "mode": "string"}, "pattern"),
@@ -70,7 +71,7 @@ func offsetValue(v *int) int {
 
 func needsReview(name string) bool {
 	switch name {
-	case "read_tool_result", "toolbox", "ask_user_question", "show_document", "read_file", "glob_files", "list_files", "grep_files", "skill", "skill_search", "subagent":
+	case "dfx_help", "read_tool_result", "toolbox", "ask_user_question", "show_document", "read_file", "glob_files", "list_files", "grep_files", "skill", "skill_search", "subagent":
 		return false
 	}
 	return true

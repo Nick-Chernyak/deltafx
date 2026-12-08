@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"deltafx/internal/engine"
+	"deltafx/internal/help"
 )
 
 type ConfigOption = engine.ConfigOption
@@ -17,7 +18,7 @@ type ConfigOption = engine.ConfigOption
 type commandSpec struct{ name, summary string }
 
 var commands = []commandSpec{
-	{"help", "Search commands"},
+	{"help", "Search commands or read /help topics"},
 	{"shell", "Run PowerShell or manage a live terminal"},
 	{"skills", "Browse, use or manage skills"},
 	{"mcp", "Manage MCP servers and permissions"},
@@ -38,7 +39,7 @@ var commands = []commandSpec{
 	{"quit", "Exit the terminal"},
 	{"stop", "Cancel the active turn"},
 	{"keys", "Show keyboard shortcuts"},
-	{"doctor", "Check this workspace and installed providers"},
+	{"doctor", "Check the current folder and installed providers"},
 	{"session", "Inspect this session"},
 	{"agents", "Inspect or stop this chat's workers"},
 	{"mods", "Manage FX mod bundles"},
@@ -49,7 +50,7 @@ var commands = []commandSpec{
 	{"compact", "Summarize older turns, optionally with a focus"},
 	{"undo", "Review and undo this chat's latest file change"},
 	{"copy", "Copy a message or the whole conversation"},
-	{"links", "Open a workspace Markdown link from an assistant response"},
+	{"links", "Open a Markdown link from an assistant response"},
 	{"delete", "Delete this chat"},
 	{"fork", "Fork the current saved conversation"},
 	{"dx", "Create and open a child chat"},
@@ -66,7 +67,7 @@ var commands = []commandSpec{
 var unavailableCommands = map[string]string{
 	"credits":    "This build has no gateway credit-balance integration.",
 	"feedback":   "There is no feedback form in this build.",
-	"launch":     "This build uses workspace and chat tabs. Use /workspace or /new.",
+	"launch":     "Use /new to open a chat.",
 	"logout":     "Sign-out is handled by the provider CLI.",
 	"sound":      "Notification sounds are not available in this build.",
 	"statusline": "The terminal status line has no configurable segments yet.",
@@ -79,25 +80,28 @@ var aliases = map[string]string{
 	"hook": "hooks", "img": "image", "balance": "credits", "setup": "provider", "exit": "quit", "sessions": "history", "mode": "permissions", "project": "workspace",
 }
 
-func lookupCommand(name string) (commandSpec, bool) {
+func (m *Model) lookupCommand(name string) (commandSpec, bool) {
 	if key, ok := aliases[name]; ok {
 		name = key
 	}
 	for _, s := range commands {
-		if s.name == name {
+		if s.name == name && (s.name != "workspace" || m.state.WorkspaceSwitcher) {
 			return s, true
 		}
 	}
 	return commandSpec{}, false
 }
 
-func filterCommands(query string, descriptions bool) []commandSpec {
+func (m *Model) filterCommands(query string, descriptions bool) []commandSpec {
 	query = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(query, "/")))
 	if q, ok := aliases[query]; ok {
 		query = q
 	}
 	var result []commandSpec
 	for _, s := range commands {
+		if s.name == "workspace" && !m.state.WorkspaceSwitcher {
+			continue
+		}
 		if strings.HasPrefix(s.name, query) || (descriptions && strings.Contains(strings.ToLower(s.summary), query)) {
 			result = append(result, s)
 		}
@@ -142,7 +146,7 @@ func (m *Model) commandKey(k tea.KeyMsg, t *thread, c *Chat) (bool, tea.Cmd) {
 	completing := !strings.ContainsFunc(text, unicode.IsSpace)
 	key := k.String()
 	if completing {
-		found := filterCommands(head, false)
+		found := m.filterCommands(head, false)
 		switch key {
 		case "esc":
 			if len(found) == 0 {
@@ -167,7 +171,7 @@ func (m *Model) commandKey(k tea.KeyMsg, t *thread, c *Chat) (bool, tea.Cmd) {
 			return true, nil
 		case "enter":
 			// A partial search selects a spelling first; a second Enter runs it.
-			if _, ok := lookupCommand(head); (!ok || t.commandIndex != 0) && len(found) > 0 {
+			if _, ok := m.lookupCommand(head); (!ok || t.commandIndex != 0) && len(found) > 0 {
 				match := found[min(t.commandIndex, len(found)-1)].name
 				if opensPicker(match) {
 					head = match
@@ -183,7 +187,7 @@ func (m *Model) commandKey(k tea.KeyMsg, t *thread, c *Chat) (bool, tea.Cmd) {
 	if key != "enter" {
 		return false, nil
 	}
-	spec, ok := lookupCommand(head)
+	spec, ok := m.lookupCommand(head)
 	if !ok {
 		if alias, exists := aliases[head]; exists {
 			head = alias
@@ -224,6 +228,13 @@ func (m *Model) runCommand(c *Chat, t *thread, s commandSpec, args string) tea.C
 	case "dx":
 		return m.branchCommand(c.ID, args)
 	case "help":
+		if args != "" {
+			if page, err := help.Read(args); err == nil {
+				title, body, _ := strings.Cut(page, "\n")
+				m.showOutput(strings.TrimPrefix(title, "# "), strings.TrimSpace(body))
+				break
+			}
+		}
 		m.begin("commands")
 		m.dialog.input.insert(args)
 	case "keys":
@@ -357,7 +368,7 @@ func (m *Model) commandHints(t *thread, maxRows int) []string {
 	if !strings.HasPrefix(raw, "/") || strings.ContainsFunc(raw, unicode.IsSpace) {
 		return nil
 	}
-	return commandRows(filterCommands(raw, false), t.commandIndex, maxRows, m.width)
+	return commandRows(m.filterCommands(raw, false), t.commandIndex, maxRows, m.width)
 }
 
 func (m *Model) commandDialog(k tea.KeyMsg) tea.Cmd {
@@ -380,7 +391,7 @@ func (m *Model) commandDialog(k tea.KeyMsg) tea.Cmd {
 		return m.outputKey(k)
 	}
 	d := &m.dialog
-	items := filterCommands(string(d.input.text), true)
+	items := m.filterCommands(string(d.input.text), true)
 	switch k.String() {
 	case "up", "shift+tab":
 		if len(items) > 0 {
@@ -442,6 +453,6 @@ func (m *Model) commandPanel() []string {
 	}
 	d := &m.dialog
 	result := []string{bold.Render(" Commands"), pickerFilter(d.input, m.width)}
-	result = append(result, commandRows(filterCommands(string(d.input.text), true), d.pick, max(1, m.height-9), m.width)...)
+	result = append(result, commandRows(m.filterCommands(string(d.input.text), true), d.pick, max(1, m.height-9), m.width)...)
 	return append(result, low.Render(uiLabel(" ↑↓ navigate · Enter select · Esc back")))
 }

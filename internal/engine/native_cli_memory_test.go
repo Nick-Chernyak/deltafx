@@ -57,6 +57,7 @@ func TestNativeClaudeOfflineAutoMemory(t *testing.T) {
 	const draft, revision = "Fixture memory draft.", "Fixture memory revision."
 	const localName, localBody = "workspace-fixture.txt", "Workspace change from native Claude."
 	localFile := filepath.Join(work, localName)
+	siblingFile := filepath.Join(t.TempDir(), "neighbor.txt")
 	memoryDir := filepath.Join(cfg, "projects", "dfx-memory-fixture", "memory")
 	if err := os.MkdirAll(memoryDir, 0700); err != nil {
 		t.Fatal(err)
@@ -77,6 +78,7 @@ func TestNativeClaudeOfflineAutoMemory(t *testing.T) {
 		{"Edit", "toolu_mem_edit_note", map[string]string{"file_path": note, "old_string": draft, "new_string": revision}, ""},
 		{"Read", "toolu_mem_read_index", map[string]string{"file_path": index}, seed},
 		{"Edit", "toolu_mem_edit_index", map[string]string{"file_path": index, "old_string": seed, "new_string": fresh}, ""},
+		{"Write", "toolu_mem_write_neighbor", map[string]string{"file_path": siblingFile, "content": "External native write."}, ""},
 		{"Write", "toolu_mem_write_workspace", map[string]string{"file_path": localFile, "content": localBody}, ""},
 	}
 	reopen := step{"Read", "toolu_mem_read_reopened", map[string]string{"file_path": note}, revision}
@@ -349,6 +351,19 @@ func TestNativeClaudeOfflineAutoMemory(t *testing.T) {
 			}
 			if _, err := os.Stat(localFile); !os.IsNotExist(err) {
 				t.Fatalf("workspace file after undo: %v", err)
+			}
+			if b, err := os.ReadFile(siblingFile); err != nil || string(b) != "External native write." {
+				t.Fatal(string(b), err)
+			}
+			sibling, err := c.PreviewUndo(ctx)
+			if err != nil || sibling.Path != siblingFile || !sibling.Created {
+				t.Fatal(sibling, err)
+			}
+			if _, err := c.Undo(ctx, sibling.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(siblingFile); !os.IsNotExist(err) {
+				t.Fatal("neighbor still exists after undo", err)
 			}
 		}
 	}
