@@ -87,9 +87,12 @@ func markdownRows(text string, width int) []string {
 		}
 		styled := renderInline(text)
 		if heading {
-			styled = iris.Bold(true).Render(styled)
+			styled = iris.Bold(!editorial).Render(styled)
 		}
 		proseWidth := min(width, 92)
+		if editorial {
+			proseWidth = min(width, 88)
+		}
 		if ansi.StringWidth(prefix) >= proseWidth {
 			prefix = ""
 		}

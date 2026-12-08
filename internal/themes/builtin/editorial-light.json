@@ -1,0 +1,13 @@
+{
+  "colors": {
+    "accent": "#386858",
+    "heading": "#171717",
+    "inline_code": "#405F73",
+    "dim": "#626262",
+    "user.foreground": "#365F7E",
+    "editor.background": "#EDF1EE",
+    "list.activeSelectionBackground": "#E3EAE5",
+    "warning": "#795315",
+    "success": "#386849"
+  }
+}

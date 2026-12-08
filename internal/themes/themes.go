@@ -33,7 +33,7 @@ var validName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 func catalog(user string, bundles []mods.Bundle) ([]Choice, error) {
 	base := []Choice{{Name: "off", Source: "Terminal colors"}, {Name: "fx", Source: "Δf adaptive colors"}}
 	byName := make(map[string]Choice)
-	for _, n := range []string{"geist", "breadbin", "dotmatrix", "beige"} {
+	for _, n := range []string{"geist", "breadbin", "dotmatrix", "beige", "editorial"} {
 		byName[n] = Choice{Name: n, Source: "Built into FX", builtin: true}
 	}
 	byMod := make(map[string][]Choice)

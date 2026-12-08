@@ -20,6 +20,8 @@ type themeStyles struct {
 
 var inlineCode = lipgloss.NewStyle().Underline(true)
 var originalColors = themeStyles{mint, iris, inlineCode, low, rule, chatOn, bold}
+var editorial bool
+var composerSurface, activeSurface lipgloss.Style
 var userForeground lipgloss.TerminalColor
 
 func userStyle(base lipgloss.Style) lipgloss.Style {
@@ -63,6 +65,23 @@ func (m *Model) setTheme(n string, p themes.Palette) {
 	mint, iris, inlineCode, low, rule, chatOn, bold = s.accent, s.heading, s.inline, s.dim, s.divider, s.selected, s.strong
 	m.themeName = n
 	m.applySignature(p)
+	editorial = n == "editorial"
+	composerSurface, activeSurface = lipgloss.NewStyle(), lipgloss.NewStyle()
+	if editorial {
+		inlineCode = inlineCode.Underline(false)
+		navGroup = navGroup.Bold(false)
+		if m.motionColors() {
+			composerSurface = bg(composerSurface, p.Panel)
+			activeSurface = bg(activeSurface, p.Selection)
+			if navFocusTint != nil {
+				tint := "#303932"
+				if !darkCanvas() {
+					tint = "#D2DED5"
+				}
+				navFocusTint = lipgloss.Color(tint)
+			}
+		}
+	}
 	userForeground = nil
 	if p.UserForeground != "" && m.motionColors() {
 		userForeground = lipgloss.Color(p.UserForeground)

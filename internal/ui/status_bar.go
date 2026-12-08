@@ -105,10 +105,8 @@ func (m *Model) composerClick(v tea.MouseMsg) (bool, tea.Cmd) {
 		return false, nil
 	}
 	x := v.X
-	if rail := m.railWidth(); rail > 0 {
-		x -= rail + 1
-	}
-	width := m.chatWidth()
+	left, width := m.paneGeometry()
+	x -= left
 	if x < 0 || x >= width {
 		return false, nil
 	}

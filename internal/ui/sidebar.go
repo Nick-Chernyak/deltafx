@@ -95,12 +95,28 @@ func (m *Model) railWidth() int {
 	return min(26, max(18, m.width/4))
 }
 
-func (m *Model) chatWidth() int {
+func (m *Model) paneGeometry() (left, width int) {
 	rail := m.railWidth()
-	if rail == 0 || rail == m.width {
-		return m.width
+	if rail == m.width {
+		return 0, m.width
 	}
-	return m.width - rail - 1
+	left = rail
+	if rail > 0 {
+		left++
+	}
+	if m.themeName == "editorial" {
+		if rail > 0 {
+			left += min(2, max(0, m.width-left-23))
+		}
+		available := max(1, m.width-left-1)
+		width = min(100, available)
+		return left + (available-width)/2, width
+	}
+	return left, m.width - left
+}
+func (m *Model) chatWidth() int {
+	_, w := m.paneGeometry()
+	return w
 }
 
 func (m *Model) navItems() []navItem {
@@ -585,7 +601,11 @@ func (m *Model) sidebarItem(item navItem, width int, focused bool) string {
 	state := sidebarIdle
 	plainTerminal := lipgloss.ColorProfile() == termenv.Ascii
 	activeMark := oneCellGlyph("▎", oneCellGlyph("│", "|"))
+	activeTint := false
 	if item.ci < 0 {
+		if editorial && !focused {
+			mark = " "
+		}
 		if m.nav.folded[w.ID] {
 			mark = oneCellGlyph("▸", "+")
 			state, _ = m.foldedState(w)
@@ -616,7 +636,10 @@ func (m *Model) sidebarItem(item navItem, width int, focused bool) string {
 		}
 		if (w.ID == m.state.ActiveWorkspace && c.ID != "" && c.ID == w.ActiveChat) || item.hiddenActive {
 			markStyle, nameStyle = accent, navActive
-			if item.hasChildren {
+			if editorial && activeSurface.GetBackground() != (lipgloss.NoColor{}) {
+				activeTint = true
+				nameStyle = navActive.Bold(false)
+			} else if item.hasChildren {
 				indent = activeMark + indent[1:]
 			} else {
 				mark = activeMark
@@ -634,6 +657,9 @@ func (m *Model) sidebarItem(item navItem, width int, focused bool) string {
 	}
 	tag, _, tagStyle := state.badge()
 	span := func(style lipgloss.Style, text string) string {
+		if activeTint && !focused {
+			style = style.Background(activeSurface.GetBackground())
+		}
 		return navRowStyle(style, focused).Render(text)
 	}
 	nameField := span(nameStyle, open+fill(name, nameWidth)+close)

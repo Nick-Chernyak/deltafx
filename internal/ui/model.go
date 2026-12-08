@@ -1389,14 +1389,13 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 			return nil
 		}
 		if m.dialog.kind == "config-choice" || m.dialog.kind == "history" || m.dialog.kind == "commands" || m.dialog.kind == "dx" {
-			if width := m.railWidth(); width > 0 {
-				v.X -= width + 1
-			}
+			left, width := m.paneGeometry()
+			v.X -= left
 			pane := *m
-			pane.width = m.chatWidth()
+			pane.width = width
 			start, _ := pane.visiblePanel()
 			v.Y -= start
-			if v.X >= 0 && v.Y >= 0 {
+			if v.X >= 0 && v.X < width && v.Y >= 0 {
 				if m.dialog.kind == "dx" {
 					return m.branchMouse(v)
 				}
@@ -1429,10 +1428,8 @@ func (m *Model) mouse(v tea.MouseMsg) tea.Cmd {
 		return nil
 	}
 	m.nav.focus = false
-	x := v.X
-	if m.railWidth() > 0 {
-		x -= m.railWidth() + 1
-	}
+	left, _ := m.paneGeometry()
+	x := v.X - left
 	if v.Y == 0 && m.railWidth() == 0 && x >= 0 && x < 4 {
 		m.nav.focus = true
 		m.syncNavigator()

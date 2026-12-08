@@ -117,22 +117,19 @@ func (m *Model) selectMouse(v tea.MouseMsg) (bool, tea.Cmd) {
 		return false, nil
 	}
 	t := m.threads[c.ID]
-	width := m.chatWidth()
+	left, width := m.paneGeometry()
 	s := m.selection
 	if s != nil && (s.id != c.ID || s.width != width) {
 		m.selection = nil
 		s = nil
 	}
-	x := v.X
-	if rw := m.railWidth(); rw > 0 {
-		x -= rw + 1
-	}
+	x := v.X - left
 	if tea.MouseEvent(v).IsWheel() {
 		if s == nil || x < 0 {
 			return false, nil
 		}
 	} else if s == nil {
-		if x < 0 || v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress || v.Y < transcriptTop {
+		if x < 0 || x >= width || v.Button != tea.MouseButtonLeft || v.Action != tea.MouseActionPress || v.Y < transcriptTop {
 			return false, nil
 		}
 	} else if v.Button != tea.MouseButtonLeft && v.Button != tea.MouseButtonNone {

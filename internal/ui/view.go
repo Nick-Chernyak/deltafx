@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -59,6 +60,22 @@ func (e *entry) rows(width int) []string {
 		if e.Role == "thought" {
 			title = "Thinking"
 		}
+		if editorial && e.groupable() {
+			var args struct{ Path, Command string }
+			if json.Unmarshal([]byte(e.input), &args) == nil {
+				switch e.toolName {
+				case "read_file":
+					if args.Path != "" {
+						title = "read " + args.Path
+					}
+				case "shell", "run_command":
+					if args.Command != "" {
+						title = args.Command
+					}
+				}
+			}
+			title += toolDuration([]entry{*e})
+		}
 		title = line(title)
 		if title == "" {
 			title = "Tool"
@@ -94,6 +111,9 @@ func (e *entry) rows(width int) []string {
 		case "user":
 			prefix = "  " + userStyle(accent).Render(uiLabel("›")) + " "
 			style = userStyle(bold)
+			if editorial {
+				style = userStyle(lipgloss.NewStyle())
+			}
 		case "error":
 			prefix = "  " + failure.Render(uiLabel("×")) + " "
 			style = failure
@@ -132,6 +152,9 @@ func wrapEditor(e editor, width, maxLines int, caret string) ([]string, int, int
 
 func (m *Model) footer(t *thread, budget int) []string {
 	divider := "  " + rule.Render(strings.Repeat(uiLabel("─"), max(1, m.width-4)))
+	if editorial {
+		divider = ""
+	}
 	if t == nil {
 		return []string{divider, low.Render("  Ctrl+O workspace · Ctrl+T chat")}
 	}
@@ -206,7 +229,11 @@ func (m *Model) footer(t *thread, budget int) []string {
 	}
 	input := userStyle(lipgloss.NewStyle())
 	prompt := userStyle(accent).Bold(true)
-	caret := " "
+	if editorial && composerSurface.GetBackground() != (lipgloss.NoColor{}) {
+		input = input.Background(composerSurface.GetBackground())
+		prompt = prompt.Background(composerSurface.GetBackground())
+	}
+	caret := input.Render(" ")
 	if !m.nav.focus && !m.blurred && m.selection == nil {
 		caret = prompt.Render(oneCellGlyph("▎", "|"))
 	}
@@ -219,10 +246,20 @@ func (m *Model) footer(t *thread, budget int) []string {
 		if i == 0 {
 			prefix = "  " + prompt.Render(uiLabel("›")) + " "
 		}
+		if editorial {
+			prefix = "  " + accent.Render(oneCellGlyph("▎", "|")) + composerSurface.Render(" ")
+
+		}
 		if i == cursorRow {
 			s = input.Render(s[:cursorByte]) + caret + input.Render(s[cursorByte+1:])
 		} else {
 			s = input.Render(s)
+		}
+		if editorial {
+			if len(t.draft.text) == 0 && i == 0 {
+				s += composerSurface.Inherit(low).Render("Message Δf…")
+			}
+			s += composerSurface.Render(strings.Repeat(" ", max(0, m.width-5-ansi.StringWidth(s))))
 		}
 		rows = append(rows, prefix+s)
 	}
@@ -436,6 +473,10 @@ func (m *Model) header(w *Workspace, c *Chat, t *thread, compact bool) string {
 	if review != "" {
 		right = low.Render(review) + "  "
 	}
+	titleStyle := bold
+	if editorial {
+		titleStyle = iris.Bold(false)
+	}
 	space := max(1, m.width-ansi.StringWidth(lead+right)-1)
 	title := "Workspace"
 	if w != nil {
@@ -448,13 +489,13 @@ func (m *Model) header(w *Workspace, c *Chat, t *thread, compact bool) string {
 			if ansi.StringWidth(path) > space {
 				path = uiLabel("… › ") + chat
 			}
-			return padBetween(lead+bold.Render(crop(path, space)), right, m.width)
+			return padBetween(lead+titleStyle.Render(crop(path, space)), right, m.width)
 		}
 		if space >= 11 {
 			title = crop(title, min(max(4, space/2), max(4, space-3-ansi.StringWidth(chat))))
-			title = low.Render(title+" / ") + bold.Render(crop(chat, space-ansi.StringWidth(title)-3))
+			title = low.Render(title+" / ") + titleStyle.Render(crop(chat, space-ansi.StringWidth(title)-3))
 		} else {
-			title = bold.Render(crop(chat, space))
+			title = titleStyle.Render(crop(chat, space))
 		}
 	}
 	return padBetween(lead+crop(title, space), right, m.width)
@@ -564,7 +605,8 @@ func (m *Model) View() string {
 		return strings.Join(m.sidebarRows(railWidth), "\n")
 	}
 	pane := *m
-	pane.width = m.chatWidth()
+	left, width := m.paneGeometry()
+	pane.width = width
 	rows := pane.paneRows(railWidth == 0)
 	m.transcriptCache = pane.transcriptCache
 	m.dialog.scroll = pane.dialog.scroll
@@ -574,7 +616,12 @@ func (m *Model) View() string {
 	}
 	for i, row := range rows {
 		rows[i] = crop(row, pane.width)
-		if railWidth > 0 {
+		if m.themeName == "editorial" {
+			rows[i] = strings.Repeat(" ", left-railWidth) + rows[i]
+			if railWidth > 0 {
+				rows[i] = rail[i] + rows[i]
+			}
+		} else if railWidth > 0 {
 			rows[i] = rail[i] + navDivider.Render(uiLabel("│")) + rows[i]
 		}
 	}
