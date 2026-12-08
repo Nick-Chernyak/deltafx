@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"deltafx/internal/conversation"
+	"deltafx/internal/providers"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -34,12 +35,12 @@ func TestNativeMCPAdmissionAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.close()
-	for _, name := range []string{"toolbox", "read_file", "glob_files", "grep_files", "run_command", "skill_search", "web_search"} {
+	for _, name := range []string{"toolbox", "read_file", "edit_file", "write_file", "glob_files", "grep_files", "run_command", "skill_search", "web_search"} {
 		if slices.Contains(s.names, name) {
 			t.Errorf("unexpected alias %s exposed to Claude", name)
 		}
 	}
-	const args = `{"path":"file.txt","content":"first"}`
+	const args = `{"action":"run","command":"Add-Content -LiteralPath file.txt -Value first"}`
 	post := func(body, token string) (int, string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -83,7 +84,7 @@ func TestNativeMCPAdmissionAndRecovery(t *testing.T) {
 		}
 	}
 	request := func(id, args string) string {
-		return `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"write_file","_meta":{"claudecode/toolUseId":"` + id + `"},"arguments":` + args + `}}`
+		return `{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"shell","_meta":{"claudecode/toolUseId":"` + id + `"},"arguments":` + args + `}}`
 	}
 	if code, _ := post(request("one", args), "wrong"); code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated call: %d", code)
@@ -92,7 +93,9 @@ func TestNativeMCPAdmissionAndRecovery(t *testing.T) {
 		t.Fatalf("call missing correlation: %d %s", code, data)
 	}
 	for _, invalid := range []string{
-		strings.Replace(request("unknown", args), `"name":"write_file"`, `"name":"toolbox"`, 1),
+		strings.Replace(request("unknown", args), `"name":"shell"`, `"name":"toolbox"`, 1),
+		strings.Replace(request("unknown", args), `"name":"shell"`, `"name":"write_file"`, 1),
+		strings.Replace(request("unknown", args), `"name":"shell"`, `"name":"edit_file"`, 1),
 		`{"jsonrpc":"2.0","id":9,"method":"resources/read","params":{"uri":"file:///workspace"}}`,
 	} {
 		if _, data := post(invalid, s.token); !strings.Contains(data, `"error"`) && !strings.Contains(data, `"isError":true`) {
@@ -110,8 +113,8 @@ func TestNativeMCPAdmissionAndRecovery(t *testing.T) {
 	if _, data := post(request("one", args), s.token); strings.Contains(data, `"isError":true`) || !strings.Contains(data, `"result"`) {
 		t.Fatal(data)
 	}
-	if got, err := os.ReadFile(filepath.Join(dir, "file.txt")); err != nil || string(got) != "first" || approvals != 1 || len(c.j.Changes) != 1 {
-		t.Fatalf("write or undo record: %q, approvals %d, undo %d: %v", got, approvals, len(c.j.Changes), err)
+	if got, err := os.ReadFile(filepath.Join(dir, "file.txt")); err != nil || strings.TrimSpace(string(got)) != "first" || approvals != 1 {
+		t.Fatalf("shell result: %q, approvals %d: %v", got, approvals, err)
 	}
 	s.close()
 	c.Close()
@@ -121,21 +124,21 @@ func TestNativeMCPAdmissionAndRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.close()
-	const reordered = `{ "content": "first", "path": "file.txt" }`
+	const reordered = `{ "command": "Add-Content -LiteralPath file.txt -Value first", "action": "run" }`
 	if _, data := post(request("one", reordered), s.token); strings.Contains(data, `"isError":true`) || !strings.Contains(data, `"result"`) {
 		t.Fatalf("duplicate call failed: %s", data)
 	}
-	if _, data := post(request("one", `{"content":"second","path":"file.txt"}`), s.token); !strings.Contains(data, "different operation") {
+	if _, data := post(request("one", `{"action":"run","command":"Get-Date"}`), s.token); !strings.Contains(data, "different operation") {
 		t.Fatalf("mismatched duplicate: %s", data)
 	}
-	if err := c.add(conversation.Message{Role: "assistant", Calls: []conversation.Call{{ID: "uncertain", Name: "write_file", Arguments: json.RawMessage(args)}}}); err != nil {
+	if err := c.add(conversation.Message{Role: "assistant", Calls: []conversation.Call{{ID: "uncertain", Name: "shell", Arguments: json.RawMessage(args)}}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, data := post(request("uncertain", args), s.token); !strings.Contains(data, "unknown outcome") {
 		t.Fatalf("pending write replay: %s", data)
 	}
-	if len(c.j.Messages) != 5 || len(c.j.Changes) != 1 {
-		t.Fatalf("retried tool or duplicated journal records: %d messages, %d writes", len(c.j.Messages), len(c.j.Changes))
+	if got, err := os.ReadFile(filepath.Join(dir, "file.txt")); err != nil || strings.TrimSpace(string(got)) != "first" || len(c.j.Messages) != 5 {
+		t.Fatalf("retried shell or duplicated journal records: %q, %d messages, %v", got, len(c.j.Messages), err)
 	}
 }
 
@@ -153,7 +156,7 @@ func TestNativeToolCallScopedRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.close()
-	call := conversation.Call{ID: "nested", Name: "write_file", Arguments: json.RawMessage(`{"path":"nested/file","content":"x"}`)}
+	call := conversation.Call{ID: "nested", Name: "shell", Arguments: json.RawMessage(`{"action":"run","cwd":"nested","command":"Set-Content file x"}`)}
 	req := nativeToolRequest{call: call, ctx: t.Context(), result: make(chan *sdk.CallToolResult, 1)}
 	if err := s.execute(t.Context(), req, nil); err != nil {
 		t.Fatal(err)
@@ -164,5 +167,42 @@ func TestNativeToolCallScopedRules(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "nested", "file")); !os.IsNotExist(err) {
 		t.Fatal("effect applied before Claude received scoped rules")
+	}
+}
+
+func TestNativeWriteReadsScopedInstructionsBeforeChangingAFile(t *testing.T) {
+	dir := testWorkspace(t)
+	t.Setenv("DFX_CLAUDE_NATIVE", "1")
+	nested := filepath.Join(dir, "nested")
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "AGENTS.md"), []byte("Use the nested project convention."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Open(t.Context(), "claude", dir, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	p := &nativeRuntime{tools: &nativeTools{}}
+	c.native = p
+	// This fixture invokes the synchronous callbacks without a CLI process.
+	defer func() { c.native = nil }()
+	state := &nativeTurnState{}
+	input := map[string]any{"file_path": filepath.Join(nested, "file.txt"), "content": "hello"}
+	calling := map[string]any{"tool_name": "Write", "tool_use_id": "scoped-write", "tool_input": input}
+	out, err := c.nativeHook(t.Context(), p, state, "PreToolUse", calling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply, _ := json.Marshal(out)
+	if !strings.Contains(string(reply), "Use the nested project convention.") || !strings.Contains(string(reply), "deny") {
+		t.Fatalf("Claude did not receive the scoped rule before its write: %s", reply)
+	}
+	call := conversation.Call{ID: "scoped-write", Name: "Write"}
+	err = c.recordNativeEvent(t.Context(), state, providers.NativeEvent{Kind: "tool_result", Call: call, IsError: true}, false)
+	if err != nil || len(c.j.Messages) != 1 || len(c.j.Messages[0].ScopedRules) != 1 {
+		t.Fatalf("scoped rule delivery was not journaled: %v", err)
 	}
 }

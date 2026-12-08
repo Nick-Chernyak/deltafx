@@ -377,6 +377,7 @@ func TestLiveSubagentReadsProject(t *testing.T) {
 	if p == "" {
 		t.Skip("set DFX_LIVE_SUBAGENT for a real subscription turn")
 	}
+	t.Setenv("DFX_CLAUDE_NATIVE", "0") // This fixture checks the Go file reader's output.
 	ws := testWorkspace(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

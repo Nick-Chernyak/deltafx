@@ -25,6 +25,48 @@ func autoChat(t *testing.T, emit func(Event)) *Client {
 	return c
 }
 
+func TestAlwaysRunsToolsWithoutSideRequestsAndKeepsUndo(t *testing.T) {
+	var c *Client
+	prompts := 0
+	c = autoChat(t, func(e Event) {
+		if e.Kind == "permission" {
+			prompts++
+			if err := c.Answer(e.RequestID, "allow"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	c.j.Mode = "always"
+	c.review = func(context.Context, riskreview.Input) (riskreview.Result, error) {
+		t.Fatal("always mode called the reviewer")
+		return riskreview.Result{}, nil
+	}
+	ctx := t.Context()
+	call := conversation.Call{ID: "command", Name: "shell", Arguments: json.RawMessage(`{"command":"Write-Output 'dfx-always-ok'"}`)}
+	out, err := c.performTool(ctx, call, map[string]bool{"shell": true}, nil)
+	if err != nil || !strings.Contains(out.text, "dfx-always-ok") || out.review != nil {
+		t.Fatal(out, err)
+	}
+	call = conversation.Call{ID: "write", Name: "write_file", Arguments: json.RawMessage(`{"path":"AGENTS.md","content":"Test instructions."}`)}
+	out, err = c.performTool(ctx, call, map[string]bool{"write_file": true}, nil)
+	if err != nil || out.review != nil || len(c.j.Changes) != 1 {
+		t.Fatal(out, c.j.Changes, err)
+	}
+	if _, err := c.Undo(ctx, c.j.Changes[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(c.j.Workspace, "AGENTS.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("undo did not remove the file", err)
+	}
+	call = conversation.Call{ID: "mcp", Name: "mcp__test__tickets", Arguments: json.RawMessage(`{}`)}
+	if err := c.approveTool(ctx, call, hooks.Proceed, true, &callAdmission{}); err != nil || prompts != 0 {
+		t.Fatal("unexpected permission prompt", prompts, err)
+	}
+	if err := c.approveTool(ctx, call, hooks.Ask, true, &callAdmission{}); err != nil || prompts != 1 {
+		t.Fatal("explicit hook ask", prompts, err)
+	}
+}
+
 func TestAutoAdmissionEvidenceAndUndo(t *testing.T) {
 	c := autoChat(t, func(e Event) {
 		if e.Kind == "permission" {

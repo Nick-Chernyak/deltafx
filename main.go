@@ -44,15 +44,19 @@ func run() error {
 	}
 	flags := flag.NewFlagSet("dfx", flag.ContinueOnError)
 	flags.Usage = func() {
-		fmt.Fprintln(flags.Output(), "Usage: dfx [--native-first] [project-directory]\n       dfx update\n       dfx mcp <command>\n       dfx mod <command>\n\n--native-first uses the Claude Code runtime for new Claude chats. Type /help in a chat.")
+		fmt.Fprintln(flags.Output(), "Usage: dfx [--legacy-claude] [project-directory]\n       dfx update\n       dfx mcp <command>\n       dfx mod <command>\n\nNew Claude chats use the native Claude Code runtime by default.\n--legacy-claude selects the legacy dfx agent loop for new Claude chats.\n--native-first explicitly selects the native runtime. Saved chats resume with their original runtime.\nType /help in a chat.")
 	}
 	version := flags.Bool("version", false, "Show version")
 	nativeFirst := flags.Bool("native-first", false, "Use Claude Code's native agent loop for new Claude chats")
+	legacyClaude := flags.Bool("legacy-claude", false, "Use the legacy dfx agent loop for new Claude chats")
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
+	}
+	if *legacyClaude && *nativeFirst {
+		return errors.New("choose only one Claude runtime flag")
 	}
 	if *version {
 		fmt.Println(versionBanner)
@@ -61,8 +65,12 @@ func run() error {
 	if flags.NArg() > 1 {
 		return errors.New("pass a single project directory")
 	}
-	if *nativeFirst {
-		if err := os.Setenv("DFX_CLAUDE_NATIVE", "1"); err != nil {
+	if *nativeFirst || *legacyClaude {
+		mode := "1"
+		if *legacyClaude {
+			mode = "0"
+		}
+		if err := os.Setenv("DFX_CLAUDE_NATIVE", mode); err != nil {
 			return err
 		}
 	}

@@ -94,3 +94,41 @@ func TestRenderedSettingsTargetsFollowWrapAndRespectRunningTurn(t *testing.T) {
 		t.Fatal("opening settings during a turn changed the chat")
 	}
 }
+
+func TestAlwaysAllowInPermissionsPickerAndCommand(t *testing.T) {
+	t.Setenv("DFX_HOME", t.TempDir())
+	c, err := engine.Open(t.Context(), "codex", t.TempDir(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	m := testUI(Actions{Configure: func(_ string, key, value string) ([]ConfigOption, error) {
+		return c.Configure(t.Context(), key, value)
+	}})
+	chat := m.threads["one"]
+	pressEnter := func() {
+		t.Helper()
+		cmd := m.key(tea.KeyMsg{Type: tea.KeyEnter})
+		if cmd == nil {
+			t.Fatal("expected a permission settings command", chat.status)
+		}
+		m.Update(cmd())
+	}
+	setDraft(chat, "/permissions")
+	pressEnter()
+	if !strings.Contains(strings.Join(m.optionPanel(), "\n"), "Always allow") {
+		t.Fatal("missing Always allow in the permissions picker")
+	}
+	m.key(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("always")})
+	pressEnter()
+	if chat.mode != "always" || !strings.Contains(ansi.Strip(m.View()), "Always allow") {
+		t.Fatal("selected permission mode missing from header", chat.mode)
+	}
+	for _, mode := range []string{"auto", "always"} {
+		setDraft(chat, "/permissions "+mode)
+		pressEnter()
+		if chat.mode != mode {
+			t.Fatal("permission command selected", chat.mode, "want", mode)
+		}
+	}
+}

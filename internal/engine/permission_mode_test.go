@@ -18,10 +18,10 @@ func TestNewAndSavedPermissionModes(t *testing.T) {
 		t.Fatal("new chat mode", c.workerAccess())
 	}
 	opts, err := c.Configure(ctx, "mode", "")
-	if err != nil || len(opts) != 1 || len(opts[0].Options) != 3 || opts[0].CurrentValue != "auto" {
+	if err != nil || len(opts) != 1 || len(opts[0].Options) != 4 || opts[0].CurrentValue != "auto" {
 		t.Fatal(opts, err)
 	}
-	for _, mode := range []string{"ask", "read-only", "auto"} {
+	for _, mode := range []string{"always", "ask", "read-only", "auto"} {
 		if _, err = c.Configure(ctx, "mode", mode); err != nil {
 			t.Fatal(err)
 		}

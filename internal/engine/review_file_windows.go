@@ -94,7 +94,7 @@ func sensitiveFile(path string) bool {
 	}
 	return false
 }
-func inspectAutoFile(workspace string, call conversation.Call) (*autoFile, error) {
+func inspectAutoFile(workspace string, call conversation.Call, native bool) (*autoFile, error) {
 	var args struct{ Path string }
 	if err := json.Unmarshal(call.Arguments, &args); err != nil {
 		return nil, err
@@ -158,7 +158,7 @@ func inspectAutoFile(workspace string, call conversation.Call) (*autoFile, error
 					return nil, err
 				}
 				proof.digest = contentDigest(before)
-				proof.removed, err = reviewFileChange(proof.path, call, before, true)
+				proof.removed, err = reviewFileChange(proof.path, call, before, true, native)
 				if err != nil {
 					return nil, err
 				}
@@ -171,7 +171,7 @@ func inspectAutoFile(workspace string, call conversation.Call) (*autoFile, error
 	}
 	proof.sensitive = sensitiveFile(proof.path)
 	if proof.sensitive {
-		if _, err = reviewFileChange(proof.path, call, nil, false); err != nil {
+		if _, err = reviewFileChange(proof.path, call, nil, false, native); err != nil {
 			return nil, err
 		}
 	}
@@ -190,13 +190,17 @@ var secretMaterial = regexp.MustCompile("(?i)(-----BEGIN [^-]*(?:PRIVATE KEY|CRE
 // Keep the exact proposal (in the call) and the removed lines (from this
 // open handle) together. Omit unchanged context instead of exposing an
 // entire config file. Missing or potentially secret evidence holds locally.
-func reviewFileChange(path string, call conversation.Call, before []byte, existed bool) (string, error) {
+func reviewFileChange(path string, call conversation.Call, before []byte, existed, native bool) (string, error) {
 	for _, part := range strings.Split(strings.ToLower(filepath.ToSlash(path)), "/") {
 		if secretTargetPart(part) {
 			return "", fmt.Errorf("%w: credential file requires an explicit user decision in ask mode", riskreview.ErrIncomplete)
 		}
 	}
-	after, err := mutationContent(call.Name, call.Arguments, before, existed)
+	mutation := mutationContent
+	if native {
+		mutation = nativeMutationContent
+	}
+	after, err := mutation(call.Name, call.Arguments, before, existed)
 	if err != nil {
 		return "", err
 	}

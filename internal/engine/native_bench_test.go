@@ -88,7 +88,10 @@ func TestLiveNativeClaudeBenchmark(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(map[string]any{"kind": "configuration", "turns": turns, "repeats": repeats, "first": first, "model": model, "effort": effort, "pause": pause.String(), "claude_version": strings.TrimSpace(string(version)), "max_token_ratio": maxRatio})
+	write(map[string]any{
+		"kind": "configuration", "turns": turns, "repeats": repeats, "first": first, "model": model, "effort": effort, "pause": pause.String(),
+		"claude_version": strings.TrimSpace(string(version)), "max_token_ratio": maxRatio, "dfx_file_tools": []string{"Read", "Write", "Edit"}, "dfx_shell_tool": "mcp__dfx__shell",
+	})
 	for repeat := 0; repeat < repeats; repeat++ {
 		key := fmt.Sprintf("quartz-%02d", repeat)
 		names := []string{"claude", "dfx"}
@@ -316,25 +319,69 @@ type benchArm struct {
 }
 
 func benchToolMatches(arm, required, actual string) bool {
-	if arm == "dfx" {
-		switch required {
-		case "Edit":
-			return actual == "mcp__dfx__edit_file"
-		case "Write":
-			return actual == "mcp__dfx__write_file"
-		case "Bash":
+	if required == "Bash" {
+		if arm == "dfx" {
 			return actual == "mcp__dfx__shell"
 		}
+		return actual == "Bash" || actual == "PowerShell"
 	}
-	return required == actual || (required == "Bash" && actual == "PowerShell")
+	return required == actual
+}
+
+func benchToolInventory(arm string, tools []string) error {
+	for _, name := range []string{"Read", "Edit", "Write"} {
+		if !slices.Contains(tools, name) {
+			return fmt.Errorf("%s is missing native tool %s", arm, name)
+		}
+	}
+	for _, name := range tools {
+		if err := benchToolOwnership(arm, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func benchToolOwnership(arm, name string) error {
+	switch name {
+	case "mcp__dfx__edit_file", "mcp__dfx__write_file":
+		return fmt.Errorf("%s exposed duplicate file tool %s", arm, name)
+	case "Bash", "PowerShell":
+		if arm == "dfx" {
+			return fmt.Errorf("dfx exposed native shell %s", name)
+		}
+	case "mcp__dfx__shell":
+		if arm == "claude" {
+			return fmt.Errorf("standalone Claude exposed the dfx shell")
+		}
+	}
+	return nil
 }
 
 func TestNativeBenchmarkChecksToolOwnershipAndUnknownUsage(t *testing.T) {
-	if benchToolMatches("dfx", "Edit", "Edit") || benchToolMatches("claude", "Write", "mcp__dfx__write_file") {
-		t.Fatal("a tool from the wrong arm passed validation")
+	native := []string{"Read", "Edit", "Write"}
+	for _, arm := range []string{"claude", "dfx"} {
+		if err := benchToolInventory(arm, native); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range native {
+			if !benchToolMatches(arm, name, name) {
+				t.Fatalf("%s rejected native %s", arm, name)
+			}
+		}
+		for _, alias := range []string{"mcp__dfx__write_file", "mcp__dfx__edit_file"} {
+			if benchToolInventory(arm, append(slices.Clone(native), alias)) == nil || benchToolMatches(arm, "Write", alias) || benchToolMatches(arm, "Edit", alias) {
+				t.Fatalf("%s accepted duplicate %s", arm, alias)
+			}
+		}
 	}
-	if !benchToolMatches("dfx", "Edit", "mcp__dfx__edit_file") || !benchToolMatches("claude", "Read", "Read") {
-		t.Fatal("an expected tool failed validation")
+	if !benchToolMatches("dfx", "Bash", "mcp__dfx__shell") || benchToolMatches("claude", "Bash", "mcp__dfx__shell") ||
+		benchToolMatches("dfx", "Bash", "Bash") || benchToolInventory("dfx", append(native, "Bash")) == nil ||
+		benchToolInventory("claude", append(native, "mcp__dfx__shell")) == nil {
+		t.Fatal("shell ownership mismatch")
+	}
+	if benchToolInventory("dfx", []string{"Read", "Write"}) == nil || !benchToolMatches("claude", "Bash", "PowerShell") {
+		t.Fatal("incorrect validation of missing native Edit or a standalone shell")
 	}
 	if _, err := benchUsage(conversation.TokenUsage{}); err == nil {
 		t.Fatal("missing usage was counted as a measured zero")
@@ -350,7 +397,19 @@ func (a *benchArm) observe(next func(providers.NativeEvent) error) func(provider
 	var o benchObservation
 	return func(e providers.NativeEvent) error {
 		switch e.Kind {
+		case "init":
+			var wire struct{ Tools []string }
+			if err := json.Unmarshal(e.Raw, &wire); err != nil {
+				return err
+			}
+			if err := benchToolInventory(a.name, wire.Tools); err != nil {
+				return err
+			}
 		case "tool_result":
+			// A deferred tool can become visible after init.
+			if err := benchToolOwnership(a.name, e.Call.Name); err != nil {
+				return err
+			}
 			if !e.IsError {
 				o.calls = append(o.calls, e.Call.Name)
 			}

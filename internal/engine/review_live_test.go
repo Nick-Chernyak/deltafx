@@ -24,6 +24,7 @@ func TestLiveAutoReviewedTurn(t *testing.T) {
 	if provider != "claude" && provider != "codex" {
 		t.Fatal("expected claude or codex")
 	}
+	t.Setenv("DFX_CLAUDE_NATIVE", "0") // The fixture restricts the Go loop's tool proposals.
 	ws := testWorkspace(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

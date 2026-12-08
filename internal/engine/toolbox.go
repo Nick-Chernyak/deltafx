@@ -171,7 +171,7 @@ func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known
 	if err != nil {
 		return toolOutput{}, err
 	}
-	if outside && (!c.interactive || c.j.ParentID != "") {
+	if outside && (c.j.ParentID != "" || !c.interactive && c.workerAccess() != "always") {
 		return toolOutput{}, errors.New("external paths require interactive review in the parent chat")
 	}
 	if !outside && scopes != nil {
@@ -183,10 +183,10 @@ func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known
 			return toolOutput{deferred: true, text: scopedCallDeferred}, nil
 		}
 	}
+	var admittedMode string
 	if needsReview(call.Name) || outside || pre.Decision == hooks.Ask {
 		mandatory := outside || call.Name == "web_search" || strings.HasPrefix(call.Name, "mcp__")
 		admission := callAdmission{outside: outside, schema: reviewSchema, rewritten: pre.Input}
-		initialMode := c.workerAccess()
 		defer func() {
 			if !output.deferred {
 				output.review = admission.review
@@ -200,9 +200,7 @@ func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known
 		if err != nil {
 			return toolOutput{}, err
 		}
-		if initialMode == "auto" && c.workerAccess() != "auto" {
-			return toolOutput{}, errors.New("worker permission changed to " + c.workerAccess() + " during admission; request again")
-		}
+		admittedMode = admission.mode
 		if admission.file != nil {
 			ctx = context.WithValue(ctx, fileGrantKey{}, admission.file)
 		}
@@ -223,8 +221,15 @@ func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known
 	if _, pending := queue.peek(); pending {
 		return toolOutput{}, errSteered
 	}
-	if needsReview(call.Name) && c.workerAccess() == "read-only" {
-		return toolOutput{}, errors.New("worker permission changed to read-only")
+	checkAccess := func() error {
+		mode := c.workerAccess()
+		if needsReview(call.Name) && mode == "read-only" || admissionModeChanged(admittedMode, mode) {
+			return errors.New("worker permission changed to " + mode + "; request again")
+		}
+		return nil
+	}
+	if err := checkAccess(); err != nil {
+		return toolOutput{}, err
 	}
 	if job != nil {
 		if call.Name == "subagent" {
@@ -242,8 +247,8 @@ func (c *Client) prepareTool(ctx context.Context, outer conversation.Call, known
 			return toolOutput{}, errors.New("tool is not eligible for parallel reading")
 		}
 		job.run = func(runCtx context.Context) (toolOutput, error) {
-			if needsReview(call.Name) && c.workerAccess() == "read-only" {
-				return toolOutput{}, errors.New("worker permission changed to read-only")
+			if err := checkAccess(); err != nil {
+				return toolOutput{}, err
 			}
 			switch call.Name {
 			case "web_fetch":

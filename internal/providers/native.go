@@ -22,6 +22,7 @@ import (
 type NativeOptions struct {
 	Workspace, SessionID, Model, Effort, Append, MCPURL, MCPToken, PluginDir string
 	Resume                                                                   bool
+	AcceptEdits                                                              bool
 	MaxTurns                                                                 uint64
 	Tools, DisallowedTools                                                   []string
 	Allow                                                                    func(context.Context, conversation.Call) (bool, string)
@@ -42,15 +43,19 @@ type NativeEvent struct {
 	IsError                                 bool
 }
 
-var nativeHooks = []string{"PreToolUse", "PostToolUse", "Stop", "PostCompact"}
+var nativeHooks = []string{"PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "PostCompact"}
 
 func nativeArgs(o NativeOptions) ([]string, error) {
 	if o.Workspace == "" || o.SessionID == "" {
 		return nil, errors.New("native Claude session requires a workspace and session ID")
 	}
+	mode := "manual"
+	if o.AcceptEdits {
+		mode = "acceptEdits"
+	}
 	args := []string{"--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
 		"--include-partial-messages", "--replay-user-messages", "--strict-mcp-config",
-		"--permission-mode", "manual", "--permission-prompt-tool", "stdio"}
+		"--permission-mode", mode, "--permission-prompt-tool", "stdio"}
 	if o.Resume {
 		args = append(args, "--resume", o.SessionID)
 	} else {

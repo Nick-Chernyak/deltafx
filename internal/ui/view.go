@@ -400,6 +400,8 @@ func reviewLabel(t *thread) string {
 		return "Ask me"
 	case "read-only":
 		return "Read only"
+	case "always":
+		return "Always allow"
 	default:
 		return line(t.mode)
 	}

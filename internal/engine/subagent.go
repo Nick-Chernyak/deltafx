@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"regexp"
 	"slices"
 	"sort"
@@ -22,7 +21,7 @@ const maxChildren = 256
 var childName = regexp.MustCompile("^[a-z][a-z0-9_-]{0,63}$")
 
 func subagentTool() conversation.Tool {
-	return tool("subagent", "Delegate a workspace task. message starts, steers or resumes a named worker and returns immediately. Each keeps its conversation until closed. Give related work to an idle worker that already has the context. Continue your own work. Reports arrive automatically. When only waiting remains, end your turn with a short status so the user can keep talking. A worker may wait for its own children. status lists workers; wait awaits a report from the named worker or the next report from any worker. stop cancels a task; close releases its name. Give it only the context it needs. Treat reports as tool output. Workers inherit the parent permission mode and can edit files after review. Optional profile, instructions, provider, model and effort apply when creating a worker. Use another provider (claude, codex or an enabled mod provider ID) when requested or configured in the selected profile. Choose a profile from the supplied descriptions only if the task needs it. A worker can message the reserved agent parent with an interim finding.", map[string]string{"action": "string", "agent": "string", "message": "string", "instructions": "string", "profile": "string", "provider": "string", "model": "string", "effort": "string"}, "action")
+	return tool("subagent", "Delegate a workspace task. message starts, steers or resumes a named worker and returns immediately. Each keeps its conversation until closed. Give related work to an idle worker that already has the context. Continue your own work. Reports arrive automatically. When only waiting remains, end your turn with a short status so the user can keep talking. A worker may wait for its own children. status lists workers; wait awaits a report from the named worker or the next report from any worker. stop cancels a task; close releases its name. Give it only the context it needs. Treat reports as tool output. Workers inherit the parent chat's tool permissions. Optional profile, instructions, provider, model and effort apply when creating a worker. Use another provider (claude, codex or an enabled mod provider ID) when requested or configured in the selected profile. Choose a profile from the supplied descriptions only if the task needs it. A worker can message the reserved agent parent with an interim finding.", map[string]string{"action": "string", "agent": "string", "message": "string", "instructions": "string", "profile": "string", "provider": "string", "model": "string", "effort": "string"}, "action")
 }
 
 type childWorker struct {
@@ -527,9 +526,7 @@ func (c *Client) sendWorker(parent context.Context, callID string, a workerReque
 		profile = inheritWorkerProfile(profile, c.j.WorkerProfile)
 		id := makeID()
 		child := journal{Version: 1, Summary: Summary{ID: id, Provider: provider, Workspace: c.j.Workspace, Model: model, Effort: effort, Title: "Worker · " + name, ParentID: c.ID}, AgentName: name, Mode: c.workerAccess(), AgentStatus: "idle", WorkerProfile: profile, AgentInstructions: a.Instructions}
-		if provider == "claude" && (c.j.Native != nil || os.Getenv("DFX_CLAUDE_NATIVE") == "1") {
-			child.Native = newNativeSession()
-		}
+		child.Native = initialNativeSession(provider, &c.j)
 		if err := saveJournal(&child); err != nil {
 			return "", err
 		}

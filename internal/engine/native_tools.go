@@ -46,7 +46,7 @@ func startNativeTools(ctx context.Context, c *Client) (*nativeTools, error) {
 	readOnly := c.workerAccess() == "read-only"
 	for _, def := range append(builtins(), subagentTool(), recallTool(), installSkillTool()) {
 		switch def.Name {
-		case "edit_file", "write_file", "shell", "monitor", "subagent", "ask_user_question", "read_tool_result", "install_skill":
+		case "shell", "monitor", "subagent", "ask_user_question", "read_tool_result", "install_skill":
 			if c.allowsWorkerTool(def.Name) && (!readOnly || !needsReview(def.Name)) {
 				s.tools = append(s.tools, def)
 			}

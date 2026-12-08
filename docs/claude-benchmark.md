@@ -1,10 +1,12 @@
 # Claude Code session benchmark
 
-## Measured on Claude Code 2.1.337
+## Historical measurements with dfx MCP file tools
 
-One paired run on `claude-sonnet-5-5` with low effort completed 50 tasks per arm. Both sessions completed manual compaction after task 25, closed, resumed and returned the original session key. Each task verified its reply and required tool results. The table uses the last cumulative Claude counters plus all dfx reviewer calls. The raw report was generated before the final comparison row was added to the benchmark. [Per-turn JSONL](benchmarks/claude-2.1.337-sonnet-5-5.jsonl)
+The two recorded comparisons used Claude Code 2.1.337. Standalone Claude used its built-in file and shell tools. The dfx integration at the time used Claude's `Read` and the MCP tools `mcp__dfx__write_file`, `mcp__dfx__edit_file` and `mcp__dfx__shell`. The current integration uses Claude's built-in `Write` and `Edit`. Measuring its token usage requires a new run.
 
-| Counter | Standalone Claude Code | dfx native-first, including review |
+The longer pair completed 50 tasks per arm on `claude-sonnet-5-5` with low effort. Both sessions completed manual compaction after task 25, closed, resumed and returned the original session key. Each task verified its reply and required tool results. The table uses the last cumulative Claude counters plus all dfx reviewer calls. The raw report was generated before the final comparison row was added to the benchmark. [Per-turn JSONL](benchmarks/claude-2.1.337-sonnet-5-5.jsonl)
+
+| Counter | Standalone Claude Code | dfx with MCP file tools, including review |
 | --- | ---: | ---: |
 | Fresh input | 2,446 | 2,429 |
 | Cache reads | 4,243,861 | 2,693,548 |
@@ -22,9 +24,9 @@ The shorter pair ran dfx first on each of ten tasks, with compaction and resume 
 
 The first five tasks give the closest comparison across runs because both arms still had their initial context. With Claude first, those tasks used 377,235 tokens for Claude and 246,691 for dfx. With dfx first, they used 377,235 and 246,698. The observed gap persisted in both orders. These runs reused the task text and account, and the provider controlled cache residency throughout.
 
-## Reproduce the comparison
+## Run the comparison with native file tools
 
-The paired test runs a signed-in Claude Code session with its standard built-in tools and a separate production dfx session with its MCP tools, normal automatic approvals and journal. Both receive the same prompts, model, effort and fixture contents. Each arm has a separate workspace and native session ID. The test uses a temporary dfx profile and the existing Claude login.
+The paired test runs a signed-in Claude Code session alongside a production dfx session. Both use Claude's built-in `Read`, `Write` and `Edit`. The shell task uses a built-in shell in standalone Claude and `mcp__dfx__shell` in dfx. Dfx uses its normal approval policy and journal. Both arms receive the same prompts, model, effort and fixture contents, with separate workspaces and native session IDs. The test uses a temporary dfx profile and the existing Claude login.
 
 Run from the repository root in PowerShell. Each arm runs 50 user turns plus one manual compaction. These are live model requests.
 
@@ -38,7 +40,7 @@ go test ./internal/engine -run '^TestLiveNativeClaudeBenchmark$' -v -count=1 -ti
 
 Set `DFX_BENCH_TURNS=4` for a smoke run that covers all four task types. Set `DFX_BENCH_FIRST=dfx` to run dfx first on every task of the first pair. The default is `claude`. `DFX_BENCH_REPEATS` controls independent paired runs and alternates the order on successive pairs. `DFX_BENCH_COLD_PAUSE` accepts a Go duration such as `65m` to leave both sessions open and idle one third of the way through the workload. The next turn is recorded as `after_idle`. Compaction and restart occur independently at the midpoint. Increase the Go test timeout for longer runs. Use a new report filename on each invocation.
 
-The test asks each arm to read unique fixture values, create and edit files, run `git --version`, and remember a session key across compaction and restart. A valid row requires the expected answer, file contents and successfully completed tools. The compact row requires Claude's native compaction event. A failed row stops the comparison and preserves the partial report. Ordinary unit tests skip the live run.
+The test checks the tool inventory when each CLI session opens. Duplicate dfx MCP file writers or a native shell exposed in the dfx arm fail the run. Each arm reads unique fixture values, creates and edits files, runs `git --version` and remembers a session key across compaction and restart. A valid row requires the expected answer, file contents and successfully completed tools. The compact row requires Claude's native compaction event. A failed row stops the comparison and preserves the partial report. Ordinary unit tests skip the live run.
 
 Each JSON line records a turn or a total. `root` reports the Claude result's fresh input, cache reads, cache writes and output. `auxiliary` breaks out dfx calls such as its permission reviewer. `combined` includes both. `model_steps` comes from Claude's `num_turns`. Wall time includes dfx tool execution and review. A new process or session can still read a warm provider cache. Interpret the measured read and write counts alongside the phase and pause. Compare rows from valid runs using the same concrete model and effort. Repeated pairs help distinguish transport overhead from variation in Claude's tool choices.
 

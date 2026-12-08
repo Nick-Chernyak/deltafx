@@ -46,12 +46,16 @@ func reviewID(call conversation.Call) [32]byte {
 }
 
 type callAdmission struct {
-	promptContext string
-	rewritten     json.RawMessage
-	outside       bool
-	schema        *conversation.Tool
-	review        *conversation.ToolReview
-	file          *autoFile
+	permissionHookChecked bool
+	mode                  string // automatic mode used to authorize this call
+	nativeFile            bool
+	didAskHuman           bool
+	promptContext         string
+	rewritten             json.RawMessage
+	outside               bool
+	schema                *conversation.Tool
+	review                *conversation.ToolReview
+	file                  *autoFile
 }
 
 func (a *callAdmission) report(c *Client, call conversation.Call, status, text string) {
@@ -63,7 +67,7 @@ func (c *Client) reviewAction(ctx context.Context, call conversation.Call, a *ca
 	// Privileged paths need an actual reviewer; its decision is tied to the
 	// original file's digest and rechecked immediately before mutation.
 	if call.Name == "write_file" || call.Name == "edit_file" {
-		proof, err := inspectAutoFile(c.j.Workspace, call)
+		proof, err := inspectAutoFile(c.j.Workspace, call, a.nativeFile)
 		if errors.Is(err, riskreview.ErrIncomplete) {
 			a.report(c, call, "held", "Safety review held: "+err.Error())
 			return false, c.holdReview(ctx, call, a, turn)

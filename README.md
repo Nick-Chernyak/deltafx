@@ -16,7 +16,9 @@ go build -trimpath -o dfx.exe .
 ```
 
 Put `dfx.exe` on your `PATH` to run `dfx .` from any project.
-Run `dfx --native-first .` and press `Ctrl+T` for a new Claude chat backed by a persistent Claude Code session. Claude owns the prompt, tool loop, thinking, cache and compaction. dfx supplies editing with undo, PowerShell, permissions and workers through MCP. Each saved chat keeps the runtime it started with. See the [paired token benchmark](docs/claude-benchmark.md) for the comparison with standalone Claude Code.
+New Claude chats use a persistent Claude Code session by default. Run `dfx .` and press `Ctrl+T` to open one. Claude owns the prompt, tool loop, thinking, cache, compaction and Auto Memory. Its native Edit and Write handle file changes. dfx tracks workspace edits for undo and supplies PowerShell and workers through MCP.
+
+Run `dfx --legacy-claude .` to use the previous Go agent loop for new Claude chats. Saved chats resume with their original runtime. See the [paired token benchmark](docs/claude-benchmark.md) for comparisons with standalone Claude Code.
 
 Run `dfx update` from any folder to build the latest `main` with Git and Go
 and replace the executable on your PATH. Restart open DFX sessions to use it.

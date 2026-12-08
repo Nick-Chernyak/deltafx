@@ -105,8 +105,8 @@ func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOpti
 			return []ConfigOption{{ID: "mode", Name: "Parent permission mode", CurrentValue: mode, Options: []ConfigValue{{Value: mode, Name: mode + " · inherited"}}}}, nil
 		}
 		if value != "" {
-			if value != "auto" && value != "ask" && value != "read-only" {
-				return nil, errors.New("choose auto, ask or read-only")
+			if value != "auto" && value != "ask" && value != "read-only" && value != "always" {
+				return nil, errors.New("choose auto, ask, read-only or always")
 			}
 			next.Mode = value
 			if err := saveJournal(&next); err != nil {
@@ -123,6 +123,7 @@ func (c *Client) Configure(ctx context.Context, key, value string) ([]ConfigOpti
 			{Value: "auto", Name: "Auto review", Description: "Let the harness and risk reviewer decide which calls can run."},
 			{Value: "ask", Name: "Ask me", Description: "Ask before changes and external tool calls, subject to your saved approvals."},
 			{Value: "read-only", Name: "Read only", Description: "Limit the agent to read-only tools."},
+			{Value: "always", Name: "Always allow", Description: "Run available tools without routine permission prompts or model reviews in this chat."},
 		}}}, nil
 	}
 	queryModel := next.Model

@@ -22,6 +22,8 @@ func TestLiveSteering(t *testing.T) {
 	if provider != "codex" && provider != "claude" {
 		t.Fatal("unknown live provider")
 	}
+	// Inject steering at the Go loop's "Waiting for model" boundary.
+	t.Setenv("DFX_CLAUDE_NATIVE", "0")
 	t.Setenv("DFX_HOME", t.TempDir())
 	project := t.TempDir()
 	var nonce [12]byte

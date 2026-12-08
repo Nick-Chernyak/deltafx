@@ -159,6 +159,7 @@ func TestLiveCompact(t *testing.T) {
 	if p == "" {
 		t.Skip("set DFX_LIVE_COMPACT=claude or codex")
 	}
+	t.Setenv("DFX_CLAUDE_NATIVE", "0") // The fixture seeds the Go loop's history.
 	c, err := Open(context.Background(), p, testWorkspace(t), "", nil)
 	if err != nil {
 		t.Fatal(err)

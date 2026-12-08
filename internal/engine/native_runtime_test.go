@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,46 @@ import (
 	"deltafx/internal/conversation"
 	"deltafx/internal/providers"
 )
+
+func TestNativeFileToolsFollowChatPermissions(t *testing.T) {
+	dir := testWorkspace(t)
+	t.Setenv("DFX_CLAUDE_NATIVE", "1")
+	t.Setenv("HOME", t.TempDir())
+	c, err := Open(t.Context(), "claude", dir, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	started := make(chan providers.NativeOptions, 1)
+	c.nativeRun = func(_ context.Context, o providers.NativeOptions, in <-chan providers.NativeInput, _ func(providers.NativeEvent) error) error {
+		started <- o
+		for range in {
+		}
+		return nil
+	}
+	for _, mode := range []string{"auto", "always", "read-only", "ask"} {
+		if _, err := c.Configure(t.Context(), "mode", mode); err != nil {
+			t.Fatal(err)
+		}
+		p, err := c.openNative(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		o := <-started
+		if o.AcceptEdits != (mode == "auto") {
+			t.Fatalf("Claude edit permission mode disagrees with dfx mode %s", mode)
+		}
+		for _, name := range []string{"Edit", "Write"} {
+			writable := mode != "read-only"
+			if slices.Contains(o.Tools, name) != writable || slices.Contains(o.DisallowedTools, name) == writable {
+				t.Fatalf("Claude %s availability disagrees with chat mode %s", name, mode)
+			}
+		}
+		if p.tools.known["write_file"] || p.tools.known["edit_file"] {
+			t.Fatal("duplicate file tools exposed through the dfx MCP server")
+		}
+	}
+}
 
 func TestNativeLongSessionSendsOnlyNewInput(t *testing.T) {
 	dir := testWorkspace(t)

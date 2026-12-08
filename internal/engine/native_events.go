@@ -76,21 +76,42 @@ func (c *Client) nativeTurn(ctx context.Context, p *nativeRuntime, q *SteeringQu
 			var answer nativeAnswer
 			switch {
 			case pkt.call != nil:
+				if reuse, err := c.reuseNativeFileGrant(p, *pkt.call); reuse || err != nil {
+					answer.err = err
+					pkt.reply <- answer
+					continue
+				}
 				// Claude sends only permission prompts that reached its host.
 				// DFX-owned MCP calls run their own admission inside execute().
 				wait, finish := q.interruptible(ctx)
 				wait, cancel := context.WithCancel(wait)
 				stop := context.AfterFunc(pkt.ctx, cancel)
 				admission := &callAdmission{}
+				if checked, ok := p.permissionChecks[pkt.call.ID]; ok {
+					admission.permissionHookChecked = checked.Name == pkt.call.Name && sameNativeArguments(checked.Arguments, pkt.call.Arguments)
+				}
 				if pkt.call.Name == "ExitPlanMode" {
-					admission.promptContext = c.nativePlanPreview()
+					admission.promptContext = c.nativePlanPreview(pkt.call.Arguments)
 				}
 				answer.err = c.approveTool(wait, *pkt.call, hooks.Ask, true, admission)
+				if g, ok := p.fileGrants[pkt.call.ID]; ok && answer.err == nil {
+					answer.err = c.verifyNativeFileGrant(g)
+				}
 				stop()
 				cancel()
 				finish()
 			case pkt.hook != "":
-				answer.output, answer.err = c.nativeHook(ctx, p, &t, pkt.hook, pkt.fields)
+				if pkt.hook == "PreToolUse" && (pkt.fields["tool_name"] == "Write" || pkt.fields["tool_name"] == "Edit") {
+					wait, finish := q.interruptible(ctx)
+					wait, cancel := context.WithCancel(wait)
+					stop := context.AfterFunc(pkt.ctx, cancel)
+					answer.output, answer.err = c.nativeHook(wait, p, &t, pkt.hook, pkt.fields)
+					stop()
+					cancel()
+					finish()
+				} else {
+					answer.output, answer.err = c.nativeHook(ctx, p, &t, pkt.hook, pkt.fields)
+				}
 			case pkt.event != nil:
 				e := *pkt.event
 				answer.err = c.recordNativeEvent(ctx, &t, e, manual)
@@ -211,6 +232,15 @@ func (c *Client) recordNativeEvent(ctx context.Context, t *nativeTurnState, e pr
 		t.stream.Reset()
 		t.saved, t.displayID = 0, nativeUUID()
 	case "tool_result":
+		if c.native != nil {
+			delete(c.native.permissionChecks, e.Call.ID)
+		}
+		if c.native != nil && nativeFileTool(e.Call.Name) {
+			delete(c.native.fileGrants, e.Call.ID)
+			if err := c.finishNativeFile(e.Call.ID, e.IsError); err != nil {
+				return err
+			}
+		}
 		if e.MessageID != "" {
 			n.LastMessageID = e.MessageID
 		}
@@ -224,6 +254,10 @@ func (c *Client) recordNativeEvent(ctx context.Context, t *nativeTurnState, e pr
 			status = "failed"
 		}
 		msg := conversation.Message{Role: "tool", CallID: e.Call.ID, Name: e.Call.Name, Text: e.Text, Outcome: status, NativeMessageID: e.MessageID}
+		if c.native != nil {
+			msg.ScopedRules = c.native.fileScopes[e.Call.ID]
+			delete(c.native.fileScopes, e.Call.ID)
+		}
 		if err := c.add(msg); err != nil {
 			return err
 		}
@@ -237,6 +271,15 @@ func (c *Client) recordNativeEvent(ctx context.Context, t *nativeTurnState, e pr
 		c.emit(Event{Kind: "notice", Text: "Claude compacted the active context. DFX history is available in F7."})
 		return saveJournal(&c.j)
 	case "result":
+		if c.native != nil {
+			clear(c.native.permissionChecks)
+		}
+		if c.native != nil && len(c.native.fileGrants) > 0 {
+			clear(c.native.fileGrants)
+			if err := c.settleNativeFiles(); err != nil {
+				return err
+			}
+		}
 		for _, id := range nativeResultUsers(e.Raw) {
 			c.ackNativeInput(id)
 		}
@@ -297,10 +340,21 @@ func (c *Client) nativeHook(ctx context.Context, p *nativeRuntime, t *nativeTurn
 	if strings.HasPrefix(tool, "mcp__dfx__") {
 		return map[string]any{}, nil
 	}
+	if nativeFileTool(tool) && (name == "PostToolUse" || name == "PostToolUseFailure") {
+		id, _ := fields["tool_use_id"].(string)
+		failed := name == "PostToolUseFailure"
+		if grant, ok := p.fileGrants[id]; ok && !grant.preimageMatches(fields["tool_response"]) {
+			failed = true
+		}
+		delete(p.fileGrants, id)
+		if err := c.finishNativeFile(id, failed); err != nil {
+			return nil, err
+		}
+	}
 	if name == "PreToolUse" {
 		allowed := false
 		for _, spec := range nativeToolPolicy {
-			if tool == spec.native && (spec.dfx == "" || c.allowsWorkerTool(spec.dfx)) {
+			if tool == spec.native && c.allowsNativeTool(spec.native, spec.dfx) {
 				allowed = true
 				break
 			}
@@ -325,15 +379,13 @@ func (c *Client) nativeHook(ctx context.Context, p *nativeRuntime, t *nativeTurn
 		return map[string]any{"decision": "block", "reason": blocked.Error()}, nil
 	}
 	specific := map[string]any{"hookEventName": name}
-	if name == "PostToolUse" && tool == "EnterPlanMode" {
+	if name == "PostToolUse" && tool == "EnterPlanMode" && !c.allowsNativeTool("Write", "write_file") {
 		out.Context = joinHookNotes(out.Context, "Present the proposed plan as assistant text before calling ExitPlanMode. The user reviews it in dfx.")
 	}
 	if out.Context != "" {
 		specific["additionalContext"] = out.Context
 	}
 	if name == "PreToolUse" {
-		// A DFX hook can tighten a native decision; Claude retains its own
-		// permission policy for these tools.
 		if out.Decision == hooks.Ask {
 			specific["permissionDecision"] = "ask"
 		}
@@ -347,6 +399,22 @@ func (c *Client) nativeHook(ctx context.Context, p *nativeRuntime, t *nativeTurn
 			}
 			specific["updatedInput"] = args
 		}
+		if nativeFileTool(tool) {
+			if err := c.nativeFilePre(ctx, p, fields, specific, out.Decision); err != nil {
+				specific["permissionDecision"] = "deny"
+				specific["permissionDecisionReason"] = err.Error()
+				delete(specific, "updatedInput")
+			}
+		}
+		// Claude still evaluates its configured ask/deny rules and other
+		// hooks after a PreToolUse approval. Plan changes keep their own UI.
+		if c.workerAccess() == "always" && !p.tools.plan && tool != "EnterPlanMode" && tool != "ExitPlanMode" &&
+			out.Decision != hooks.Ask && specific["permissionDecision"] == nil {
+			if err := c.allowNativeAction(ctx, p, tool, fields, specific); err != nil {
+				specific["permissionDecision"], specific["permissionDecisionReason"] = "deny", err.Error()
+				delete(specific, "updatedInput")
+			}
+		}
 	}
 	if len(specific) == 1 {
 		return map[string]any{}, nil
@@ -354,9 +422,66 @@ func (c *Client) nativeHook(ctx context.Context, p *nativeRuntime, t *nativeTurn
 	return map[string]any{"hookSpecificOutput": specific}, nil
 }
 
-// ExitPlanMode's wire arguments do not include the plan. Show the most
-// recent assistant text preceding this request in the local approval UI.
-func (c *Client) nativePlanPreview() string {
+func (c *Client) allowNativeAction(ctx context.Context, p *nativeRuntime, tool string, fields, specific map[string]any) error {
+	id, _ := fields["tool_use_id"].(string)
+	specific["permissionDecision"] = "allow"
+	if _, workspaceWrite := p.fileGrants[id]; workspaceWrite {
+		return nil // nativeFilePre already ran dfx admission and prepared undo.
+	}
+	input := fields["tool_input"]
+	if updated, ok := specific["updatedInput"]; ok {
+		input = updated
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return err
+	}
+	call := conversation.Call{ID: id, Name: tool, Arguments: raw}
+	decision, err := c.dispatchHook(ctx, "PermissionRequest", map[string]any{
+		"tool_name": tool, "tool_use_id": id, "tool_input": raw, "permission_label": actionLabel(call),
+	})
+	if err != nil {
+		return err
+	}
+	if err := decision.Blocked(); err != nil {
+		return err
+	}
+	if admissionModeChanged("always", c.workerAccess()) {
+		return errors.New("permission changed during native admission; request again")
+	}
+	if decision.Decision == hooks.Ask {
+		specific["permissionDecision"] = "ask"
+	}
+	// A native rule can still prompt for this call. Ask the human then,
+	// without running the same dfx permission hook a second time.
+	if p.permissionChecks == nil {
+		p.permissionChecks = map[string]conversation.Call{}
+	}
+	p.permissionChecks[id] = call
+	return nil
+}
+
+// Claude supplies the saved plan in its permission request. When a session
+// has no plan file, the assistant can present the plan in the current turn.
+func (c *Client) nativePlanPreview(arguments json.RawMessage) string {
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(arguments, &fields)
+	var plan string
+	if json.Unmarshal(fields["plan"], &plan) == nil {
+		delete(fields, "plan")
+	}
+	if strings.TrimSpace(plan) == "" {
+		plan = c.lastPlanMessage()
+	}
+	if len(fields) > 0 {
+		// Keep any requested permissions or plan path visible at approval.
+		other, _ := json.Marshal(fields)
+		plan += "\n\n" + string(other)
+	}
+	return plan
+}
+
+func (c *Client) lastPlanMessage() string {
 	for i := len(c.j.Messages) - 1; i >= 0; i-- {
 		m := c.j.Messages[i]
 		if m.Role == "assistant" && strings.TrimSpace(m.Text) != "" {

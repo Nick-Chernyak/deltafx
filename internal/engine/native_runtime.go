@@ -44,18 +44,29 @@ type nativeAnswer struct {
 }
 
 type nativeRuntime struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error // readable after done is closed
-	in     chan providers.NativeInput
-	events chan nativePacket
-	tools  *nativeTools
+	permissionChecks map[string]conversation.Call
+	fileGrants       map[string]nativeFileGrant
+	fileScopes       map[string][]conversation.ScopedRule
+	cancel           context.CancelFunc
+	done             chan struct{}
+	err              error // readable after done is closed
+	in               chan providers.NativeInput
+	events           chan nativePacket
+	tools            *nativeTools
 }
 
 var nativeToolPolicy = []struct{ native, dfx string }{
 	{"Read", "read_file"}, {"Glob", "glob_files"}, {"Grep", "grep_files"},
+	{"Edit", "edit_file"}, {"Write", "write_file"},
 	{"LSP", "read_file"}, {"WebSearch", "web_search"}, {"WebFetch", "web_fetch"},
 	{"ToolSearch", ""}, {"Skill", "skill"}, {"EnterPlanMode", ""}, {"ExitPlanMode", ""},
+}
+
+func (c *Client) allowsNativeTool(native, dfx string) bool {
+	if (native == "Write" || native == "Edit") && c.workerAccess() == "read-only" {
+		return false
+	}
+	return dfx == "" || c.allowsWorkerTool(dfx)
 }
 
 func (c *Client) closeNative() {
@@ -97,10 +108,13 @@ func (c *Client) openNative(ctx context.Context) (*nativeRuntime, error) {
 	appendPrompt := c.workerPrompt(c.personaInstructions()) + c.hookState.startContext
 	opt := providers.NativeOptions{Workspace: c.j.Workspace, SessionID: n.SessionID, Resume: n.Started, Model: c.j.Model, Effort: c.j.Effort, Append: appendPrompt, MCPURL: tools.url, MCPToken: tools.token}
 	opt.MaxTurns = limit
-	opt.DisallowedTools = []string{"Edit", "Write", "NotebookEdit", "Bash", "PowerShell", "Agent", "Task"}
+	opt.AcceptEdits = c.workerAccess() == "auto"
+	opt.DisallowedTools = []string{"NotebookEdit", "Bash", "PowerShell", "Agent", "Task"}
 	for _, spec := range nativeToolPolicy {
-		if spec.dfx == "" || c.allowsWorkerTool(spec.dfx) {
+		if c.allowsNativeTool(spec.native, spec.dfx) {
 			opt.Tools = append(opt.Tools, spec.native)
+		} else {
+			opt.DisallowedTools = append(opt.DisallowedTools, spec.native)
 		}
 	}
 	if slices.Contains(opt.Tools, "Skill") {

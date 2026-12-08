@@ -316,7 +316,7 @@ func validSession(j *journal, id string) error {
 	switch j.Mode {
 	case "":
 		j.Mode = "ask"
-	case "ask", "auto", "read-only":
+	case "ask", "auto", "read-only", "always":
 	default:
 		return errors.New("unsupported saved permission mode")
 	}

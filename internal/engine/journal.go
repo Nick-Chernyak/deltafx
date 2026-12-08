@@ -81,6 +81,22 @@ func newNativeSession() *nativeSessionState {
 	return &nativeSessionState{SessionID: nativeUUID(), UsageBaseline: &nativeTokenTotals{Thinking: new(int64)}}
 }
 
+// Choose a runtime when creating a chat. A Claude worker follows its Claude
+// parent's persisted runtime even if the parent was reopened with other flags.
+func initialNativeSession(provider string, parent *journal) *nativeSessionState {
+	if provider != "claude" {
+		return nil
+	}
+	native := os.Getenv("DFX_CLAUDE_NATIVE") != "0"
+	if parent != nil && parent.Provider == provider {
+		native = parent.Native != nil
+	}
+	if native {
+		return newNativeSession()
+	}
+	return nil
+}
+
 func ProfileDir() (string, error) { return profile.Dir() }
 func makeID() string              { var b [12]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
 func journalPaths(id string) (string, string, error) {

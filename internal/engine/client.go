@@ -93,9 +93,7 @@ func Open(ctx context.Context, provider, workspace, id string, emit func(Event))
 	c := &Client{questionGate: make(chan struct{}, 1), interactive: interactive, ID: id, lock: lock, emit: emit, complete: providers.Complete, fetch: fetchURL}
 	if fresh {
 		c.j = journal{Summary: Summary{ID: id, Workspace: abs, Provider: provider, Title: "New chat"}, Version: 1, Mode: "auto"}
-		if provider == "claude" && os.Getenv("DFX_CLAUDE_NATIVE") == "1" {
-			c.j.Native = newNativeSession()
-		}
+		c.j.Native = initialNativeSession(provider, nil)
 		err = saveJournal(&c.j)
 	} else {
 		c.j, err = readJournal(id)
@@ -277,7 +275,8 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 		a.report(c, call, "cached", held.Text)
 		return errors.New(held.Text)
 	}
-	if hint == hooks.Allow && !mandatory {
+	mode := c.workerAccess()
+	if mode != "always" && hint == hooks.Allow && !mandatory {
 		return nil
 	}
 	scope, err := allowScope(c.j.Workspace)
@@ -286,7 +285,7 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 		rule, err = exactRule(scope, call)
 	}
 	canRemember := err == nil && a.promptContext == ""
-	if canRemember && hint != hooks.Ask && !mandatory {
+	if mode != "always" && canRemember && hint != hooks.Ask && !mandatory {
 		allowed, readErr := isAllowed(rule)
 		if readErr != nil {
 			canRemember = false
@@ -297,9 +296,12 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 	}
 	hookInput := map[string]any{"tool_name": call.Name, "tool_use_id": call.ID, "tool_input": call.Arguments}
 	hookInput["permission_label"] = actionLabel(call)
-	decision, err := c.dispatchHook(ctx, "PermissionRequest", hookInput)
-	if err != nil {
-		return err
+	var decision hooks.Outcome
+	if !a.permissionHookChecked {
+		decision, err = c.dispatchHook(ctx, "PermissionRequest", hookInput)
+		if err != nil {
+			return err
+		}
 	}
 	if err = ctx.Err(); err != nil {
 		return err
@@ -311,10 +313,19 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 	if decision.Decision == hooks.Allow && hint != hooks.Ask && !mandatory {
 		return nil
 	}
-	if c.workerAccess() == "auto" && hint != hooks.Ask && decision.Decision != hooks.Ask && !a.outside {
-		prompt, err := c.reviewAction(ctx, call, a, turn)
-		if err != nil || !prompt {
-			return err
+	if hint != hooks.Ask && decision.Decision != hooks.Ask {
+		switch mode {
+		case "always":
+			a.mode = mode
+			return nil
+		case "auto":
+			if !a.outside {
+				a.mode = mode
+				prompt, err := c.reviewAction(ctx, call, a, turn)
+				if err != nil || !prompt {
+					return err
+				}
+			}
 		}
 	}
 	if !c.interactive && a.review != nil {
@@ -340,9 +351,11 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 		options = append(options, Option{"allow-workspace", "Always - exact in workspace", "allow_always"})
 	}
 	c.observeHook(ctx, "Notification", map[string]any{"notification_type": "permission_prompt", "message": actionLabel(call)})
-	label := actionLabel(call) + "\n" + call.Name + " " + string(call.Arguments)
+	label := actionLabel(call)
 	if a.promptContext != "" {
 		label += "\n\n" + a.promptContext
+	} else {
+		label += "\n" + call.Name + " " + string(call.Arguments)
 	}
 	if a.review != nil && a.review.Status == "unavailable" {
 		label = a.review.Text + "\n" + label
@@ -356,6 +369,7 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 		}
 		switch decision {
 		case "allow":
+			a.didAskHuman = true
 			if a.review != nil {
 				a.report(c, call, "manual", "Safety reviewer unavailable · user allowed this action once")
 			}
@@ -364,6 +378,7 @@ func (c *Client) approveTool(ctx context.Context, call conversation.Call, hint h
 			if err := remember(rule); err != nil {
 				return err
 			}
+			a.didAskHuman = true
 			if a.review != nil {
 				a.report(c, call, "manual", "Safety reviewer unavailable · user allowed this exact action in this workspace")
 			}

@@ -31,7 +31,8 @@ type fileChange struct {
 	BeforeBlob string `json:"beforeBlob,omitempty"`
 	BeforeSize int    `json:"beforeSize,omitempty"`
 	After      string `json:"after"`
-	Phase      string `json:"phase,omitempty"` // writing or undoing while a filesystem change is in flight
+	Phase      string `json:"phase,omitempty"`      // writing or undoing while a filesystem change is in flight
+	NativeCall string `json:"nativeCall,omitempty"` // native tool-use ID while Claude owns an in-flight write
 }
 
 type UndoPreview struct {
@@ -351,6 +352,9 @@ func validateChange(r fileChange) error {
 // A committed change uses no private files. For an interrupted exchange, a
 // matching held copy can safely be put back if the live name is still vacant.
 func (c *Client) settleChange() error {
+	if err := c.settleNativeFiles(); err != nil {
+		return err
+	}
 	records := c.j.Changes
 	if len(records) == 0 {
 		return nil
@@ -360,7 +364,7 @@ func (c *Client) settleChange() error {
 	if err := validateChange(r); err != nil {
 		return err
 	}
-	if r.Phase == "" {
+	if r.Phase == "" || r.Phase == "native" {
 		return nil
 	}
 	if r.Phase != "writing" && r.Phase != "undoing" {

@@ -26,6 +26,8 @@ func TestLiveWorkspace(t *testing.T) {
 	if provider == "" {
 		t.Skip("set DFX_LIVE_PROVIDER to run a signed-in provider")
 	}
+	// This fixture verifies the Go loop's read_file events and nested instructions.
+	t.Setenv("DFX_CLAUDE_NATIVE", "0")
 	t.Setenv("DFX_HOME", t.TempDir())
 	project := t.TempDir()
 	var nonce [12]byte

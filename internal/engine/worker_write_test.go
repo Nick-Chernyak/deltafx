@@ -281,6 +281,7 @@ func TestLiveSubagentEditsProject(t *testing.T) {
 	if provider == "" {
 		t.Skip("set DFX_LIVE_WORKER_WRITE for a subscription turn")
 	}
+	t.Setenv("DFX_CLAUDE_NATIVE", "0") // The fixture expects the Go edit_file tool.
 	ws := testWorkspace(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

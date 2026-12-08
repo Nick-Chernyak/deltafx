@@ -120,7 +120,7 @@ func TestRecallReadsStoredToolOutputAndCompactedUserRecords(t *testing.T) {
 	}
 }
 
-func TestNamedExternalReadAlwaysNeedsAnInteractiveDecision(t *testing.T) {
+func TestNamedExternalReadRequiresPermission(t *testing.T) {
 	dir := testWorkspace(t)
 	outside := filepath.Join(t.TempDir(), "notes.txt")
 	if err := os.WriteFile(outside, []byte("named project"), 0600); err != nil {
@@ -151,5 +151,18 @@ func TestNamedExternalReadAlwaysNeedsAnInteractiveDecision(t *testing.T) {
 	c.interactive = false
 	if _, err := c.performTool(context.Background(), call, known, nil); err == nil {
 		t.Fatal("unreviewed external read ran")
+	}
+	c.j.Mode = "always"
+	got, err = c.performTool(t.Context(), call, known, nil)
+	if err != nil || !strings.Contains(got.text, "named project") || reviews != 2 {
+		t.Fatal("always mode did not allow the parent's external read", got, err, reviews)
+	}
+	job := &toolJob{}
+	if _, err := c.prepareTool(t.Context(), call, known, nil, nil, nil, nil, job); err != nil || job.run == nil {
+		t.Fatal("could not queue read", err)
+	}
+	c.j.Mode = "ask"
+	if _, err := job.run(t.Context()); err == nil || !strings.Contains(err.Error(), "permission changed") {
+		t.Fatal("queued read retained its old permission", err)
 	}
 }

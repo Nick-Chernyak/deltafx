@@ -326,7 +326,7 @@ func (c *Client) workerAccess() string {
 			return "read-only"
 		}
 		s, err := readSessionHeader(dir, parent)
-		if err != nil || s.ID != parent || !strings.EqualFold(s.Workspace, c.j.Workspace) || s.Children[name] != id || (s.Mode != "ask" && s.Mode != "auto") {
+		if err != nil || s.ID != parent || !strings.EqualFold(s.Workspace, c.j.Workspace) || s.Children[name] != id || (s.Mode != "ask" && s.Mode != "auto" && s.Mode != "always") {
 			return "read-only"
 		}
 		if s.ParentID == "" {
@@ -335,4 +335,8 @@ func (c *Client) workerAccess() string {
 		parent, id, name = s.ParentID, parent, s.AgentName
 	}
 	return "read-only"
+}
+
+func admissionModeChanged(admitted, current string) bool {
+	return (admitted == "auto" || admitted == "always") && current != admitted && current != "always"
 }
